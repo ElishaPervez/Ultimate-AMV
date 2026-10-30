@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.17.0] : 2026-10-30
 
 ### Changed
-- Scene Splitter grid previews for a newly scanned episode start playing much sooner: about 17 seconds instead of 46 with an NVIDIA GPU, and about 39 seconds instead of 52 on CPU. The preview files keep their sound.
+- Scene Splitter gets from loading a new episode to a playing preview grid much sooner. With an NVIDIA GPU it now takes under a minute (about 45 to 50 seconds) instead of 1 to 1.5 minutes; on BD rips (10-bit HEVC) about 48 seconds instead of about 1.5 minutes. CPU-only PCs save about 15 seconds. The preview files keep their sound.
 - GPU scene detection now finds the same scenes every time you scan the same episode. Some cuts may land one frame differently than in 0.16.0, toward the correct frame, and 10-bit HEVC episodes can show a few extra cuts that 0.16.0 missed.
 - GPU scene detection of 10-bit HEVC episodes (most BD rips) is much faster: about 30 seconds per episode instead of about 45. 720p H.264 episodes take a few seconds longer on GPU than before.
 - CPU scene detection is slightly faster and uses far less memory.
