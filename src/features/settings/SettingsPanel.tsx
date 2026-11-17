@@ -2,6 +2,7 @@ import React from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Palette, Sliders, Zap } from "lucide-react";
+import { announceAiEngineChanged } from "../../lib/aiEngineEvents";
 import { isDiscordEnabled, setDiscordEnabled } from "../../lib/discord";
 import { formatBytes } from "../../lib/format";
 import { logFrontend, safeLogValue } from "../../lib/log";
@@ -9,7 +10,7 @@ import { parseBridgePayload, readBridgeError } from "../../utils/bridge";
 import type { AppConfig } from "../../types/app";
 import type { AudioSetupProgress, AudioSetupResult, AudioStatus } from "../../types/audio";
 import { UpdateCard } from "./UpdateCard";
-import { EngineSettings } from "./EngineSettings";
+import { EngineSettings, type CacheSize } from "./EngineSettings";
 import { FeatureSettings } from "./FeatureSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { SettingsConfirmModal } from "./SettingsConfirmModal";
@@ -60,6 +61,7 @@ export function SettingsPanel({ themeColors }: SettingsPanelProps) {
   const [clearingCache, setClearingCache] = React.useState(false);
   const [cacheNotice, setCacheNotice] = React.useState<string | null>(null);
   const [cacheError, setCacheError] = React.useState<string | null>(null);
+  const [cacheSize, setCacheSize] = React.useState<CacheSize | null>(null);
   const [discordEnabled, setDiscordEnabledLocal] = React.useState(isDiscordEnabled);
   const [clipHoverPreview, setClipHoverPreview] = React.useState(false);
   const [confirmModal, setConfirmModal] = React.useState<ConfirmState>(CONFIRM_CLOSED);
@@ -77,6 +79,7 @@ export function SettingsPanel({ themeColors }: SettingsPanelProps) {
   React.useEffect(() => {
     void refreshConfig();
     void refreshStatus();
+    void refreshCacheSize();
     const onBgSaved = () => void refreshConfig();
     window.addEventListener("bg-saved", onBgSaved);
     return () => window.removeEventListener("bg-saved", onBgSaved);
@@ -149,7 +152,7 @@ export function SettingsPanel({ themeColors }: SettingsPanelProps) {
     }
   }
 
-  async function switchMode(mode: "cpu" | "gpu") {
+  async function switchMode(mode: "cpu" | "gpu", repair = false) {
     setSetupRunning(mode);
     setSetupLines([]);
     setSetupProgress({
@@ -178,8 +181,17 @@ export function SettingsPanel({ themeColors }: SettingsPanelProps) {
         // the returned setup status is already the verified dependency state.
         await refreshConfig();
       }
-      setSetupNotice(`${mode === "gpu" ? "GPU" : "CPU"} engine ready.`);
+      if (repair && result.status.dependencies.gpu_runtime_repair) {
+        setError("The repair finished, but the graphics card files are still not the right ones. Press the repair again; if it keeps failing, check the internet connection.");
+      } else if (repair && result.status.hardware.onnx_device === "cpu") {
+        setError(`The graphics card files were replaced, but the graphics card still could not be used. ${result.status.hardware.provider}`);
+      } else if (repair) {
+        setSetupNotice("Graphics card engine repaired. Character Search, BG Remover and vocal separation use the graphics card again.");
+      } else {
+        setSetupNotice(`${mode === "gpu" ? "GPU" : "CPU"} engine ready.`);
+      }
       window.dispatchEvent(new CustomEvent("clipmode-changed", { detail: { mode } }));
+      announceAiEngineChanged();
       window.setTimeout(() => setSetupLines([]), 10000);
     } catch (e) {
       setError(readBridgeError(e));
@@ -189,10 +201,20 @@ export function SettingsPanel({ themeColors }: SettingsPanelProps) {
     }
   }
 
+  /** What Clear cache would free now (previews plus Character Search scans). */
+  async function refreshCacheSize() {
+    try {
+      setCacheSize(await invoke<CacheSize>("app_cache_size"));
+    } catch {
+      setCacheSize(null); // the size is only shown, never needed
+    }
+  }
+
   async function clearCache() {
     setClearingCache(true);
     setCacheNotice(null);
     setCacheError(null);
+    const hadScans = (cacheSize?.characterSearchBytes ?? 0) > 0;
     try {
       const report = await invoke<{ files_removed: number; bytes_freed: number }>("clear_app_cache");
       const files = report.files_removed ?? 0;
@@ -200,17 +222,37 @@ export function SettingsPanel({ themeColors }: SettingsPanelProps) {
       setCacheNotice(
         files === 0
           ? "Cache already empty."
-          : `Cleared ${files} preview file${files === 1 ? "" : "s"} (${formatBytes(bytes)}).`,
+          : `Cleared ${files} saved file${files === 1 ? "" : "s"} (${formatBytes(bytes)}).${hadScans ? " Character Search episodes are scanned again when you press Resume on that page." : ""}`,
       );
-      window.setTimeout(() => setCacheNotice(null), 6000);
+      window.setTimeout(() => setCacheNotice(null), 8000);
     } catch (e) {
       setCacheError(readBridgeError(e));
     } finally {
       setClearingCache(false);
+      void refreshCacheSize();
     }
   }
 
-  function confirmSwitchMode(mode: "cpu" | "gpu") {
+  function confirmSwitchMode(mode: "cpu" | "gpu", repair = false) {
+    if (mode === "gpu" && repair) {
+      setConfirmModal({
+        open: true,
+        title: "Repair the graphics card engine?",
+        description: (
+          <p>
+            This downloads the correct graphics card files (about 333 MB) and replaces the old ones, the same repair
+            as the startup screen. No restart needed. Any active song separations will be paused.
+          </p>
+        ),
+        confirmText: "Repair",
+        isDanger: false,
+        onConfirm: () => {
+          closeConfirm();
+          void switchMode(mode, true);
+        },
+      });
+      return;
+    }
     setConfirmModal({
       open: true,
       title: `Switch to ${mode.toUpperCase()} AI engine?`,
@@ -238,6 +280,12 @@ export function SettingsPanel({ themeColors }: SettingsPanelProps) {
       description: (
         <p>
           Delete all saved video previews? They will be created again the next time you open the video page.
+          {(cacheSize?.characterSearchBytes ?? 0) > 0 && (
+            <>
+              {" "}This also deletes Character Search&apos;s saved scans ({formatBytes(cacheSize!.characterSearchBytes)}): its
+              episodes will need a new scan, which waits until you press Resume on that page.
+            </>
+          )}
         </p>
       ),
       confirmText: "Clear cache",
@@ -314,6 +362,7 @@ export function SettingsPanel({ themeColors }: SettingsPanelProps) {
               clearingCache={clearingCache}
               cacheNotice={cacheNotice}
               cacheError={cacheError}
+              cacheSize={cacheSize}
               clearCache={confirmClearCache}
             />
           </>

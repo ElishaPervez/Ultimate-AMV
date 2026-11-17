@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle, ArrowRight, Cpu, Loader2, RefreshCw, Zap } from "lucide-react";
 import { SetupWizard } from "../SetupWizard";
+import { announceAiEngineChanged } from "../lib/aiEngineEvents";
 import { parseBridgePayload, readBridgeError } from "../utils/bridge";
 import type { AppConfig } from "../types/app";
 import type { AudioSetupPlan, AudioSetupProgress } from "../types/audio";
@@ -107,6 +108,7 @@ export function Root() {
       });
 
       await invoke<string>("audio_setup", { mode: startupMode });
+      announceAiEngineChanged();
       await checkStartupDependencies();
     } catch (error) {
       setStartupError(readBridgeError(error));

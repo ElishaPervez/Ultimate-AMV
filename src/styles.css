@@ -4,7 +4,7 @@
    The whole app stylesheet lives in the low-priority `base` layer.
    The app's look (styles/theme.css) sits in the higher-priority
    `theme` layer, so its rules win over base rules WITHOUT needing
-   !important — later layers in this declaration beat earlier ones
+   !important - later layers in this declaration beat earlier ones
    regardless of selector specificity.
 
    Order (lowest -> highest priority):
@@ -31,10 +31,11 @@
 @import "./styles/new-audio.css" layer(base);
 @import "./styles/interpolate.css" layer(base);
 @import "./styles/deadframe.css" layer(base);
+@import "./styles/charsearch.css" layer(base);
 @import "./styles/modals.css" layer(base);
 @import "./styles/components.css" layer(base);
 
-/* The app's look — token redefinitions + targeted overrides on top of base. */
+/* The app's look - token redefinitions + targeted overrides on top of base. */
 @import "./styles/theme.css" layer(theme);
 
 /* Smoked-glass material for wallpaper mode. Same `theme` layer, imported

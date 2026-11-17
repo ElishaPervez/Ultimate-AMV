@@ -93,6 +93,9 @@ class TestSetConfig(unittest.TestCase):
             "scene_preview_height": 240,
             "clip_preview_speed": 1.0,
             "tsukyio_api_key": "",
+            "enable_project_sync": False,
+            "character_search_matcher": "ccip",
+            "character_search_detector": "head",
         }
         payload.update(overrides)
         mock_emit.assert_called_once_with(payload)

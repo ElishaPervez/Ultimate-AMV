@@ -6,6 +6,7 @@ use tauri::async_runtime::Mutex as AsyncMutex;
 use tokio::process::Child as AsyncChild;
 
 mod audio_cmds;
+mod charsearch_cmds;
 mod background_img;
 mod clips;
 mod config;
@@ -70,12 +71,20 @@ pub(crate) static AUDIO_CHILD_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new(
 pub(crate) static CLIP_CHILD_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 // Cancel is a request for the WHOLE export, not just for the ffmpeg process
 // that happens to be running. An export like smart cut runs five processes back
-// to back per clip, and killing a pid only works while one is actually alive —
+// to back per clip, and killing a pid only works while one is actually alive -
 // a click that lands in the gap between two of them would otherwise be
 // forgotten and the export would carry on. Set on cancel, cleared when a new
 // export starts, checked either side of every clip ffmpeg run.
 pub(crate) static CLIP_CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+// Tests that kill or fill the process slots above take this first, so one
+// test's cancel never stops a process another test is watching.
+#[cfg(test)]
+pub(crate) static PROCESS_SLOT_TEST_LOCK: Mutex<()> = Mutex::new(());
+// Scene Splitter's merged-clip preview encode. Its own slot so a preview made
+// while an export runs never replaces the export's process in CLIP_CHILD_PID
+// (which would leave the export's Cancel unable to stop it).
+pub(crate) static PREVIEW_MERGE_CHILD_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 // Featherweight previews: the in-flight source-proxy ffmpeg build. Mirrors
 // CLIP_CHILD_PID so a new source selection / app teardown cancels it.
 pub(crate) static PROXY_CHILD_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
@@ -94,6 +103,12 @@ pub(crate) static INTERPOLATE_ACTIVE_OUTPUT: OnceLock<Mutex<Option<std::path::Pa
 // interpolation one would make cancelling either feature kill the other's
 // sidecar and delete the wrong half-written file.
 pub(crate) static DEADFRAME_CHILD_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+// Character Search: its own slots, so Scene Splitter's cancel never reaches
+// them and the app's close / the installer still take them down.
+pub(crate) static CHARSEARCH_SCAN_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+pub(crate) static CHARSEARCH_SEARCH_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+pub(crate) static CHARSEARCH_DETECT_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+pub(crate) static CHARSEARCH_GALLERY_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 pub(crate) static DEADFRAME_ACTIVE_OUTPUT: OnceLock<Mutex<Option<std::path::PathBuf>>> =
     OnceLock::new();
 // Raw HANDLE to the Job Object set up by setup_kill_on_close_job().
@@ -131,7 +146,7 @@ fn reveal_in_folder(#[allow(unused_variables)] app: tauri::AppHandle, path: Stri
         {
             use std::os::windows::process::CommandExt;
             // raw_arg: Command::arg would quote the whole thing when the path
-            // has spaces (`"/select,C:\..."`), which explorer can't parse — it
+            // has spaces (`"/select,C:\..."`), which explorer can't parse - it
             // silently opens Documents instead. Explorer also rejects forward
             // slashes in the /select target.
             let native = path.replace('/', "\\");
@@ -279,12 +294,17 @@ fn prepare_for_update() -> Result<(), String> {
     );
     kill_child_pid(&AUDIO_CHILD_PID);
     kill_child_pid(&CLIP_CHILD_PID);
+    kill_child_pid(&PREVIEW_MERGE_CHILD_PID);
     kill_child_pid(&PROXY_CHILD_PID);
     kill_child_pid(&DOWNLOAD_CHILD_PID);
     kill_child_pid(&VIDEO_CHILD_PID);
     kill_child_pid(&BGREMOVE_CHILD_PID);
     kill_child_pid(&INTERPOLATE_CHILD_PID);
     kill_child_pid(&DEADFRAME_CHILD_PID);
+    kill_child_pid(&CHARSEARCH_SCAN_PID);
+    kill_child_pid(&CHARSEARCH_SEARCH_PID);
+    kill_child_pid(&CHARSEARCH_DETECT_PID);
+    kill_child_pid(&CHARSEARCH_GALLERY_PID);
     kill_child_pid(&wallpaper::WALLPAPER_CHILD_PID);
     if let Some(mutex) = CLIP_SERVER.get() {
         let mut guard = mutex.blocking_lock();
@@ -467,12 +487,17 @@ pub fn run() {
                 log_info("app.close", "Application close requested", Value::Null);
                 kill_child_pid(&AUDIO_CHILD_PID);
                 kill_child_pid(&CLIP_CHILD_PID);
+                kill_child_pid(&PREVIEW_MERGE_CHILD_PID);
                 kill_child_pid(&PROXY_CHILD_PID);
                 kill_child_pid(&DOWNLOAD_CHILD_PID);
                 kill_child_pid(&VIDEO_CHILD_PID);
                 kill_child_pid(&BGREMOVE_CHILD_PID);
                 kill_child_pid(&INTERPOLATE_CHILD_PID);
                 kill_child_pid(&DEADFRAME_CHILD_PID);
+                kill_child_pid(&CHARSEARCH_SCAN_PID);
+                kill_child_pid(&CHARSEARCH_SEARCH_PID);
+                kill_child_pid(&CHARSEARCH_DETECT_PID);
+                kill_child_pid(&CHARSEARCH_GALLERY_PID);
                 kill_child_pid(&wallpaper::WALLPAPER_CHILD_PID);
 
                 // Kill persistent server
@@ -490,6 +515,7 @@ pub fn run() {
             logging::app_logs,
             logging::clear_app_logs,
             config::clear_app_cache,
+            config::app_cache_size,
             logging::frontend_log,
             prepare_for_update,
             audio_cmds::audio_extract,
@@ -529,6 +555,7 @@ pub fn run() {
             downloads::inspect_download_formats,
             audio_cmds::cancel_audio,
             clips::cancel_clip,
+            clips::cancel_clip_export,
             downloads::cancel_download,
             cancel_video,
             bgremove_cmds::bgremove_status,
@@ -547,6 +574,25 @@ pub fn run() {
             deadframe_cmds::deadframe_list_folder,
             deadframe_cmds::deadframe_clear_previews,
             deadframe_cmds::cancel_deadframe,
+            charsearch_cmds::charsearch_state,
+            charsearch_cmds::charsearch_add_episodes,
+            charsearch_cmds::charsearch_remove_episode,
+            charsearch_cmds::charsearch_retry_episode,
+            charsearch_cmds::charsearch_set_paused,
+            charsearch_cmds::charsearch_gallery,
+            charsearch_cmds::charsearch_save_pasted_reference,
+            charsearch_cmds::charsearch_save_head_reference,
+            charsearch_cmds::charsearch_import_reference,
+            charsearch_cmds::charsearch_start_search,
+            charsearch_cmds::charsearch_update_characters,
+            charsearch_cmds::charsearch_open_search,
+            charsearch_cmds::charsearch_cancel_search,
+            charsearch_cmds::charsearch_new_search,
+            charsearch_cmds::charsearch_delete_search,
+            charsearch_cmds::charsearch_set_episode_included,
+            charsearch_cmds::charsearch_delete_scan,
+            charsearch_cmds::charsearch_keep_scan,
+            charsearch_cmds::charsearch_dev_set,
             open_path,
             reveal_in_folder,
             tools::tools_status,

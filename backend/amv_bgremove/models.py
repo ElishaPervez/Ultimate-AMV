@@ -90,7 +90,9 @@ def create_session(model_key: str, force_cpu: bool = False):
     # Configure execution providers
     # If not forced to CPU, we prefer CUDA (GPU) if onnxruntime-gpu is available
     providers = None
-    if force_cpu:
+    if force_cpu or _card_too_old():
+        # Cards older than GTX 16 / RTX 20 stay on the processor: the GPU
+        # runtime has no complete code for them (amv_audio/cuda_card.py).
         providers = ["CPUExecutionProvider"]
     else:
         # rembg/onnxruntime will default to available providers, but we can explicitly list them
@@ -140,7 +142,17 @@ def cuda_fallback_message(session, force_cpu: bool):
         return None
     if "CUDAExecutionProvider" in _session_providers(session):
         return None
-    return (
-        "GPU (CUDA) mode was requested but the AI runtime could not use the GPU, "
-        "so this job ran on the CPU. Re-run the GPU setup or switch to CPU Mode."
-    )
+    from amv_audio.cuda_card import compute_capability, processor_reason
+
+    capability = compute_capability()
+    if _card_too_old(capability):
+        return processor_reason(capability)
+    from amv_audio.hardware import REPAIR_REASON, UNAVAILABLE_REASON, gpu_runtime_needs_repair
+
+    return REPAIR_REASON if gpu_runtime_needs_repair() else UNAVAILABLE_REASON
+
+
+def _card_too_old(capability=None):
+    from amv_audio.cuda_card import card_too_old, compute_capability
+
+    return card_too_old(capability if capability is not None else compute_capability())

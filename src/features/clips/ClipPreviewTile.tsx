@@ -17,11 +17,11 @@ import {
 
 // Tiny epsilon (seconds) below which a segment is treated as starting at the
 // head of its source file, so we keep its opening frames (no inward start
-// margin). Roughly half a frame at 60fps — well under any real scene gap.
+// margin). Roughly half a frame at 60fps - well under any real scene gap.
 const HEAD_START_EPSILON_SEC = 0.008;
 
 /**
- * SHARED MARGIN HELPER — the single source of truth for OffsetVideoLayer's
+ * SHARED MARGIN HELPER - the single source of truth for OffsetVideoLayer's
  * inward-margined loop window.
  *
  * Reproduces VERBATIM the prior inline window math (raw startMarginFrames/fps
@@ -29,7 +29,7 @@ const HEAD_START_EPSILON_SEC = 0.008;
  * and adds ONE head exemption: when the segment's OWN file-relative start is at
  * (or before) the head epsilon, the inward START margin is skipped so a scene
  * that begins at 0 keeps its opening frames. The exemption keys on the
- * file-relative start VALUE only — never on any global index or position.
+ * file-relative start VALUE only - never on any global index or position.
  *
  * Inputs are file-relative seconds (sourceStart/sourceEnd of ONE segment).
  * Returns the margined [startSec, endSec] to hand to useOffsetLoop.
@@ -163,10 +163,15 @@ export function ClipPreviewTile({
   playbackPending = false,
   mayMountVideo = false,
   justMerged = false,
+  posterSrc,
   onClick,
   onToggleSelect,
 }: {
   clip: ClipPreviewItem;
+  /** A still picture already on disk (Character Search shows the still its
+   * scan saved). Used as the base layer when there is no animated preview;
+   * nothing is rendered to make it. Scene Splitter does not pass it. */
+  posterSrc?: string;
   selected: boolean;
   mergeMode: boolean;
   /* SINGLE-SOURCE MERGES ONLY: true while a merge is locked to a different
@@ -180,11 +185,11 @@ export function ClipPreviewTile({
   activationEpoch: number;
   clipHoverPreview: boolean;
   /* DEV TOOLS: featherweight flag (config-gated; prod default false). When off,
-   * the tile renders byte-for-byte as before — pure WebP grid. */
+   * the tile renders byte-for-byte as before - pure WebP grid. */
   featherweightEnabled: boolean;
   /** Playback speed for featherweight grid tiles. Legacy WebP previews ignore it. */
   previewRate?: number;
-  /* STEP D — GRACEFUL POSTER. featherweight only: true while a playback source
+  /* STEP D - GRACEFUL POSTER. featherweight only: true while a playback source
    * for this tile is genuinely being resolved/built (plan probe in flight or the
    * shared proxy still building). When false AND there's no playbackSrc, a merge
    * shows a STATIC "Merged · N clips" card instead of an indefinite spinner.
@@ -216,9 +221,12 @@ export function ClipPreviewTile({
   const shouldPlay = Boolean(previewRange) && playable && !paused && isPlayActive;
   // In featherweight mode the tile never shows a baked WebP, so don't bake a
   // thumbnail from one (previewRange is null anyway). Flag-off path unchanged.
-  const thumbnail = useWebpThumbnail(featherweightEnabled ? undefined : previewRange?.src);
+  const webpThumbnail = useWebpThumbnail(featherweightEnabled ? undefined : previewRange?.src);
+  const [posterFailed, setPosterFailed] = React.useState(false);
+  React.useEffect(() => setPosterFailed(false), [posterSrc]);
+  const thumbnail = webpThumbnail ?? (posterSrc && !posterFailed ? posterSrc : null);
 
-  // Featherweight offset <video> gate — DECOUPLED from WebP readiness. The live
+  // Featherweight offset <video> gate - DECOUPLED from WebP readiness. The live
   // <video> mounts on PLAYBACK readiness, not on the baked WebP existing:
   //   - the featherweight flag is on (config-gated; prod default false),
   //   - the panel's central geometry-driven mount set granted this tile a slot
@@ -238,7 +246,7 @@ export function ClipPreviewTile({
   // outside the capped set still plays on hover (at most one extra decoder beyond
   // the cap, which the ceiling is chosen conservatively to absorb).
   const featherweightPlayReady = (mayMountVideo || isHovered) && !paused && isPlayActive;
-  // STEP C — a NON-contiguous single-source merge (jumping playlist) is the only
+  // STEP C - a NON-contiguous single-source merge (jumping playlist) is the only
   // case routed through OffsetPlaylistLayer: a unified clip that is NOT contiguous.
   // Single clips and contiguous merges keep OffsetVideoLayer. The two gates are
   // mutually exclusive (useOffsetVideo excludes the non-contiguous-merge case).
@@ -258,12 +266,12 @@ export function ClipPreviewTile({
     !videoErrored;
   // Either live layer counts as "the video is up" for the neutral placeholder.
   const useOffsetLive = useOffsetVideo || useOffsetPlaylist;
-  // STEP D — GRACEFUL POSTER. A featherweight MERGE with no resolvable
+  // STEP D - GRACEFUL POSTER. A featherweight MERGE with no resolvable
   // playbackSrc and nothing pending (proxy not yet built / unplayable source)
   // must NOT spin forever: show a static "Merged · N clips" card instead. The
   // spinner is reserved for a build that is genuinely in-flight (playbackPending).
   // Single clips and contiguous merges keep their current loading behavior.
-  // FIX B — also cover the built-then-errored merge: a proxy that built
+  // FIX B - also cover the built-then-errored merge: a proxy that built
   // (clip.playbackSrc set) but whose <video> then errored latches videoErrored,
   // so the live layer is torn down. Without `|| videoErrored` here neither the
   // live layer nor the poster would show -> spinner forever. Single clips
@@ -276,7 +284,7 @@ export function ClipPreviewTile({
   // Featherweight: the base layer is always the neutral placeholder (never a
   // baked WebP). It "loads" whenever this tile is in the play window but the
   // live <video> isn't up yet (load gap / beyond budget / plan not resolved)
-  // — EXCEPT a merge with no source and no pending build, which shows the static
+  // - EXCEPT a merge with no source and no pending build, which shows the static
   // merged poster (no spinner) instead. Flag-off keeps the WebP-driven
   // placeholderLoading verbatim.
   const placeholderLoading = featherweightEnabled
@@ -293,7 +301,7 @@ export function ClipPreviewTile({
   // and the CSS progress bar restart in lockstep. Init is 0 (NOT
   // Date.now()) so Virtuoso scroll-recycle remounts reuse the browser's
   // disk-decoded WebP cache instead of re-fetching every time a tile
-  // re-enters the overscan window — a per-mount-unique URL would
+  // re-enters the overscan window - a per-mount-unique URL would
   // re-decode the entire visible grid on every long scroll.
   const [playToken, setPlayToken] = React.useState(0);
   const wasPlayingRef = React.useRef(shouldPlay);
@@ -329,15 +337,20 @@ export function ClipPreviewTile({
       >
         {/* Base layer: the static thumbnail when we have one, placeholder otherwise. */}
         {/* Stays mounted while shouldPlay flips so the animated WebP fades in over */}
-        {/* a matching frame instead of an empty/stale slot — fixes hover ghost-morph. */}
+        {/* a matching frame instead of an empty/stale slot - fixes hover ghost-morph. */}
         {thumbnail ? (
-          <img src={thumbnail} alt="" className="is-ready clip-static-thumbnail" />
+          <img
+            src={thumbnail}
+            alt=""
+            className="is-ready clip-static-thumbnail"
+            onError={thumbnail === posterSrc ? () => setPosterFailed(true) : undefined}
+          />
         ) : (
           <span
             className={`clip-video-placeholder ${((!featherweightEnabled && shouldPlay && !isReady) || placeholderLoading) ? "is-loading" : ""}`}
           />
         )}
-        {/* STEP D — GRACEFUL POSTER. A featherweight merge with no resolvable */}
+        {/* STEP D - GRACEFUL POSTER. A featherweight merge with no resolvable */}
         {/* playbackSrc and nothing building shows a neutral static card instead */}
         {/* of an indefinite spinner (fixes the reported infinite-spinner). */}
         {showMergedPoster && (
@@ -350,7 +363,7 @@ export function ClipPreviewTile({
             </span>
           </span>
         )}
-        {/* DEV TOOLS: featherweight offset <video> — replaces the animated WebP */}
+        {/* DEV TOOLS: featherweight offset <video> - replaces the animated WebP */}
         {/* overlay for this tile when the flag is on, this tile is inside the */}
         {/* IntersectionObserver play area, and the source's playbackSrc resolved. */}
         {/* On any <video> error it latches back to the WebP path below. */}
@@ -361,12 +374,12 @@ export function ClipPreviewTile({
             sourceStart={clip.sourceStart}
             sourceEnd={clip.sourceEnd}
             fps={clip.fps}
-            /* STEP D — CONTIGUOUS MERGE: a unified clip's sourceStart/sourceEnd
+            /* STEP D - CONTIGUOUS MERGE: a unified clip's sourceStart/sourceEnd
              * are a SYNTHETIC summary range, not real file times, so the layer's
              * own margin math would window the wrong span. Hand it the explicit
              * [previewStart, previewEnd] window (the joined continuous range on the
              * single shared source) instead. Single clips pass nothing here, so
-             * they keep using the margin helper on their real source times —
+             * they keep using the margin helper on their real source times -
              * byte-for-byte unchanged. */
             previewStart={clip.isContiguous ? clip.previewStart : undefined}
             previewEnd={clip.isContiguous ? clip.previewEnd : undefined}
@@ -374,7 +387,7 @@ export function ClipPreviewTile({
             onError={() => setVideoErrored(true)}
           />
         ) : useOffsetPlaylist && clip.playbackSrc ? (
-          /* STEP C — NON-CONTIGUOUS MERGE: a jumping single-source playlist. ONE
+          /* STEP C - NON-CONTIGUOUS MERGE: a jumping single-source playlist. ONE
            * <video> on the shared playbackSrc, driven through usePlaylistLoop over
            * the stored-order per-segment [previewStart, previewEnd] windows. Mutually
            * exclusive with OffsetVideoLayer above (a unified non-contiguous clip is
@@ -387,7 +400,7 @@ export function ClipPreviewTile({
             onError={() => setVideoErrored(true)}
           />
         ) : (
-          /* Legacy animated-WebP overlay — flag-off only. In featherweight mode
+          /* Legacy animated-WebP overlay - flag-off only. In featherweight mode
            * the live <video> above is the sole motion layer; non-playing tiles
            * keep the neutral placeholder. */
           !featherweightEnabled &&
@@ -418,7 +431,7 @@ export function ClipPreviewTile({
             clip.label. Only merged clips still need a top-left badge. */}
         {clip.isUnified && (
           <span className="clip-source-badge">
-            {/* STEP D — featherweight surfaces the merge fan-in count ("Merged
+            {/* STEP D - featherweight surfaces the merge fan-in count ("Merged
                 x3"); flag-off keeps the literal "Merged" badge byte-for-byte. */}
             {featherweightEnabled
               ? `Merged x${clip.segmentCount ?? clip.segments?.length ?? 0}`
@@ -505,7 +518,7 @@ function useVideoHasFrame(
  * playsInline <video> on the resolved playbackSrc and loops the margined window
  * [sourceStart + startMargin, sourceEnd - endMargin] via the PROVEN useOffsetLoop
  * hook (rVFC, timeupdate fallback). Reads margins / forceFallback from the shared
- * tunables store — in prod that store equals the baked constants, so this is a
+ * tunables store - in prod that store equals the baked constants, so this is a
  * constant read; in DEV the panel live-edits it. Reports its boundary overshoot
  * to the DEV metrics registry so the panel's live readout works. */
 function OffsetVideoLayer({
@@ -527,7 +540,7 @@ function OffsetVideoLayer({
   /* OPTIONAL explicit inward-padded loop window (seconds on the playback
    * source). When BOTH are finite this window is used verbatim; otherwise the
    * layer falls back to its own sourceStart/sourceEnd margin computation. A
-   * caller that passes neither behaves byte-for-byte as before — pure superset. */
+   * caller that passes neither behaves byte-for-byte as before - pure superset. */
   previewStart?: number;
   previewEnd?: number;
   rate: number;
@@ -537,7 +550,7 @@ function OffsetVideoLayer({
   const tunables = usePreviewTunables();
 
   // Per-clip progress bar fill: driven imperatively from the offset-video's real
-  // rVFC position (useOffsetLoop onProgress) — zero React re-render per frame.
+  // rVFC position (useOffsetLoop onProgress) - zero React re-render per frame.
   const progressFillRef = React.useRef<HTMLSpanElement | null>(null);
   const handleProgress = React.useCallback((p: number) => {
     const el = progressFillRef.current;
@@ -552,7 +565,7 @@ function OffsetVideoLayer({
   //    degenerate-window guard) plus the head exemption. A caller that passes no
   //    previewStart/End behaves byte-for-byte as before.
   // Either way useOffsetLoop receives the margined window and never touches the
-  // raw seam — turn the loop around a few frames BEFORE the cut, start a few
+  // raw seam - turn the loop around a few frames BEFORE the cut, start a few
   // frames AFTER it, so the loop never shows the adjacent scene's frame.
   const hasExplicitWindow =
     Number.isFinite(previewStart) &&
@@ -643,7 +656,7 @@ function OffsetVideoLayer({
         </span>
       )}
       {/* Per-clip progress bar, driven imperatively (scaleX) from the offset-video's
-          real loop position via handleProgress — no CSS animation, no per-frame React. */}
+          real loop position via handleProgress - no CSS animation, no per-frame React. */}
       <span className="clip-offset-progress" aria-hidden="true">
         <span ref={progressFillRef} className="clip-offset-progress-fill" />
       </span>
@@ -651,16 +664,16 @@ function OffsetVideoLayer({
   );
 }
 
-/* DEV TOOLS: featherweight offset PLAYLIST layer — the OffsetVideoLayer sibling for
+/* DEV TOOLS: featherweight offset PLAYLIST layer - the OffsetVideoLayer sibling for
  * a NON-contiguous single-source merge. Mounts ONE muted, playsInline <video> on the
  * merge's single shared playbackSrc and plays the clip's per-segment
  * [previewStart, previewEnd] windows back-to-back (STORED array order authoritative)
- * via the STANDALONE usePlaylistLoop hook (rVFC + timeupdate, duplicated engine — it
+ * via the STANDALONE usePlaylistLoop hook (rVFC + timeupdate, duplicated engine - it
  * does NOT touch useOffsetLoop / single-clip playback). Because USER DECISIONS lock
- * merges to a single source, every advance is a same-file seek — no src swap.
+ * merges to a single source, every advance is a same-file seek - no src swap.
  *
  * Uses the SAME imperative-src management as OffsetVideoLayer (set video.src in a [src]
- * effect, removeAttribute('src')+load() in its cleanup; NO declarative src prop) — this
+ * effect, removeAttribute('src')+load() in its cleanup; NO declarative src prop) - this
  * preserves the black-tile fix where a declarative src stripped on a StrictMode /
  * effect re-run was never re-applied. onError latches videoErrored in the parent. */
 function OffsetPlaylistLayer({
@@ -702,8 +715,8 @@ function OffsetPlaylistLayer({
   );
   const segCount = playlistSegments.length;
 
-  // STEP D — SEGMENTED FILMSTRIP + NOW-PLAYING PILL, driven imperatively from the
-  // playlist loop's real rVFC position (usePlaylistLoop onProgress) — zero React
+  // STEP D - SEGMENTED FILMSTRIP + NOW-PLAYING PILL, driven imperatively from the
+  // playlist loop's real rVFC position (usePlaylistLoop onProgress) - zero React
   // re-render per frame, mirroring the single-clip clip-offset-progress approach.
   //  - cellFillRefs: one fill <span> per segment cell (STRICT clip.segments order).
   //    Cells BEFORE the active index render full (scaleX 1), the ACTIVE cell fills
@@ -799,7 +812,7 @@ function OffsetPlaylistLayer({
           <span />
         </span>
       )}
-      {/* STEP D — SEGMENTED FILMSTRIP: one proportional cell per playlist segment
+      {/* STEP D - SEGMENTED FILMSTRIP: one proportional cell per playlist segment
           (STRICT clip.segments order), thin dividers between. The active cell fills
           imperatively (scaleX) via handleProgress; cells before it are full, after it
           empty. Cell flex-basis is proportional to each window's duration (nice-to-have);
@@ -821,7 +834,7 @@ function OffsetPlaylistLayer({
           </span>
         ))}
       </span>
-      {/* STEP D — NOW-PLAYING PILL: 'i/N' indicator shown on hover (CSS-gated on the
+      {/* STEP D - NOW-PLAYING PILL: 'i/N' indicator shown on hover (CSS-gated on the
           tile's :hover). Text updated imperatively from handleProgress. */}
       {segCount > 1 && (
         <span className="clip-now-playing-pill" aria-hidden="true">

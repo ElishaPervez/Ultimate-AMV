@@ -161,7 +161,7 @@ class TestConfigPayloadDefaults:
 
 
 # ---------------------------------------------------------------------------
-# set_config — force_cpu
+# set_config - force_cpu
 # ---------------------------------------------------------------------------
 
 class TestSetConfigForceCpu:
@@ -202,7 +202,7 @@ class TestSetConfigForceCpu:
 
 
 # ---------------------------------------------------------------------------
-# set_config — setup_type
+# set_config - setup_type
 # ---------------------------------------------------------------------------
 
 class TestSetConfigSetupType:
@@ -230,7 +230,7 @@ class TestSetConfigSetupType:
 
 
 # ---------------------------------------------------------------------------
-# set_config — clip_extraction_mode
+# set_config - clip_extraction_mode
 # ---------------------------------------------------------------------------
 
 class TestSetConfigClipExtractionMode:
@@ -281,7 +281,7 @@ class TestSetConfigClipExtractionMode:
 
 
 # ---------------------------------------------------------------------------
-# set_config — setup_complete
+# set_config - setup_complete
 # ---------------------------------------------------------------------------
 
 class TestSetConfigSetupComplete:
@@ -307,7 +307,7 @@ class TestSetConfigSetupComplete:
 
 
 # ---------------------------------------------------------------------------
-# set_config — download_path
+# set_config - download_path
 # ---------------------------------------------------------------------------
 
 class TestSetConfigDownloadPath:
@@ -334,7 +334,7 @@ class TestSetConfigDownloadPath:
 
 
 # ---------------------------------------------------------------------------
-# set_config — provider_url
+# set_config - provider_url
 # ---------------------------------------------------------------------------
 
 class TestSetConfigProviderUrl:
@@ -351,7 +351,7 @@ class TestSetConfigProviderUrl:
 
 
 # ---------------------------------------------------------------------------
-# set_config — theme
+# set_config - theme
 # ---------------------------------------------------------------------------
 
 class TestSetConfigTheme:
@@ -391,7 +391,7 @@ class TestSetConfigTheme:
 
 
 # ---------------------------------------------------------------------------
-# set_config — theme_color_a / theme_color_b
+# set_config - theme_color_a / theme_color_b
 # ---------------------------------------------------------------------------
 
 class TestSetConfigThemeColors:
@@ -434,7 +434,7 @@ class TestSetConfigThemeColors:
 
 
 # ---------------------------------------------------------------------------
-# set_config — background_image
+# set_config - background_image
 # ---------------------------------------------------------------------------
 
 class TestSetConfigBackgroundImage:
@@ -451,7 +451,7 @@ class TestSetConfigBackgroundImage:
 
 
 # ---------------------------------------------------------------------------
-# set_config — background_scale / background_offset_x / background_offset_y
+# set_config - background_scale / background_offset_x / background_offset_y
 # ---------------------------------------------------------------------------
 
 class TestSetConfigBackgroundFloats:
@@ -520,7 +520,7 @@ class TestSetConfigBackgroundFloats:
 
 
 # ---------------------------------------------------------------------------
-# set_config — background_dim / background_blur
+# set_config - background_dim / background_blur
 # ---------------------------------------------------------------------------
 
 class TestSetConfigBackgroundInts:
@@ -589,7 +589,7 @@ class TestSetConfigBackgroundInts:
 
 
 # ---------------------------------------------------------------------------
-# set_config — background_bright_text
+# set_config - background_bright_text
 # ---------------------------------------------------------------------------
 
 class TestSetConfigBackgroundBrightText:
@@ -627,7 +627,7 @@ class TestSetConfigBackgroundBrightText:
 
 
 # ---------------------------------------------------------------------------
-# set_config — audio_output_format
+# set_config - audio_output_format
 # ---------------------------------------------------------------------------
 
 class TestSetConfigAudioOutputFormat:
@@ -661,7 +661,7 @@ class TestSetConfigAudioOutputFormat:
 
 
 # ---------------------------------------------------------------------------
-# set_config — clip_hover_preview
+# set_config - clip_hover_preview
 # ---------------------------------------------------------------------------
 
 class TestSetConfigClipHoverPreview:
@@ -699,7 +699,7 @@ class TestSetConfigClipHoverPreview:
 
 
 # ---------------------------------------------------------------------------
-# set_config — featherweight_previews
+# set_config - featherweight_previews
 # ---------------------------------------------------------------------------
 
 class TestSetConfigFeatherweightPreviews:
@@ -737,7 +737,7 @@ class TestSetConfigFeatherweightPreviews:
 
 
 # ---------------------------------------------------------------------------
-# set_config — clip_preview_speed
+# set_config - clip_preview_speed
 # ---------------------------------------------------------------------------
 
 class TestSetConfigClipPreviewSpeed:
@@ -774,7 +774,7 @@ class TestSetConfigClipPreviewSpeed:
 
 
 # ---------------------------------------------------------------------------
-# set_config — scene_preview_height (max preview-proxy height; preset-snapped)
+# set_config - scene_preview_height (max preview-proxy height; preset-snapped)
 # ---------------------------------------------------------------------------
 
 class TestSetConfigScenePreviewHeight:
@@ -872,7 +872,48 @@ class TestSetConfigEnableProjectSync:
 
 
 # ---------------------------------------------------------------------------
-# set_config — unknown key (actual behavior: silent accept, saves, emits config)
+# set_config - character search matcher and detector
+# ---------------------------------------------------------------------------
+
+class TestSetConfigCharacterSearch:
+    def test_defaults_are_in_the_payload(self):
+        from audio_cli import _config_payload
+        payload = _config_payload({})
+        assert payload["character_search_matcher"] == "ccip"
+        assert payload["character_search_detector"] == "head"
+
+    @pytest.mark.parametrize("key,value", [
+        ("character_search_matcher", "web-standin"),
+        ("character_search_detector", "person"),
+    ])
+    @patch("audio_cli.emit")
+    @patch("audio_cli.save_config")
+    @patch("audio_cli.load_config")
+    def test_valid_values_are_saved(self, mock_load, mock_save, mock_emit, key, value):
+        mock_load.return_value = base_cfg()
+        from audio_cli import set_config
+        assert set_config(key, value) is None
+        assert mock_save.call_args[0][0][key] == value
+        assert mock_emit.call_args[0][0][key] == value
+
+    @pytest.mark.parametrize("key,value", [
+        ("character_search_matcher", "no-such-matcher"),
+        ("character_search_detector", "halfbody"),
+    ])
+    @patch("audio_cli.emit")
+    @patch("audio_cli.save_config")
+    @patch("audio_cli.load_config")
+    def test_invalid_values_are_rejected(self, mock_load, mock_save, mock_emit, key, value):
+        mock_load.return_value = base_cfg()
+        from audio_cli import set_config
+        assert set_config(key, value) == 1
+        mock_save.assert_not_called()
+        payload = mock_emit.call_args[0][0]
+        assert payload["type"] == "error" and key in payload["message"]
+
+
+# ---------------------------------------------------------------------------
+# set_config - unknown key (actual behavior: silent accept, saves, emits config)
 # ---------------------------------------------------------------------------
 
 class TestSetConfigUnknownKey:
@@ -880,7 +921,7 @@ class TestSetConfigUnknownKey:
     set_config has no else/catch-all for unknown keys.
     The function falls through all elif branches, calls save_config with the
     unchanged dict (the unknown key is NOT added), then emits _config_payload.
-    Return value is None (not 1). This is the actual behavior — test encodes it.
+    Return value is None (not 1). This is the actual behavior - test encodes it.
     """
 
     @patch("audio_cli.emit")
@@ -890,7 +931,7 @@ class TestSetConfigUnknownKey:
         mock_load.return_value = base_cfg()
         from audio_cli import set_config
         result = set_config("nonexistent_key", "anything")
-        # No error branch — falls through all elif, returns None
+        # No error branch - falls through all elif, returns None
         assert result is None
 
     @patch("audio_cli.emit")

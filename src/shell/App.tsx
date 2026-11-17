@@ -17,6 +17,7 @@ import {
   Music2,
   PanelLeftClose,
   PanelLeftOpen,
+  ScanFace,
   Scissors,
   ScrollText,
   Settings,
@@ -35,6 +36,7 @@ import type { DownloaderTab } from "../types/download";
 import { NewAudioExtractionPanel } from "../features/audio/NewAudioExtractionPanel";
 import { MediaToAudioPanel } from "../features/audio/MediaToAudioPanel";
 import { ClipExtractorPanel } from "../features/clips/ClipExtractorPanel";
+import { CharacterSearchPanel } from "../features/charsearch/CharacterSearchPanel";
 import { DownloaderPanel } from "../features/downloader/DownloaderPanel";
 import { LogsPanel } from "../features/logs/LogsPanel";
 import { BackgroundCustomizer } from "../features/settings/BackgroundCustomizer";
@@ -49,27 +51,16 @@ import { HomePanel } from "../features/home/HomePanel";
 import { TsukyioPanel } from "../features/tsukyio/TsukyioPanel";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { WindowChrome } from "./WindowChrome";
-/* TEMP: offset-playback spike — remove after evaluation */
+/* TEMP: offset-playback spike - remove after evaluation */
 import { OffsetSpike } from "../dev/OffsetSpike";
-/* DEV TOOLS: featherweight-preview tuning panel — bake values then delete */
+/* DEV TOOLS: featherweight-preview tuning panel - bake values then delete */
 import { PreviewDevTools } from "../dev/PreviewDevTools";
-/* DEV TOOLS: verifies window-driven UI scaling — keep while resizing work is live */
+/* DEV TOOLS: verifies window-driven UI scaling - keep while resizing work is live */
 import { OverflowInspector } from "../dev/OverflowInspector";
+import { DevToolsMenu } from "../dev/DevToolsMenu";
 
 const DISCORD_INVITE_URL = "https://discord.gg/XuJrkeXKh6";
 const GITHUB_ISSUES_URL = "https://github.com/ElishaPervez/Ultimate-AMV/issues";
-
-/* DEV TOOLS: shared style for the fixed dev launcher buttons — delete with the panels */
-const DEV_LAUNCHER_BTN: React.CSSProperties = {
-  background: "#3b82f6",
-  color: "#fff",
-  border: "none",
-  borderRadius: 8,
-  padding: "8px 12px",
-  fontSize: 13,
-  cursor: "pointer",
-  boxShadow: "0 4px 14px rgba(0,0,0,0.4)",
-};
 
 // localStorage key for the persisted sidebar collapsed state. Survives across
 // sessions so the user's compact-rail choice sticks.
@@ -113,6 +104,7 @@ const RAIL_ENTRIES: RailEntry[] = (() => {
     [
       { id: "audio-extraction", label: "Vocal Separation", Icon: AudioLines },
       { id: "clip-hunting", label: "Scene Splitter", Icon: Clapperboard },
+      { id: "character-search", label: "Character Search", Icon: ScanFace },
       { id: "bg-removal", label: "BG Remover", Icon: Sparkles },
       { id: "interpolation", label: "Frame Interpolation", Icon: Gauge },
       { id: "dead-frames", label: "Dead Frame Remover", Icon: Scissors },
@@ -178,6 +170,11 @@ const panelMeta: Record<SectionId, { kicker: string; title: string; stats: strin
     kicker: "Splitter",
     title: "Scene Splitter",
     stats: ["Scene ranges", "Preview", "Export"],
+  },
+  "character-search": {
+    kicker: "Search",
+    title: "Character Search",
+    stats: ["Episodes", "Searches", "Preview"],
   },
   downloader: {
     kicker: "Download",
@@ -250,9 +247,9 @@ export function App() {
   // Whether the sidebar is collapsed to the compact icon rail. Persisted so
   // it sticks across sessions.
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState<boolean>(loadSidebarCollapsed);
-  /* TEMP: offset-playback spike — remove after evaluation */
+  /* TEMP: offset-playback spike - remove after evaluation */
   const [spikeOpen, setSpikeOpen] = React.useState(false);
-  /* DEV TOOLS: featherweight-preview tuning panel — bake values then delete */
+  /* DEV TOOLS: featherweight-preview tuning panel - bake values then delete */
   const [devToolsOpen, setDevToolsOpen] = React.useState(false);
   /* DEV TOOLS: overflow inspector for the window-scaling sweep */
   const [overflowOpen, setOverflowOpen] = React.useState(false);
@@ -273,7 +270,7 @@ export function App() {
     } else if (active !== "settings" && active !== "logs" && active !== "home") {
       setOpenGroups((g) => (g.media ? g : { ...g, media: true }));
     }
-    // Only when the collapsed state flips, not on every navigation — keeping
+    // Only when the collapsed state flips, not on every navigation - keeping
     // groups closed while browsing the expanded sidebar stays the user's call.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sidebarCollapsed]);
@@ -298,8 +295,8 @@ export function App() {
   }, [handleHomeNavigate]);
 
   // Remember the last tool the user opened so Home can offer a one-click way
-  // back. Watching `active` catches every route in — sidebar, icon rail and
-  // Home's own cards — instead of wrapping fourteen separate click handlers.
+  // back. Watching `active` catches every route in - sidebar, icon rail and
+  // Home's own cards - instead of wrapping fourteen separate click handlers.
   React.useEffect(() => {
     recordToolVisit(active);
   }, [active]);
@@ -307,6 +304,14 @@ export function App() {
   const isHome = active === "home";
   const isAudioExtraction = active === "audio-extraction";
   const isClipHunting = active === "clip-hunting";
+  const isCharacterSearch = active === "character-search";
+  // Character Search mounts on its first visit (that visit resumes any episode
+  // scans left unfinished, which the user asked for by adding them) and then
+  // stays mounted, so its live status survives page switches.
+  const [characterSearchVisited, setCharacterSearchVisited] = React.useState(false);
+  React.useEffect(() => {
+    if (isCharacterSearch) setCharacterSearchVisited(true);
+  }, [isCharacterSearch]);
   const isDownloader = active === "downloader";
   const isTsukyio = active === "tsukyio";
   const isAudioConversion = active === "audio-conversion";
@@ -344,7 +349,7 @@ export function App() {
         setThemeColors(colors);
         // The accent color is a sub-axis applied on top of the app's look. Only
         // push the inline `:root` override when the user has DELIBERATELY picked
-        // an accent (preset or custom) through Settings -> Appearance — inline
+        // an accent (preset or custom) through Settings -> Appearance - inline
         // styles beat any cascade layer, so on a fresh/legacy config we leave
         // them off and let the theme stylesheet's own accent show.
         if (hasExplicitAccent(payload)) {
@@ -400,6 +405,8 @@ export function App() {
             ] as const)
             : isClipHunting
               ? ([{ id: "extractor", label: "Scene splitter" }] as const)
+              : isCharacterSearch
+              ? ([{ id: "character-search", label: "Character search" }] as const)
               : isTsukyio
                 ? ([{ id: "vault", label: "Vault" }] as const)
                 : isAudioConversion || isVideoConversion
@@ -414,48 +421,19 @@ export function App() {
       <BackgroundLayer state={liveBg} />
       <WindowChrome />
       <UpdateToast />
-      {/* TEMP: offset-playback spike — remove after evaluation */}
-      {/* DEV TOOLS: featherweight-preview tuning panel — bake values then delete */}
+      {/* TEMP: offset-playback spike - remove after evaluation */}
+      {/* DEV TOOLS: featherweight-preview tuning panel - bake values then delete */}
       {import.meta.env.DEV && (
         <>
+          {/* DEV TOOLS launcher: collapsed "DEV" tab in the title bar strip */}
           {!spikeOpen && !devToolsOpen && (
-            <div
-              style={{
-                position: "fixed",
-                bottom: 16,
-                right: 16,
-                zIndex: 99998,
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-                alignItems: "flex-end",
-              }}
-            >
-              {/* DEV TOOLS launcher */}
-              <button
-                type="button"
-                onClick={() => setDevToolsOpen(true)}
-                style={DEV_LAUNCHER_BTN}
-              >
-                🪶 Preview DevTools
-              </button>
-              {/* TEMP: offset-playback spike launcher */}
-              <button
-                type="button"
-                onClick={() => setSpikeOpen(true)}
-                style={DEV_LAUNCHER_BTN}
-              >
-                🔬 Offset Spike
-              </button>
-              {/* DEV TOOLS: overflow inspector launcher */}
-              <button
-                type="button"
-                onClick={() => setOverflowOpen(true)}
-                style={DEV_LAUNCHER_BTN}
-              >
-                📐 Overflow Inspector
-              </button>
-            </div>
+            <DevToolsMenu
+              items={[
+                { label: "🪶 Preview DevTools", onSelect: () => setDevToolsOpen(true) },
+                { label: "🔬 Offset Spike", onSelect: () => setSpikeOpen(true) },
+                { label: "📐 Overflow Inspector", onSelect: () => setOverflowOpen(true) },
+              ]}
+            />
           )}
           {spikeOpen && <OffsetSpike onClose={() => setSpikeOpen(false)} />}
           {/* DEV TOOLS panel */}
@@ -485,7 +463,7 @@ export function App() {
           aria-label="Primary navigation"
         >
           {/* Brand + collapse toggle. The toggle leads the row, pinned to the
-              LEFT edge with identical geometry in both states — the left edge
+              LEFT edge with identical geometry in both states - the left edge
               is the only part of the sidebar that doesn't move during the
               width animation, so the button stays under the cursor and can be
               clicked repeatedly without re-aiming. */}
@@ -551,7 +529,7 @@ export function App() {
           <div className="sidebar-group">
             <button
               type="button"
-              className={`sidebar-group-header ${["audio-extraction", "clip-hunting", "bg-removal", "interpolation", "dead-frames", "audio-conversion", "video-conversion"].includes(active) ? "is-active" : ""}`}
+              className={`sidebar-group-header ${["audio-extraction", "clip-hunting", "character-search", "bg-removal", "interpolation", "dead-frames", "audio-conversion", "video-conversion"].includes(active) ? "is-active" : ""}`}
               onClick={() => setOpenGroups((g) => ({ ...g, media: !g.media }))}
             >
               <Layers size={18} strokeWidth={2} />
@@ -575,6 +553,14 @@ export function App() {
                 >
                   <Clapperboard size={14} />
                   <span>Scene Splitter</span>
+                </button>
+                <button
+                  type="button"
+                  className={`sidebar-subitem ${active === "character-search" ? "is-active" : ""}`}
+                  onClick={() => setActive("character-search")}
+                >
+                  <ScanFace size={14} />
+                  <span>Character Search</span>
                 </button>
                 <button
                   type="button"
@@ -764,6 +750,13 @@ export function App() {
                     <ClipExtractorPanel active={isClipHunting} />
                   </ErrorBoundary>
                 </div>
+                {characterSearchVisited && (
+                  <div className={`panel-view spring-motion ${isCharacterSearch ? "is-active" : "is-hidden"}`} aria-hidden={!isCharacterSearch}>
+                    <ErrorBoundary name="Character Search">
+                      <CharacterSearchPanel active={isCharacterSearch} />
+                    </ErrorBoundary>
+                  </div>
+                )}
                 <div className={`panel-view spring-motion ${isDownloader ? "is-active" : "is-hidden"}`} aria-hidden={!isDownloader}>
                   <DownloaderPanel active={isDownloader} activeTab={downloaderTab} />
                 </div>
@@ -785,7 +778,7 @@ export function App() {
                 <div className={`panel-view spring-motion ${isDeadFrames ? "is-active" : "is-hidden"}`} aria-hidden={!isDeadFrames}>
                   <DeadFramePanel active={isDeadFrames} />
                 </div>
-                {!isClipHunting && !isDownloader && !isAudioExtraction && !isBgRemoval && !isTsukyio && !isInterpolation && !isDeadFrames && (
+                {!isClipHunting && !isCharacterSearch && !isDownloader &&!isAudioExtraction && !isBgRemoval && !isTsukyio && !isInterpolation && !isDeadFrames && (
                   <div className="panel-view is-active spring-motion">
                     {isHome ? <HomePanel onNavigate={handleHomeNavigate} />
                       : isAudioConversion ? <MediaToAudioPanel />

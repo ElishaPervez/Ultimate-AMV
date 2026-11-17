@@ -12,6 +12,43 @@ pub(crate) struct ClearCacheReport {
     pub bytes_freed: u64,
 }
 
+/// Everything Clear cache deletes. All of it is regenerated on demand, so
+/// wiping it is safe. Don't touch `backgrounds/`, `logs/`, `*.json`, or the
+/// WebView2 browser data: those are user data, not cache. Character Search's
+/// saved scans (`character_search`) are cleared too, through
+/// charsearch_cmds::clear_saved_scans (its episode list must be told).
+const CACHE_DIRS: &[&str] = &[
+    "clip_previews",
+    "scene_clips",
+    "source_proxies",
+    "clip_compat_cache",
+    "bgremove_previews",
+];
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CacheSize {
+    pub bytes: u64,
+    pub character_search_bytes: u64,
+}
+
+/// What Clear cache would free right now, for Settings.
+#[tauri::command]
+pub(crate) async fn app_cache_size(window: tauri::Window) -> Result<CacheSize, String> {
+    let app_data_dir = window
+        .app_handle()
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not resolve app data directory: {error}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let previews: u64 = CACHE_DIRS.iter().map(|name| dir_file_stats(&app_data_dir.join(name)).1).sum();
+        let (_files, scans) = crate::charsearch_cmds::saved_scans_size();
+        CacheSize { bytes: previews + scans, character_search_bytes: scans }
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn dir_file_stats(dir: &Path) -> (u64, u64) {
     let mut files: u64 = 0;
     let mut bytes: u64 = 0;
@@ -47,21 +84,24 @@ pub(crate) async fn clear_app_cache(window: tauri::Window) -> Result<ClearCacheR
         json!({ "app_data_dir": app_data_dir.display().to_string() }),
     );
 
+    let app = window.app_handle().clone();
     let report = tauri::async_runtime::spawn_blocking(move || -> Result<ClearCacheReport, String> {
-        // All of these are regenerated on demand, so wiping them is safe.
-        // Don't touch `backgrounds/`, `logs/`, `*.json`, or the WebView2
-        // browser data — those are user data, not cache.
-        const CACHE_DIRS: &[&str] = &[
-            "clip_previews",
-            "scene_clips",
-            "source_proxies",
-            "clip_compat_cache",
-            "bgremove_previews",
-        ];
-
         let mut total_files = 0u64;
         let mut total_bytes = 0u64;
         let mut first_error: Option<String> = None;
+
+        // Character Search's saved scans (about 150 MB per episode). Its
+        // episodes go back to "Not scanned" with the scan queue paused.
+        match crate::charsearch_cmds::clear_saved_scans(&app) {
+            Ok((files, bytes)) => {
+                total_files += files;
+                total_bytes += bytes;
+            }
+            Err(error) => {
+                log_error("cache.clear.dir_error", &error, json!({ "dir": "character_search" }));
+                first_error = Some(error);
+            }
+        }
 
         for name in CACHE_DIRS {
             let dir = app_data_dir.join(name);

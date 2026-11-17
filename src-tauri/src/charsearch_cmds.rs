@@ -1,0 +1,3193 @@
+//! Character Search page: the episode list, the background scan queue and the
+//! search jobs.
+//!
+//! - The episode list and saved searches live in
+//!   `<app data>\character_searches\library.json` (not touched by Clear cache).
+//! - Episodes are scanned one at a time on a background thread that survives
+//!   page switches. An episode Scene Splitter already detected reuses that
+//!   saved scene list. Otherwise scene detection runs in Character Search's
+//!   OWN process (never Scene Splitter's shared server, so it never shows in
+//!   Scene Splitter's progress bar and Scene Splitter's Cancel never stops it),
+//!   with the same settings, and writes the same saved scene list. On the
+//!   graphics card that process is a `clip_cli.py --server` kept for the whole
+//!   queue, so the model loads once, not once per episode; on the processor it
+//!   is a one-off `clip_cli.py extract`. Then `charsearch_cli.py scan` saves
+//!   every scene's stills, cut-outs and CCIP numbers.
+//! - Once no episode waits for a scan, the same queue runs the "no face
+//!   visible" check (`charsearch_cli.py faces`) over each scanned episode's
+//!   saved stills, once: right after a new scan, and as a one-time catch-up
+//!   for episodes scanned before the check existed. It resumes where it
+//!   stopped; the open search is replayed afterwards to pick up the flags.
+//! - A search runs as a separate short job over the episodes that are ready,
+//!   so it never waits for a scan. The scan job also scores each scene against
+//!   the active search the moment it is scanned (sent on its stdin), which is
+//!   how matches appear during a first scan.
+//! - Every job has its own pid slot, killed with the app and before updates.
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::clips::{
+    read_scene_cache, scene_cache_key, scene_cache_path, scene_detection_cli_args, scene_detection_request,
+    try_persist_scene_cache,
+};
+use crate::config::dir_file_stats;
+use crate::{
+    app_root, app_state_dir, apply_python_env, clear_child_pid, clip_cli_path, cmd, content_fingerprint, kill_child_pid,
+    log_error, log_info, log_warn, python_exe_checked, short_stable_id, store_child_pid,
+    truncate_log_text, CHARSEARCH_DETECT_PID, CHARSEARCH_GALLERY_PID, CHARSEARCH_SCAN_PID, CHARSEARCH_SEARCH_PID,
+};
+
+const LIBRARY_DIR: &str = "character_searches";
+/// Saved scans (stills, heads, fingerprints, scores), written by the Python jobs.
+const SCANS_DIR: &str = "character_search";
+const GPU_RUNTIME_ENV: &str = "ULTIMATE_AMV_CHARSEARCH_GPU_RUNTIME";
+const MODELS_ROOT_ENV: &str = "ULTIMATE_AMV_CHARSEARCH_MODELS_ROOT";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+const STATE_EVENT: &str = "charsearch-state";
+const LINE_EVENT: &str = "charsearch-line";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Episode {
+    id: String,
+    path: String,
+    added_at: u64,
+    ready: bool,
+    /// Scene Splitter mode ("cpu" / "gpu") whose saved scene list the scan used.
+    scene_mode: Option<String>,
+    scene_count: Option<u64>,
+    scan_seconds: Option<f64>,
+    scan_device: Option<String>,
+    /// The "no face visible" check (backend amv_charsearch/faces.py) has run
+    /// over this episode's saved stills. Lists saved before the check
+    /// existed read as false, so those episodes get a one-time catch-up.
+    faces_done: bool,
+    faces_seconds: Option<f64>,
+    faces_device: Option<String>,
+    /// "scan" / "faces" while that work runs; saved, so a list read back with
+    /// it still set means the app was closed or the power went in the middle
+    /// ("Interrupted, will resume"). Cleared when the work ends any other way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    running: Option<String>,
+    /// The file's content fingerprint: the name of its saved scan folder
+    /// (`<app data>\character_search\<fingerprint>`), kept so the scan can be
+    /// found (and offered for deletion) even once the file is gone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+}
+
+/// One character card of a search: its pictures and whether scenes must
+/// show it ("include") or must not ("exclude").
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct SearchCharacter {
+    id: String,
+    name: String,
+    role: String,
+    references: Vec<String>,
+}
+
+const MAX_CHARACTERS: usize = 10;
+const MAX_PICTURES_PER_CHARACTER: usize = 10;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SavedSearch {
+    id: String,
+    name: String,
+    characters: Vec<SearchCharacter>,
+    /// Lists saved before character cards: the one character's pictures.
+    /// Moved into `characters` when the list is read (`upgrade_searches`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    references: Vec<String>,
+    created_at: u64,
+    excluded_episodes: Vec<String>,
+    /// Why the last run failed (a refused picture, a job that crashed). The
+    /// search stays in the list with this reason so the user can fix its
+    /// cards and run it again; cleared when a run starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl SavedSearch {
+    /// Every character with its pictures, in card order, for the Python jobs.
+    /// Whether a scene counts as a match is applied by the page; the job uses
+    /// the role only to decide what a card with no usable picture does (an
+    /// Include card stops the search, an Exclude card is skipped).
+    fn characters_payload(&self) -> Value {
+        Value::Array(
+            self.characters
+                .iter()
+                .map(|c| json!({ "id": c.id, "role": c.role, "images": c.references }))
+                .collect(),
+        )
+    }
+}
+
+/// A search saved before character cards held one list of pictures. It
+/// becomes one included character holding those pictures; unknown roles are
+/// read as include. True when anything changed.
+fn upgrade_searches(library: &mut Library) -> bool {
+    let mut changed = false;
+    for search in &mut library.searches {
+        if search.characters.is_empty() && !search.references.is_empty() {
+            search.characters.push(SearchCharacter {
+                id: format!("{}-c1", search.id),
+                name: "Character 1".to_string(),
+                role: "include".to_string(),
+                references: std::mem::take(&mut search.references),
+            });
+            changed = true;
+        }
+        for (number, character) in search.characters.iter_mut().enumerate() {
+            if character.role != "include" && character.role != "exclude" {
+                character.role = "include".to_string();
+                changed = true;
+            }
+            if character.id.is_empty() {
+                character.id = format!("{}-c{}", search.id, number + 1);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// The characters a search may run with: 1 to 10 cards, each with 1 to 10
+/// pictures, at least one of them included.
+fn check_characters(characters: &[SearchCharacter]) -> Result<(), String> {
+    if characters.is_empty() || characters.iter().all(|c| c.references.is_empty()) {
+        return Err("Add a picture of the character first.".to_string());
+    }
+    if characters.len() > MAX_CHARACTERS {
+        return Err(format!("Use at most {MAX_CHARACTERS} characters for one search."));
+    }
+    if let Some(empty) = characters.iter().find(|c| c.references.is_empty()) {
+        return Err(format!("{} has no picture yet. Add one, or remove that character.", empty.name.trim()));
+    }
+    if characters.iter().any(|c| c.references.len() > MAX_PICTURES_PER_CHARACTER) {
+        return Err(format!("Use at most {MAX_PICTURES_PER_CHARACTER} pictures for one character."));
+    }
+    if !characters.iter().any(|c| c.role != "exclude") {
+        return Err("Set at least one character to Include.".to_string());
+    }
+    Ok(())
+}
+
+fn same_pictures(a: &[SearchCharacter], b: &[SearchCharacter]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.references == y.references)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Library {
+    episodes: Vec<Episode>,
+    searches: Vec<SavedSearch>,
+    /// The scan queue was paused; it stays paused after a restart until the
+    /// user presses Resume.
+    paused: bool,
+}
+
+/// What an episode is doing right now (not saved).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Live {
+    /// "waiting" | "detecting" | "preparing" | "scanning" | "faces" | "ready" | "error"
+    /// ("faces": the episode is searchable and its face check is running)
+    stage: String,
+    percent: Option<f64>,
+    message: Option<String>,
+    device: Option<String>,
+    error: Option<String>,
+    /// The step inside the stage, for the page's status: "scenes" (finding
+    /// scenes), "models", "stills" (reading stills), "characters"
+    /// (recognising characters), "faces" (checking faces).
+    step: Option<String>,
+    /// When this episode's current scan or face check began (ms since 1970),
+    /// for the elapsed time.
+    started_at: Option<u64>,
+    /// This run picks up a scan or face check that was interrupted.
+    resumed: bool,
+    /// Waiting to pick up work that was interrupted (app closed, power cut).
+    interrupted: bool,
+}
+
+impl Live {
+    fn stage(stage: &str) -> Self {
+        Live {
+            stage: stage.to_string(),
+            percent: None,
+            message: None,
+            device: None,
+            error: None,
+            step: None,
+            started_at: None,
+            resumed: false,
+            interrupted: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct DevSettings {
+    gpu_runtime: Option<String>,
+    models_root: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    loaded: bool,
+    library: Library,
+    live: HashMap<String, Live>,
+    paused: bool,
+    clip_mode: String,
+    active_search: Option<String>,
+    scanning: Option<String>,
+    scan_cancel: bool,
+    scan_stdin: Option<ChildStdin>,
+    search_stdin: Option<ChildStdin>,
+    search_running: Option<String>,
+    search_gen: u64,
+    /// Episodes whose face check failed this session, with the reason. Not
+    /// retried on its own (no endless loop when offline); Retry clears it.
+    faces_failed: HashMap<String, String>,
+    /// Said once to the page: the saved list was damaged and recovered (or lost).
+    library_notice: Option<String>,
+    /// The saved scan of the episode just removed, offered for deletion.
+    removed_scan: Option<RemovedScan>,
+    /// The app is installing or repairing its Python parts: nothing of
+    /// Character Search runs until it ends (its jobs use those parts).
+    setup_running: bool,
+}
+
+/// A removed episode's saved scan, which the page offers to delete (about
+/// 150 MB per episode). Kept, re-adding the episode needs no new scan.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemovedScan {
+    fingerprint: String,
+    name: String,
+    bytes: u64,
+}
+
+static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mutex = STATE.get_or_init(|| Mutex::new(State::default()));
+    let mut guard = match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    f(&mut guard)
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn new_id(prefix: &str) -> String {
+    let n = ID_COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!("{prefix}-{}-{n}", now_millis())
+}
+
+fn library_dir() -> PathBuf {
+    app_state_dir().join(LIBRARY_DIR)
+}
+
+/// The file at `path + suffix` (`library.json` -> `library.json.bak`).
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Writes to a temporary name, forces the bytes onto the disk, then renames
+/// over the target: a power cut leaves the old file or the new one, never a
+/// renamed but empty or half-written file.
+fn write_bytes_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = write_synced_tmp(path, bytes)?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// `path + ".tmp"` with the bytes forced onto the disk; the caller renames it.
+fn write_synced_tmp(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = with_suffix(path, ".tmp");
+    let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    Ok(tmp)
+}
+
+fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    write_bytes_durable(path, text.as_bytes())
+}
+
+fn read_library(path: &Path) -> Result<Library, String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    serde_json::from_slice::<Library>(&bytes).map_err(|e| e.to_string())
+}
+
+/// Saves the episode list and saved searches. The file being replaced is
+/// kept as `library.json.bak` first, but only when it reads as a whole list,
+/// so the backup is always the last good copy.
+fn save_library_in(dir: &Path, library: &Library) -> Result<(), String> {
+    let file = dir.join("library.json");
+    let text = serde_json::to_string_pretty(library).map_err(|e| e.to_string())?;
+    let tmp = write_synced_tmp(&file, text.as_bytes())?;
+    if read_library(&file).is_ok() {
+        let _ = fs::rename(&file, with_suffix(&file, ".bak"));
+    }
+    fs::rename(&tmp, &file).map_err(|e| e.to_string())
+}
+
+fn save_library(library: &Library) {
+    if let Err(error) = save_library_in(&library_dir(), library) {
+        log_error("charsearch.library.save.error", "Could not save the character search list", json!({ "error": error }));
+    }
+}
+
+/// Reads the episode list and saved searches, recovering from a damaged
+/// file (a power cut while saving, a disk error) instead of starting empty
+/// and then saving that empty list over everything. Order: the list itself,
+/// a whole temporary file a cut left behind, then the last good copy. A
+/// damaged list is moved aside (`library.damaged-<time>.json`), never
+/// overwritten. Returns the list and, when something was recovered or lost,
+/// a sentence for the page.
+fn load_library_in(dir: &Path) -> (Library, Option<String>) {
+    let file = dir.join("library.json");
+    let damaged = match fs::metadata(&file) {
+        Err(_) => None,
+        Ok(_) => match read_library(&file) {
+            Ok(library) => return (library, None),
+            Err(error) => Some(error),
+        },
+    };
+    let mut kept_as = None;
+    if let Some(error) = &damaged {
+        let aside = dir.join(format!("library.damaged-{}.json", now_millis()));
+        if fs::rename(&file, &aside).is_ok() {
+            kept_as = Some(aside.to_string_lossy().to_string());
+        }
+        log_warn(
+            "charsearch.library.read.error",
+            "The character search list could not be read; recovering",
+            json!({ "error": error, "keptAs": &kept_as }),
+        );
+    }
+    // A temporary file is only left behind when the very last save was cut
+    // off, so a whole one is never older than the backup.
+    for (candidate, newest) in [(with_suffix(&file, ".tmp"), true), (with_suffix(&file, ".bak"), false)] {
+        if let Ok(library) = read_library(&candidate) {
+            log_warn(
+                "charsearch.library.recovered",
+                "The character search list was restored from its last good copy",
+                json!({ "from": candidate.to_string_lossy(), "episodes": library.episodes.len(), "searches": library.searches.len() }),
+            );
+            if let Err(error) = save_library_in(dir, &library) {
+                log_error("charsearch.library.save.error", "Could not save the restored character search list", json!({ "error": error }));
+            }
+            // The newest save cut off just before its rename loses nothing.
+            if newest && damaged.is_none() {
+                return (library, None);
+            }
+            let notice = "The episode list and saved searches were damaged, probably by a power cut, and were restored from the last good copy. Changes from the last moments before it may be missing.";
+            return (library, Some(notice.to_string()));
+        }
+    }
+    let notice = damaged.map(|_| match &kept_as {
+        Some(path) => format!("The episode list and saved searches could not be read and no good copy was found, so the list starts empty. The damaged file was kept as {path}."),
+        None => "The episode list and saved searches could not be read and no good copy was found, so the list starts empty.".to_string(),
+    });
+    (Library::default(), notice)
+}
+
+fn ensure_loaded(state: &mut State) {
+    if state.loaded {
+        return;
+    }
+    state.loaded = true;
+    if state.clip_mode.is_empty() {
+        state.clip_mode = "cpu".to_string();
+    }
+    let (library, notice) = load_library_in(&library_dir());
+    state.library = library;
+    state.library_notice = notice;
+    state.paused = state.library.paused;
+    remove_leftover_tmp_files(&library_dir());
+    if upgrade_episode_paths(&mut state.library, full_path) {
+        log_info("charsearch.library.paths", "Episode paths rewritten to their full names", json!({}));
+        save_library(&state.library);
+    }
+    if upgrade_searches(&mut state.library) {
+        log_info("charsearch.library.characters", "Saved searches moved to character cards", json!({}));
+        save_library(&state.library);
+    }
+    for episode in &state.library.episodes {
+        state.live.insert(episode.id.clone(), live_after_restart(episode));
+    }
+}
+
+/// Deletes the `*.tmp` files a cut-off save left in the list folder, its job
+/// requests and its card pictures. Runs once, after the list was read (which
+/// already used a whole `library.json.tmp` if it needed it); a write takes
+/// milliseconds, so anything older than a minute belongs to no running save.
+fn remove_leftover_tmp_files(dir: &Path) -> usize {
+    let limit = SystemTime::now().checked_sub(Duration::from_secs(60)).unwrap_or(UNIX_EPOCH);
+    let mut removed = 0;
+    for folder in [dir.to_path_buf(), dir.join("jobs"), dir.join("references")] {
+        let Ok(entries) = fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let old = entry.metadata().ok().and_then(|m| m.modified().ok()).map(|t| t < limit).unwrap_or(false);
+            if old && path.is_file() && path.extension().map(|e| e == "tmp").unwrap_or(false) && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        log_info("charsearch.library.leftovers", "Removed half-written files left by an earlier stop", json!({ "removed": removed }));
+    }
+    removed
+}
+
+/// An episode's status when the list is read at start-up. Work still marked
+/// as running was cut off (app closed, power cut): "Interrupted, will resume".
+fn live_after_restart(episode: &Episode) -> Live {
+    let stage = if episode.ready { "ready" } else { "waiting" };
+    Live { interrupted: episode.running.is_some(), ..Live::stage(stage) }
+}
+
+fn file_name(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
+}
+
+/// Longest path classic Windows programs can open by name (MAX_PATH less the
+/// terminating zero), in UTF-16 units.
+const CLASSIC_MAX_PATH: usize = 259;
+
+/// Asks Windows for the long (real) or short (8.3) form of an existing file's
+/// path. None when Windows has no answer (file gone, or short names turned off
+/// on that drive).
+#[cfg(windows)]
+fn windows_path_form(path: &str, long: bool) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetLongPathNameW, GetShortPathNameW};
+
+    // The \\?\ prefix lets both calls read paths past 260 characters whatever
+    // the PC's long path setting is. Only plain drive paths get it.
+    let bytes = path.as_bytes();
+    let prefixed = bytes.len() > 2 && bytes[1] == b':' && bytes[2] == b'\\';
+    let input = if prefixed { format!(r"\\?\{path}") } else { path.to_string() };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&input).encode_wide().chain(std::iter::once(0)).collect();
+    let call = |buffer: Option<&mut [u16]>| unsafe {
+        if long {
+            GetLongPathNameW(PCWSTR(wide.as_ptr()), buffer)
+        } else {
+            GetShortPathNameW(PCWSTR(wide.as_ptr()), buffer)
+        }
+    };
+    let needed = call(None) as usize;
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; needed];
+    let written = call(Some(&mut buffer)) as usize;
+    if written == 0 || written >= buffer.len() {
+        return None;
+    }
+    let text = String::from_utf16(&buffer[..written]).ok()?;
+    Some(if prefixed { text.strip_prefix(r"\\?\").unwrap_or(&text).to_string() } else { text })
+}
+
+#[cfg(not(windows))]
+fn windows_path_form(_path: &str, _long: bool) -> Option<String> {
+    None
+}
+
+/// The real, full path of an episode. Windows hands the file picker and drag
+/// and drop the old short form of any path longer than 260 characters (for
+/// example `D:\ANIME~1\SHOWNA~1\EPISOD~1.MKV`), which the page
+/// then showed as the episode's name. Unchanged when Windows has no long form.
+fn full_path(path: &str) -> String {
+    windows_path_form(path, true).filter(|long| !long.is_empty()).unwrap_or_else(|| path.to_string())
+}
+
+/// The path handed to scene detection and the Python jobs. They open the file
+/// by name, which fails for paths over 260 characters on PCs where Windows'
+/// long path support is off (its default), so a path that long goes to them in
+/// its short form: the same file, a name they can open. Shorter paths, and
+/// drives with short names turned off, go as they are.
+fn tool_path(path: &str) -> String {
+    if path.encode_utf16().count() <= CLASSIC_MAX_PATH {
+        return path.to_string();
+    }
+    windows_path_form(path, false)
+        .filter(|short| !short.is_empty() && short.encode_utf16().count() <= CLASSIC_MAX_PATH)
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Older lists saved the short form the file picker handed over. Rewrites
+/// those to the real path (ids stay, so saved searches and scans still match)
+/// and drops an episode that turns out to be a second copy of one already in
+/// the list. True when anything changed.
+fn upgrade_episode_paths(library: &mut Library, full: impl Fn(&str) -> String) -> bool {
+    let mut changed = false;
+    let mut seen: Vec<String> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    library.episodes.retain_mut(|episode| {
+        let real = full(&episode.path);
+        if real != episode.path {
+            episode.path = real;
+            changed = true;
+        }
+        let key = episode.path.to_lowercase();
+        if seen.contains(&key) {
+            dropped.push(episode.id.clone());
+            changed = true;
+            return false;
+        }
+        seen.push(key);
+        true
+    });
+    for search in &mut library.searches {
+        search.excluded_episodes.retain(|id| !dropped.contains(id));
+    }
+    changed
+}
+
+fn snapshot(state: &State) -> Value {
+    let episodes: Vec<Value> = state
+        .library
+        .episodes
+        .iter()
+        .map(|episode| {
+            let live = state.live.get(&episode.id).cloned().unwrap_or_else(|| Live::stage("waiting"));
+            json!({
+                "id": episode.id,
+                "path": episode.path,
+                "name": file_name(&episode.path),
+                "addedAt": episode.added_at,
+                "ready": episode.ready,
+                "sceneCount": episode.scene_count,
+                "scanSeconds": episode.scan_seconds,
+                "scanDevice": episode.scan_device,
+                "facesDone": episode.faces_done,
+                "facesError": state.faces_failed.get(&episode.id),
+                "status": live.stage,
+                "percent": live.percent,
+                "message": live.message,
+                "device": live.device,
+                "error": live.error,
+                "step": live.step,
+                "startedAt": live.started_at,
+                "resumed": live.resumed,
+                "interrupted": live.interrupted,
+            })
+        })
+        .collect();
+    json!({
+        "episodes": episodes,
+        "searches": state.library.searches,
+        "paused": state.paused,
+        "activeSearchId": state.active_search,
+        "searchRunning": state.search_running,
+        "scanningEpisodeId": state.scanning,
+        "jobDevice": job_device(),
+        "dev": if cfg!(debug_assertions) { Some(dev_settings()) } else { None },
+        "removedScan": state.removed_scan,
+        "setupRunning": state.setup_running,
+    })
+}
+
+// -- dependency setup -----------------------------------------------------------
+
+const SETUP_MESSAGE: &str = "The app is installing or repairing its parts. Search again when that finishes.";
+
+/// The app is about to install or repair its Python parts (Settings engine
+/// switch, setup wizard, repair): every Character Search process is stopped,
+/// since a job running from files being replaced can fail half-way or hold
+/// them open so the install fails. Nothing starts again until
+/// `release_after_dependency_setup`; what was saved is kept and the scan
+/// resumes then.
+pub(crate) fn hold_for_dependency_setup(app: &AppHandle) {
+    with_state(|state| state.setup_running = true);
+    log_info("charsearch.setup.hold", "Stopping character search while the app installs its parts", Value::Null);
+    stop_current_scan();
+    if let Some(search_id) = stop_search_job() {
+        emit_line(app, "search", json!({ "type": "error", "searchId": search_id, "message": SETUP_MESSAGE }));
+    }
+    kill_child_pid(&CHARSEARCH_GALLERY_PID);
+    stop_detect_server();
+    let started = std::time::Instant::now();
+    while with_state(|state| state.scanning.is_some()) && started.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    emit_state(app);
+}
+
+/// The install or repair ended (either way): the scan queue picks up again.
+pub(crate) fn release_after_dependency_setup(app: &AppHandle) {
+    with_state(|state| state.setup_running = false);
+    log_info("charsearch.setup.release", "Character search may run again", Value::Null);
+    kick_worker(app);
+    emit_state(app);
+}
+
+// -- saved scans --------------------------------------------------------------
+
+/// Where the Python jobs keep every episode's saved scan (backend
+/// amv_charsearch/cache.py default_root), one folder per file content.
+fn scans_root() -> PathBuf {
+    app_state_dir().join(SCANS_DIR)
+}
+
+/// The episode's content fingerprint: saved with the episode, or worked out
+/// from the file (None when the file is gone and none was saved).
+fn episode_fingerprint(episode: &Episode) -> Option<String> {
+    episode.fingerprint.clone().or_else(|| content_fingerprint(Path::new(&episode.path)))
+}
+
+/// A fingerprint names a scan folder only when it is plain hex (never a path).
+fn scan_folder_in(root: &Path, fingerprint: &str) -> Option<PathBuf> {
+    let plain = !fingerprint.is_empty() && fingerprint.len() <= 128 && fingerprint.chars().all(|c| c.is_ascii_hexdigit());
+    plain.then(|| root.join(fingerprint))
+}
+
+/// The scan a just-removed episode leaves behind, if it has one and no other
+/// episode in the list uses the same file content.
+fn removed_scan_offer(root: &Path, library: &Library, removed: &Episode, fingerprint: Option<String>) -> Option<RemovedScan> {
+    let fingerprint = fingerprint?;
+    let folder = scan_folder_in(root, &fingerprint)?;
+    if !folder.is_dir() || library.episodes.iter().any(|e| episode_fingerprint(e).as_deref() == Some(fingerprint.as_str())) {
+        return None;
+    }
+    let (_files, bytes) = dir_file_stats(&folder);
+    Some(RemovedScan { fingerprint, name: file_name(&removed.path), bytes })
+}
+
+fn emit_state(app: &AppHandle) {
+    let value = with_state(|state| snapshot(state));
+    let _ = app.emit(STATE_EVENT, value);
+}
+
+fn emit_line(app: &AppHandle, job: &str, line: Value) {
+    let _ = app.emit(LINE_EVENT, json!({ "job": job, "line": line }));
+}
+
+// -- development-only settings ------------------------------------------------
+
+fn dev_file() -> PathBuf {
+    library_dir().join("dev.json")
+}
+
+/// Development builds only: the CUDA 13 runtime folder that lets character
+/// search use the graphics card, and an optional models folder (to show the
+/// first-run download). Release builds always return nothing, and their jobs
+/// never see these variables, even when inherited from the environment.
+pub(crate) fn dev_settings() -> DevSettings {
+    if !cfg!(debug_assertions) {
+        return DevSettings::default();
+    }
+    let mut settings: DevSettings = fs::read_to_string(dev_file())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let clean = |value: Option<String>| value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    settings.gpu_runtime = clean(settings.gpu_runtime).or_else(|| clean(std::env::var(GPU_RUNTIME_ENV).ok()));
+    settings.models_root = clean(settings.models_root).or_else(|| clean(std::env::var(MODELS_ROOT_ENV).ok()));
+    settings
+}
+
+/// "gpu" when the app's AI engine is set up for the graphics card (or a
+/// development build has a GPU runtime folder that exists); otherwise the
+/// processor. The job still reports what really ran: when the graphics card
+/// libraries cannot load, the job runs on the processor and says so.
+fn job_device() -> &'static str {
+    match dev_settings().gpu_runtime {
+        Some(path) if Path::new(&path).is_dir() => "gpu",
+        _ if setup_wants_gpu(&app_state_dir().join("config.json")) => "gpu",
+        _ => "cpu",
+    }
+}
+
+/// True when the saved setup is the graphics card one and the processor is
+/// not forced. A missing or unreadable settings file means the processor.
+fn setup_wants_gpu(config_file: &Path) -> bool {
+    let Some(config) = fs::read_to_string(config_file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return false;
+    };
+    config.get("setup_type").and_then(Value::as_str) == Some("gpu")
+        && config.get("force_cpu").and_then(Value::as_bool) != Some(true)
+}
+
+fn charsearch_command(script: &Path, args: &[&str], background: bool) -> Result<Command, String> {
+    let root = app_root()?;
+    let mut command = cmd(python_exe_checked(&root)?);
+    command.arg("-I").arg(script).args(args).current_dir(&root);
+    apply_python_env(&mut command);
+    command.env_remove(GPU_RUNTIME_ENV).env_remove(MODELS_ROOT_ENV);
+    if cfg!(debug_assertions) {
+        let dev = dev_settings();
+        if let Some(path) = dev.gpu_runtime.filter(|p| Path::new(p).is_dir()) {
+            command.env(GPU_RUNTIME_ENV, path);
+        }
+        if let Some(path) = dev.models_root {
+            command.env(MODELS_ROOT_ENV, path);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // Background scans run below normal priority (their ffmpeg readers
+        // inherit it), so the app and other work stay responsive.
+        let flags = if background { CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS } else { CREATE_NO_WINDOW };
+        command.creation_flags(flags);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = background;
+    Ok(command)
+}
+
+fn charsearch_cli(root: &Path) -> PathBuf {
+    root.join("backend").join("charsearch_cli.py")
+}
+
+fn write_request(name: &str, value: &Value) -> Result<PathBuf, String> {
+    let path = library_dir().join("jobs").join(format!("{name}.json"));
+    write_json_atomic(&path, value)?;
+    Ok(path)
+}
+
+fn stderr_tail(stderr: std::process::ChildStderr) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        const MAX_TAIL: usize = 8 * 1024;
+        let mut tail = String::new();
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            tail.push_str(&line);
+            tail.push('\n');
+            if tail.len() > MAX_TAIL {
+                let cut = tail.len() - MAX_TAIL;
+                tail.drain(..cut);
+            }
+        }
+        tail
+    })
+}
+
+// -- scene lists ----------------------------------------------------------------
+
+fn app_data_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok()
+}
+
+fn saved_scene_list(app: &AppHandle, path: &str, mode: &str) -> Option<Value> {
+    saved_scene_list_in(&app_data_dir(app)?, path, mode)
+}
+
+/// The scene list Scene Splitter (or an earlier Character Search scan) saved
+/// for this file: the same lookup Scene Splitter does, keyed by the file's
+/// content (not its path) and the mode, so a renamed or copied episode still
+/// finds it. Both pages detect with `scene_detection_request`'s settings.
+fn saved_scene_list_in(app_data: &Path, path: &str, mode: &str) -> Option<Value> {
+    let key = scene_cache_key(Path::new(path), mode)?;
+    let payload = read_scene_cache(&scene_cache_path(app_data, &key))?;
+    payload.get("scenes").and_then(Value::as_array).filter(|s| !s.is_empty())?;
+    Some(payload)
+}
+
+/// How a detection's output ended.
+enum DetectOutput {
+    Done(Value),
+    Error(String),
+    /// The output stopped without a result; `started` is true once the
+    /// detector had reported any progress for this episode.
+    Ended { started: bool },
+}
+
+/// Reads detection output up to its result. Progress goes to this episode's
+/// row on the Character Search page only, never to Scene Splitter's events.
+fn read_detection(app: &AppHandle, episode_id: &str, lines: &mut impl Iterator<Item = std::io::Result<String>>) -> DetectOutput {
+    let mut started = false;
+    for line in lines {
+        let Ok(line) = line else { break };
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        match value.get("type").and_then(Value::as_str) {
+            Some("progress") => {
+                started = true;
+                let percent = value.get("percent").and_then(Value::as_f64);
+                with_state(|state| {
+                    let live = state.live.entry(episode_id.to_string()).or_insert_with(|| Live::stage("detecting"));
+                    live.stage = "detecting".to_string();
+                    live.step = Some("scenes".to_string());
+                    live.percent = percent;
+                });
+                emit_state(app);
+            }
+            Some("done") => return DetectOutput::Done(value),
+            Some("error") => {
+                let message = value.get("message").and_then(Value::as_str).unwrap_or("Scene detection failed.");
+                return DetectOutput::Error(message.to_string());
+            }
+            _ => {}
+        }
+    }
+    DetectOutput::Ended { started }
+}
+
+/// Keeps the last 8 KB of a process's error output while it runs (the pipe
+/// must be read or a chatty process blocks on it).
+fn shared_stderr_tail(stderr: std::process::ChildStderr) -> Arc<Mutex<String>> {
+    const MAX_TAIL: usize = 8 * 1024;
+    let tail = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&tail);
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            let mut text = sink.lock().unwrap_or_else(|p| p.into_inner());
+            text.push_str(&line);
+            text.push('\n');
+            if text.len() > MAX_TAIL {
+                let mut cut = text.len() - MAX_TAIL;
+                while !text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                text.drain(..cut);
+            }
+        }
+    });
+    tail
+}
+
+fn tail_text(tail: &Arc<Mutex<String>>) -> String {
+    tail.lock().map(|t| t.trim().to_string()).unwrap_or_default()
+}
+
+/// Character Search's own warm scene detector for graphics-card mode: a
+/// `clip_cli.py --server` process of its own (Scene Splitter keeps a separate
+/// one), started when the queue first needs detection and stopped when the
+/// queue is empty. Its pid sits in CHARSEARCH_DETECT_PID for its whole life,
+/// so Pause, removing the episode being scanned, closing the app and updates
+/// all stop it; Scene Splitter's Cancel never sees it.
+struct DetectServer {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: std::io::Lines<BufReader<ChildStdout>>,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl DetectServer {
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Asks it to quit, and kills it if it has not within two seconds.
+    fn stop(mut self) {
+        let _ = self.stdin.write_all(b"{\"command\":\"quit\"}\n");
+        let _ = self.stdin.flush();
+        for _ in 0..20 {
+            if !self.alive() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        clear_child_pid(&CHARSEARCH_DETECT_PID);
+    }
+}
+
+static DETECT_SERVER: Mutex<Option<DetectServer>> = Mutex::new(None);
+
+fn detect_server_slot() -> std::sync::MutexGuard<'static, Option<DetectServer>> {
+    DETECT_SERVER.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Starts the detector and waits until its model is loaded ("READY").
+fn start_detect_server() -> Result<DetectServer, String> {
+    let root = app_root()?;
+    let script = clip_cli_path(&root);
+    // Only ever started for the graphics card: normal priority, like Scene
+    // Splitter's detector (detection_below_normal).
+    let mut command = charsearch_command(&script, &["--server"], detection_below_normal("gpu"))?;
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| format!("Could not start scene detection: {e}"))?;
+    store_child_pid(&CHARSEARCH_DETECT_PID, child.id());
+    let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        clear_child_pid(&CHARSEARCH_DETECT_PID);
+        return Err("Could not talk to scene detection.".to_string());
+    };
+    let mut server = DetectServer { child, stdin, stdout: BufReader::new(stdout).lines(), stderr: shared_stderr_tail(stderr) };
+    loop {
+        let line = match server.stdout.next() {
+            Some(Ok(line)) => line,
+            _ => {
+                let tail = tail_text(&server.stderr);
+                server.stop();
+                return Err(if tail.is_empty() { "Scene detection stopped while starting.".to_string() } else { truncate_log_text(&tail) });
+            }
+        };
+        let line = line.trim();
+        if line == "READY" {
+            return Ok(server);
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            if value.get("type").and_then(Value::as_str) == Some("error") {
+                let message = value.get("message").and_then(Value::as_str).unwrap_or("Scene detection could not start.").to_string();
+                server.stop();
+                return Err(message);
+            }
+        }
+    }
+}
+
+/// Stops the warm detector (the queue is empty or paused), so its memory and
+/// graphics memory are given back.
+fn stop_detect_server() {
+    let server = detect_server_slot().take();
+    if let Some(server) = server {
+        log_info("charsearch.detect.server.stop", "Stopping character search scene detection", Value::Null);
+        server.stop();
+    }
+}
+
+enum DetectError {
+    /// The warm detector could not be started or had died: a one-off process can still try.
+    NoServer(String),
+    Failed(String),
+}
+
+/// Detection on the warm detector. It is taken out of its slot while in use
+/// and put back only after a clean result; after an error it is stopped (a
+/// graphics card fault leaves that process unusable) and the next episode
+/// starts a fresh one.
+fn detect_with_server(app: &AppHandle, episode_id: &str, path: &str) -> Result<Value, DetectError> {
+    let mut existing = detect_server_slot().take();
+    let still_running = existing.as_mut().map(DetectServer::alive).unwrap_or(false);
+    let (mut server, warm) = match existing {
+        Some(server) if still_running => (server, true),
+        stale => {
+            if let Some(dead) = stale {
+                dead.stop();
+            }
+            let started = std::time::Instant::now();
+            let server = start_detect_server().map_err(DetectError::NoServer)?;
+            log_info(
+                "charsearch.detect.server.ready",
+                "Character search scene detection ready",
+                json!({ "seconds": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0 }),
+            );
+            (server, false)
+        }
+    };
+    log_info("charsearch.detect.start", "Detecting scenes for character search", json!({ "input": path, "mode": "gpu", "warm": warm }));
+    let request = scene_detection_request(path, "gpu");
+    let sent = server
+        .stdin
+        .write_all(format!("{request}\n").as_bytes())
+        .and_then(|_| server.stdin.flush());
+    if let Err(error) = sent {
+        server.stop();
+        return Err(DetectError::NoServer(format!("Could not send to scene detection: {error}")));
+    }
+    match read_detection(app, episode_id, &mut server.stdout) {
+        DetectOutput::Done(payload) => {
+            *detect_server_slot() = Some(server);
+            Ok(payload)
+        }
+        DetectOutput::Error(message) => {
+            server.stop();
+            Err(DetectError::Failed(message))
+        }
+        DetectOutput::Ended { started } => {
+            let tail = tail_text(&server.stderr);
+            server.stop();
+            let message = if tail.is_empty() { "Scene detection stopped without a result.".to_string() } else { truncate_log_text(&tail) };
+            Err(if started { DetectError::Failed(message) } else { DetectError::NoServer(message) })
+        }
+    }
+}
+
+/// Scene detection's process priority. On the graphics card it runs at normal
+/// priority, like Scene Splitter's (the card does the heavy work; below normal
+/// only slowed the processor part that feeds it). On the processor alone it
+/// runs below normal: it takes every core for about a minute per episode, in
+/// the background, and must not make the app or other programs stutter.
+fn detection_below_normal(mode: &str) -> bool {
+    mode != "gpu"
+}
+
+/// Detection as a one-off `clip_cli.py extract` process (processor mode, or
+/// when the warm detector cannot start).
+fn detect_one_shot(app: &AppHandle, episode_id: &str, path: &str, mode: &str) -> Result<Value, String> {
+    let root = app_root()?;
+    let args = scene_detection_cli_args(path, mode);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut command = charsearch_command(&clip_cli_path(&root), &args, detection_below_normal(mode))?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    let mut child = command.spawn().map_err(|e| format!("Could not start scene detection: {e}"))?;
+    store_child_pid(&CHARSEARCH_DETECT_PID, child.id());
+    log_info("charsearch.detect.start", "Detecting scenes for character search", json!({ "input": path, "mode": mode, "warm": false }));
+    let stdout = child.stdout.take().ok_or("Could not read scene detection output")?;
+    let stderr = child.stderr.take().ok_or("Could not read scene detection errors")?;
+    let tail = stderr_tail(stderr);
+    let output = read_detection(app, episode_id, &mut BufReader::new(stdout).lines());
+    if !matches!(output, DetectOutput::Done(_)) {
+        // An error line can come before the process exits; do not wait on it.
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    clear_child_pid(&CHARSEARCH_DETECT_PID);
+    let tail = tail.join().unwrap_or_default();
+    match output {
+        DetectOutput::Done(payload) => Ok(payload),
+        DetectOutput::Error(message) => Err(message),
+        DetectOutput::Ended { .. } => {
+            let tail = tail.trim();
+            Err(if tail.is_empty() {
+                format!("Scene detection stopped without a result (exit code {}).", status.code().unwrap_or(-1))
+            } else {
+                truncate_log_text(tail)
+            })
+        }
+    }
+}
+
+/// Scene detection in Character Search's own process (never Scene Splitter's
+/// shared server), with Scene Splitter's settings. The result is saved where
+/// Scene Splitter looks, so either page reuses it.
+fn detect_scenes(app: &AppHandle, episode_id: &str, path: &str, mode: &str) -> Result<Value, String> {
+    let started = std::time::Instant::now();
+    let mut how = "one-off";
+    let mut result = None;
+    if mode == "gpu" {
+        match detect_with_server(app, episode_id, path) {
+            Ok(payload) => {
+                how = "warm";
+                result = Some(Ok(payload));
+            }
+            Err(DetectError::Failed(message)) => result = Some(Err(message)),
+            Err(DetectError::NoServer(message)) => {
+                if scan_cancelled() {
+                    return Err(message);
+                }
+                log_warn(
+                    "charsearch.detect.server.unavailable",
+                    "Character search scene detection could not use its warm detector; running it once instead",
+                    json!({ "error": &message }),
+                );
+            }
+        }
+    }
+    let result = match result {
+        Some(result) => result,
+        None => detect_one_shot(app, episode_id, path, mode),
+    };
+    if let Ok(payload) = &result {
+        if let Some(dir) = app_data_dir(app) {
+            try_persist_scene_cache(&dir, payload);
+        }
+        log_info(
+            "charsearch.detect.done",
+            "Scene detection for character search finished",
+            json!({
+                "input": path,
+                "mode": mode,
+                "how": how,
+                "scenes": payload.get("sceneCount"),
+                "detectorSeconds": payload.get("totalSeconds"),
+                "seconds": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+            }),
+        );
+    }
+    result
+}
+
+const DAMAGED_FILE_MESSAGE: &str =
+    "This episode could not be read: the file looks incomplete or damaged. Check that it plays, or download it again.";
+
+/// The video tools' wording for a file that is cut short or not a video.
+fn looks_damaged(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["i/o error", "invalid data found", "ebml header parsing failed", "file ended prematurely", "moov atom not found"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// The page shows one short line; the full text (often a video tool's whole
+/// error output) stays in the app log.
+fn short_message(text: &str) -> String {
+    let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").to_string();
+    if line.chars().count() > 220 {
+        format!("{}...", line.chars().take(217).collect::<String>())
+    } else {
+        line
+    }
+}
+
+fn scenes_for_job(payload: &Value) -> (Value, f64) {
+    let scenes: Vec<Value> = payload
+        .get("scenes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|s| json!({ "index": s.get("index"), "start": s.get("start"), "end": s.get("end") }))
+                .collect()
+        })
+        .unwrap_or_default();
+    let fps = payload.get("fps").and_then(Value::as_f64).unwrap_or(24.0);
+    (Value::Array(scenes), fps)
+}
+
+// -- the scan queue -------------------------------------------------------------
+
+fn active_search_payload(state: &State) -> Value {
+    let Some(id) = state.active_search.as_ref() else { return Value::Null };
+    match state.library.searches.iter().find(|s| &s.id == id) {
+        Some(search) => json!({ "searchId": search.id, "characters": search.characters_payload() }),
+        None => Value::Null,
+    }
+}
+
+/// What the background queue does next.
+enum Work {
+    Scan(Episode),
+    Faces(Episode),
+}
+
+fn needs_scan(state: &State, episode: &Episode) -> bool {
+    !episode.ready && state.live.get(&episode.id).map(|l| l.stage != "error").unwrap_or(true)
+}
+
+fn needs_faces(state: &State, episode: &Episode) -> bool {
+    episode.ready && !episode.faces_done && !state.faces_failed.contains_key(&episode.id)
+}
+
+/// Every episode still to scan comes first (new episodes become searchable
+/// sooner), then the face check of each scanned episode that lacks it: right
+/// after a new scan, or the one-time catch-up of older scans.
+fn next_work(state: &State) -> Option<Work> {
+    if state.paused || state.setup_running {
+        return None;
+    }
+    let episodes = &state.library.episodes;
+    if let Some(episode) = episodes.iter().find(|e| needs_scan(state, e)) {
+        return Some(Work::Scan(episode.clone()));
+    }
+    episodes.iter().find(|e| needs_faces(state, e)).cloned().map(Work::Faces)
+}
+
+fn kick_worker(app: &AppHandle) {
+    if WORKER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    thread::spawn(move || {
+        loop {
+            match with_state(|state| next_work(state)) {
+                Some(Work::Scan(episode)) => scan_episode(&app, episode),
+                Some(Work::Faces(episode)) => {
+                    // Scene detection is finished for every episode: give the
+                    // warm detector's memory back before the face check runs.
+                    stop_detect_server();
+                    check_faces(&app, episode);
+                }
+                None => break,
+            }
+        }
+        // Nothing left to detect: give the warm detector's memory back.
+        stop_detect_server();
+        WORKER_RUNNING.store(false, Ordering::SeqCst);
+        if with_state(|state| next_work(state).is_some()) {
+            kick_worker(&app);
+        }
+    });
+}
+
+fn set_live(app: &AppHandle, episode_id: &str, live: Live) {
+    with_state(|state| {
+        state.live.insert(episode_id.to_string(), live);
+    });
+    emit_state(app);
+}
+
+fn scan_cancelled() -> bool {
+    with_state(|state| state.scan_cancel)
+}
+
+/// Marks an episode's scan or face check as running in the saved list, so a
+/// list read back with the mark still on shows "Interrupted, will resume".
+/// Returns true when the mark was already on: this run resumes cut-off work.
+/// The caller saves the list.
+fn mark_running(library: &mut Library, episode_id: &str, work: &str) -> bool {
+    let Some(episode) = library.episodes.iter_mut().find(|e| e.id == episode_id) else { return false };
+    episode.running.replace(work.to_string()).is_some()
+}
+
+/// The start of a scan or face check: the episode's status from now on keeps
+/// when it began (elapsed time) and whether it picks up interrupted work.
+fn begin_work(episode_id: &str, work: &str) -> Live {
+    let resumed = with_state(|state| {
+        state.scanning = Some(episode_id.to_string());
+        state.scan_cancel = false;
+        let interrupted = state.live.get(episode_id).map(|l| l.interrupted).unwrap_or(false);
+        let resumed = mark_running(&mut state.library, episode_id, work);
+        save_library(&state.library);
+        resumed || interrupted
+    });
+    let stage = if work == "faces" { "faces" } else { "detecting" };
+    Live { started_at: Some(now_millis()), resumed, ..Live::stage(stage) }
+}
+
+fn finish_scan(app: &AppHandle, episode_id: &str, live: Live) {
+    with_state(|state| {
+        state.scanning = None;
+        state.scan_stdin = None;
+        state.scan_cancel = false;
+        let was_running = state
+            .library
+            .episodes
+            .iter_mut()
+            .find(|e| e.id == episode_id)
+            .map(|saved| saved.running.take().is_some())
+            .unwrap_or(false);
+        if was_running {
+            save_library(&state.library);
+        }
+        if state.library.episodes.iter().any(|e| e.id == episode_id) {
+            state.live.insert(episode_id.to_string(), live);
+        } else {
+            state.live.remove(episode_id);
+        }
+    });
+    emit_state(app);
+}
+
+fn scan_episode(app: &AppHandle, episode: Episode) {
+    let base = begin_work(&episode.id, "scan");
+    let mode = with_state(|state| state.clip_mode.clone());
+    set_live(app, &episode.id, Live { percent: Some(0.0), step: Some("scenes".to_string()), ..base.clone() });
+    if !Path::new(&episode.path).is_file() {
+        let live = Live { error: Some("The episode file is missing. Was it moved or renamed?".to_string()), ..Live::stage("error") };
+        return finish_scan(app, &episode.id, live);
+    }
+    // Remember where its scan is saved (offered for deletion when removed).
+    if episode.fingerprint.is_none() {
+        if let Some(fingerprint) = content_fingerprint(Path::new(&episode.path)) {
+            with_state(|state| {
+                if let Some(saved) = state.library.episodes.iter_mut().find(|e| e.id == episode.id) {
+                    saved.fingerprint = Some(fingerprint);
+                }
+                save_library(&state.library);
+            });
+        }
+    }
+    let payload = match saved_scene_list(app, &episode.path, &mode) {
+        Some(payload) => payload,
+        None => match detect_scenes(app, &episode.id, &tool_path(&episode.path), &mode) {
+            Ok(payload) => payload,
+            Err(error) => {
+                if scan_cancelled() {
+                    return finish_scan(app, &episode.id, Live::stage("waiting"));
+                }
+                log_error("charsearch.detect.error", "Scene detection failed", json!({ "input": &episode.path, "error": &error }));
+                let message = if looks_damaged(&error) {
+                    DAMAGED_FILE_MESSAGE.to_string()
+                } else {
+                    format!("Scene detection failed: {}", short_message(&error))
+                };
+                return finish_scan(app, &episode.id, Live { error: Some(message), ..Live::stage("error") });
+            }
+        },
+    };
+    if scan_cancelled() {
+        return finish_scan(app, &episode.id, Live::stage("waiting"));
+    }
+    let (scenes, fps) = scenes_for_job(&payload);
+    let scene_count = scenes.as_array().map(|a| a.len() as u64).unwrap_or(0);
+    let search = with_state(|state| active_search_payload(state));
+    let request = json!({
+        "episodeId": episode.id,
+        "episode": tool_path(&episode.path),
+        "scenes": scenes,
+        "fps": fps,
+        "device": job_device(),
+        "search": search,
+    });
+    let result = (|| -> Result<(Value, Option<Value>), String> {
+        let request_path = write_request(&format!("scan-{}", episode.id), &request)?;
+        let root = app_root()?;
+        let request_arg = request_path.to_string_lossy().to_string();
+        let mut command = charsearch_command(&charsearch_cli(&root), &["scan", "--request", &request_arg], true)?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|e| format!("Could not start the character scan: {e}"))?;
+        store_child_pid(&CHARSEARCH_SCAN_PID, child.id());
+        let stdin = child.stdin.take();
+        let cancel_now = with_state(|state| {
+            state.scan_stdin = stdin;
+            state.scan_cancel
+        });
+        if cancel_now {
+            write_to_scan("cancel");
+        }
+        log_info("charsearch.scan.start", "Character scan started", json!({ "input": &episode.path, "scenes": scene_count, "device": job_device() }));
+        let stdout = child.stdout.take().ok_or("Could not read the scan output")?;
+        let stderr = child.stderr.take().ok_or("Could not read the scan errors")?;
+        let tail = stderr_tail(stderr);
+        let mut final_line: Option<Value> = None;
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            match value.get("type").and_then(Value::as_str) {
+                Some("progress") => {
+                    let stage = value.get("stage").and_then(Value::as_str).unwrap_or("scan");
+                    let device = value
+                        .pointer("/devices/matcher")
+                        .and_then(Value::as_str)
+                        .or_else(|| value.pointer("/devices/detector").and_then(Value::as_str))
+                        .map(str::to_string);
+                    let step = if stage == "models" {
+                        Some("models".to_string())
+                    } else {
+                        value.get("step").and_then(Value::as_str).map(str::to_string)
+                    };
+                    let live = Live {
+                        stage: if stage == "models" { "preparing" } else { "scanning" }.to_string(),
+                        percent: value.get("percent").and_then(Value::as_f64),
+                        message: value.get("message").and_then(Value::as_str).map(str::to_string),
+                        device,
+                        step,
+                        ..base.clone()
+                    };
+                    set_live(app, &episode.id, live);
+                }
+                Some("clip") | Some("search-error") | Some("reference-note") | Some("live-search") => {
+                    emit_line(app, "scan", value)
+                }
+                Some("log") => log_info("charsearch.scan.log", "Character scan", value),
+                Some("done") | Some("cancelled") | Some("error") => final_line = Some(value),
+                _ => {}
+            }
+        }
+        let _ = child.wait();
+        clear_child_pid(&CHARSEARCH_SCAN_PID);
+        let tail = tail.join().unwrap_or_default();
+        let tail = if tail.trim().is_empty() { None } else { Some(Value::String(truncate_log_text(tail.trim()))) };
+        Ok((final_line.unwrap_or(Value::Null), tail))
+    })();
+    let (final_line, tail) = match result {
+        Ok(pair) => pair,
+        Err(error) => return finish_scan(app, &episode.id, Live { error: Some(error), ..Live::stage("error") }),
+    };
+    match final_line.get("type").and_then(Value::as_str) {
+        Some("done") => {
+            let device = final_line.pointer("/devices/matcher").and_then(Value::as_str).map(str::to_string);
+            let seconds = final_line.get("elapsedSeconds").and_then(Value::as_f64);
+            log_info("charsearch.scan.done", "Character scan finished", final_line.clone());
+            let rerun = with_state(|state| {
+                if let Some(saved) = state.library.episodes.iter_mut().find(|e| e.id == episode.id) {
+                    saved.ready = true;
+                    saved.scene_mode = Some(mode.clone());
+                    saved.scene_count = Some(scene_count);
+                    saved.scan_seconds = seconds;
+                    saved.scan_device = device.clone();
+                }
+                save_library(&state.library);
+                // A search that became active too late for this scan to score
+                // live is replayed over the ready episodes (saved scores, fast).
+                let live_id = final_line.get("liveSearchId").and_then(Value::as_str).map(str::to_string);
+                state.active_search.clone().filter(|active| Some(active) != live_id.as_ref())
+            });
+            finish_scan(app, &episode.id, Live { device, ..Live::stage("ready") });
+            if let Some(search_id) = rerun {
+                start_search_job(app, &search_id);
+            }
+        }
+        Some("cancelled") => finish_scan(app, &episode.id, Live::stage("waiting")),
+        _ => {
+            if scan_cancelled() {
+                return finish_scan(app, &episode.id, Live::stage("waiting"));
+            }
+            let message = final_line
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| tail.as_ref().and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "The scan stopped without a result.".to_string());
+            log_error(
+                "charsearch.scan.error",
+                "Character scan failed",
+                json!({ "input": &episode.path, "error": &message, "detail": final_line.get("detail") }),
+            );
+            finish_scan(app, &episode.id, Live { error: Some(short_message(&message)), ..Live::stage("error") });
+        }
+    }
+}
+
+/// A face check that failed: the episode stays searchable (it is only "Only
+/// these characters" that cannot ignore its backs of heads yet) and shows
+/// the reason with a Retry button.
+fn fail_faces(app: &AppHandle, episode_id: &str, message: String) {
+    with_state(|state| {
+        state.faces_failed.insert(episode_id.to_string(), message.clone());
+    });
+    finish_scan(app, episode_id, Live::stage("ready"));
+}
+
+/// The "no face visible" check of one scanned episode (`charsearch_cli.py
+/// faces`): the face model runs over the stills the scan saved. It runs in the
+/// scan's slot, so Pause, removing the episode, closing the app and updates
+/// stop it like a scan; what was saved is kept and the next run resumes.
+fn check_faces(app: &AppHandle, episode: Episode) {
+    let base = begin_work(&episode.id, "faces");
+    set_live(app, &episode.id, Live { percent: Some(0.0), step: Some("faces".to_string()), ..base.clone() });
+    if !Path::new(&episode.path).is_file() {
+        return fail_faces(app, &episode.id, "The episode file is missing. Was it moved or renamed?".to_string());
+    }
+    let mode = episode.scene_mode.clone().unwrap_or_else(|| "cpu".to_string());
+    let Some(payload) = saved_scene_list(app, &episode.path, &mode) else {
+        // The saved scene list is gone (or the file changed): scan again.
+        with_state(|state| {
+            if let Some(saved) = state.library.episodes.iter_mut().find(|e| e.id == episode.id) {
+                saved.ready = false;
+                saved.faces_done = false;
+            }
+            save_library(&state.library);
+        });
+        return finish_scan(app, &episode.id, Live::stage("waiting"));
+    };
+    let (scenes, fps) = scenes_for_job(&payload);
+    let request = json!({
+        "episodeId": episode.id,
+        "episode": tool_path(&episode.path),
+        "scenes": scenes,
+        "fps": fps,
+        "device": job_device(),
+    });
+    let result = (|| -> Result<(Value, Option<Value>), String> {
+        let request_path = write_request(&format!("faces-{}", episode.id), &request)?;
+        let root = app_root()?;
+        let request_arg = request_path.to_string_lossy().to_string();
+        let mut command = charsearch_command(&charsearch_cli(&root), &["faces", "--request", &request_arg], true)?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|e| format!("Could not start the face check: {e}"))?;
+        store_child_pid(&CHARSEARCH_SCAN_PID, child.id());
+        let stdin = child.stdin.take();
+        let cancel_now = with_state(|state| {
+            state.scan_stdin = stdin;
+            state.scan_cancel
+        });
+        if cancel_now {
+            write_to_scan("cancel");
+        }
+        log_info("charsearch.faces.start", "Face check started", json!({ "input": &episode.path, "device": job_device() }));
+        let stdout = child.stdout.take().ok_or("Could not read the face check output")?;
+        let stderr = child.stderr.take().ok_or("Could not read the face check errors")?;
+        let tail = stderr_tail(stderr);
+        let mut final_line: Option<Value> = None;
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            match value.get("type").and_then(Value::as_str) {
+                Some("progress") => {
+                    let live = Live {
+                        percent: value.get("percent").and_then(Value::as_f64),
+                        // Set only while the face model downloads (first use).
+                        message: value.get("message").and_then(Value::as_str).map(str::to_string),
+                        device: value.pointer("/devices/faces").and_then(Value::as_str).map(str::to_string),
+                        step: Some("faces".to_string()),
+                        ..base.clone()
+                    };
+                    set_live(app, &episode.id, live);
+                }
+                Some("log") => log_info("charsearch.faces.log", "Face check", value),
+                Some("done") | Some("cancelled") | Some("error") => final_line = Some(value),
+                _ => {}
+            }
+        }
+        let _ = child.wait();
+        clear_child_pid(&CHARSEARCH_SCAN_PID);
+        let tail = tail.join().unwrap_or_default();
+        let tail = if tail.trim().is_empty() { None } else { Some(Value::String(truncate_log_text(tail.trim()))) };
+        Ok((final_line.unwrap_or(Value::Null), tail))
+    })();
+    let (final_line, tail) = match result {
+        Ok(pair) => pair,
+        Err(error) => return fail_faces(app, &episode.id, error),
+    };
+    match final_line.get("type").and_then(Value::as_str) {
+        Some("done") => {
+            log_info("charsearch.faces.done", "Face check finished", final_line.clone());
+            let rerun = with_state(|state| {
+                if let Some(saved) = state.library.episodes.iter_mut().find(|e| e.id == episode.id) {
+                    saved.faces_done = true;
+                    if final_line.get("alreadyDone").and_then(Value::as_bool) != Some(true) {
+                        saved.faces_seconds = final_line.get("elapsedSeconds").and_then(Value::as_f64);
+                        saved.faces_device = final_line.pointer("/devices/faces").and_then(Value::as_str).map(str::to_string);
+                    }
+                }
+                save_library(&state.library);
+                // The open search's scenes of this episode are replayed (saved
+                // scores, fast) so they carry the new face flags.
+                let active = state.active_search.clone()?;
+                let covered = state
+                    .library
+                    .searches
+                    .iter()
+                    .any(|s| s.id == active && !s.excluded_episodes.contains(&episode.id));
+                covered.then_some(active)
+            });
+            finish_scan(app, &episode.id, Live::stage("ready"));
+            if let Some(search_id) = rerun {
+                start_search_job(app, &search_id);
+            }
+        }
+        Some("cancelled") => finish_scan(app, &episode.id, Live::stage("ready")),
+        _ => {
+            if scan_cancelled() {
+                return finish_scan(app, &episode.id, Live::stage("ready"));
+            }
+            let message = final_line
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| tail.as_ref().and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "The face check stopped without a result.".to_string());
+            log_error("charsearch.faces.error", "Face check failed", json!({ "input": &episode.path, "error": &message }));
+            fail_faces(app, &episode.id, format!("Face check failed: {}", short_message(&message)));
+        }
+    }
+}
+
+fn write_to_scan(text: &str) {
+    with_state(|state| {
+        if let Some(stdin) = state.scan_stdin.as_mut() {
+            let _ = stdin.write_all(format!("{text}\n").as_bytes());
+            let _ = stdin.flush();
+        }
+    });
+}
+
+/// Stop whatever the scan queue is doing for the current episode: the scan
+/// job stops within about a second ("cancel" on stdin, then a forced kill),
+/// scene detection is killed at once. What was saved so far is kept.
+fn stop_current_scan() {
+    let scanning = with_state(|state| {
+        if state.scanning.is_some() {
+            state.scan_cancel = true;
+        }
+        state.scanning.is_some()
+    });
+    if !scanning {
+        return;
+    }
+    kill_child_pid(&CHARSEARCH_DETECT_PID);
+    write_to_scan("cancel");
+    // A model call already running cannot be interrupted, so the job gets a
+    // short grace and is then killed. Safe: every saved file is written to a
+    // temporary name and renamed, and a cut-off score line is skipped on read.
+    thread::spawn(|| {
+        thread::sleep(Duration::from_millis(700));
+        let still = with_state(|state| state.scan_cancel && state.scanning.is_some());
+        if still {
+            kill_child_pid(&CHARSEARCH_SCAN_PID);
+        }
+    });
+}
+
+// -- searches ---------------------------------------------------------------------
+
+/// Stop the running search job: "cancel" on its stdin (it stops within about
+/// 0.3 s), then a forced kill of that same process 1.5 s later in case it hung.
+/// The stopped run goes silent at once (the generation moves on), so its
+/// late "cancelled" or "stopped without a result" lines never reach the
+/// page. Returns the id of the search that was running, if any.
+fn stop_search_job() -> Option<String> {
+    let (running, stopped) = with_state(|state| {
+        let running = state.search_stdin.is_some();
+        if let Some(stdin) = state.search_stdin.as_mut() {
+            let _ = stdin.write_all(b"cancel\n");
+            let _ = stdin.flush();
+        }
+        state.search_stdin = None;
+        state.search_gen += 1;
+        (running, state.search_running.take())
+    });
+    let pid = CHARSEARCH_SEARCH_PID.get().and_then(|m| m.lock().ok().and_then(|g| *g));
+    if let (true, Some(pid)) = (running, pid) {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1500));
+            let _ = cmd("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
+        });
+    }
+    stopped
+}
+
+/// What a search job's output means for the shell.
+enum SearchEvent {
+    /// A line for the page.
+    Line(Value),
+    /// Its pictures were refused before anything was compared.
+    Refused,
+    /// The run failed, with this short reason (kept on the saved search).
+    Failed(String),
+}
+
+/// Reads a search job's output lines and turns them into events, for as long
+/// as the run is current. Once it is not (a newer run replaced it, or it was
+/// cancelled), the rest is read and dropped: the old job shares the search's
+/// id, so its end ("cancelled", or nothing at all when it was killed) would
+/// otherwise end the new run on the page. Returns true when the job printed
+/// its own end (done, cancelled or an error).
+fn relay_search_lines(
+    lines: impl Iterator<Item = String>,
+    is_current: &dyn Fn() -> bool,
+    send: &mut dyn FnMut(SearchEvent),
+) -> bool {
+    let mut finished = false;
+    let mut scored_any = false;
+    for line in lines {
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+        if kind == "log" {
+            continue;
+        }
+        if matches!(kind.as_str(), "done" | "cancelled" | "error" | "search-error") {
+            finished = true;
+        }
+        if !is_current() {
+            continue;
+        }
+        scored_any = scored_any || kind == "clip";
+        // A picture with no character is refused before anything is
+        // compared. The search stays in the saved list with the reason, so
+        // its cards can be fixed and run again.
+        if kind == "search-error"
+            && !scored_any
+            && value.get("code").and_then(Value::as_str) == Some("no-character-in-reference")
+        {
+            send(SearchEvent::Refused);
+        }
+        if kind == "search-error" || kind == "error" {
+            let message = value.get("message").and_then(Value::as_str).unwrap_or("The search failed.");
+            send(SearchEvent::Failed(short_message(message)));
+        }
+        send(SearchEvent::Line(value));
+    }
+    finished
+}
+
+/// Records how a search's run ended: the reason it failed, or None once it
+/// finished. A failed search is never removed from the list (it used to be,
+/// when a picture was refused, so the user lost the cards they had built).
+/// True when anything changed.
+fn set_search_error(library: &mut Library, search_id: &str, error: Option<String>) -> bool {
+    match library.searches.iter_mut().find(|s| s.id == search_id) {
+        Some(search) if search.error != error => {
+            search.error = error;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn record_search_outcome(search_id: &str, error: Option<String>) {
+    with_state(|state| {
+        if set_search_error(&mut state.library, search_id, error) {
+            save_library(&state.library);
+        }
+    });
+}
+
+/// A search whose pictures were refused stays in the list with its reason,
+/// but the running scan stops scoring it (it would only be refused again).
+fn stop_scoring_refused_search(search_id: &str) {
+    let scanning = with_state(|state| {
+        if state.active_search.as_deref() == Some(search_id) {
+            state.active_search = None;
+        }
+        state.scanning.is_some()
+    });
+    if scanning {
+        write_to_scan(&json!({ "type": "set-search", "searchId": Value::Null }).to_string());
+    }
+}
+
+/// Run (or re-run) one saved search over every ready episode it covers, and
+/// make it the search the scan job scores live.
+fn start_search_job(app: &AppHandle, search_id: &str) {
+    stop_search_job();
+    if with_state(|state| state.setup_running) {
+        emit_line(app, "search", json!({ "type": "error", "searchId": search_id, "message": SETUP_MESSAGE }));
+        emit_state(app);
+        return;
+    }
+    let prepared = with_state(|state| {
+        let search = state.library.searches.iter().find(|s| s.id == search_id).cloned()?;
+        state.active_search = Some(search.id.clone());
+        state.search_gen += 1;
+        // A new run: an earlier failure no longer applies.
+        if set_search_error(&mut state.library, search_id, None) {
+            save_library(&state.library);
+        }
+        let episodes: Vec<Episode> = state
+            .library
+            .episodes
+            .iter()
+            .filter(|e| e.ready && !search.excluded_episodes.contains(&e.id))
+            .cloned()
+            .collect();
+        Some((search, episodes, state.search_gen, state.scanning.is_some()))
+    });
+    let Some((search, episodes, generation, scanning)) = prepared else { return };
+    if scanning {
+        let command = json!({ "type": "set-search", "searchId": search.id, "characters": search.characters_payload() });
+        write_to_scan(&command.to_string());
+    }
+    let mut items = Vec::new();
+    let mut lost = false;
+    for episode in &episodes {
+        let mode = episode.scene_mode.clone().unwrap_or_else(|| "cpu".to_string());
+        match saved_scene_list(app, &episode.path, &mode) {
+            Some(payload) => {
+                let (scenes, fps) = scenes_for_job(&payload);
+                items.push(json!({ "episodeId": episode.id, "episode": tool_path(&episode.path), "scenes": scenes, "fps": fps }));
+            }
+            None => {
+                // The saved scene list is gone (or the file changed): scan again.
+                lost = true;
+                with_state(|state| {
+                    if let Some(saved) = state.library.episodes.iter_mut().find(|e| e.id == episode.id) {
+                        saved.ready = false;
+                        saved.faces_done = false;
+                    }
+                    state.live.insert(episode.id.clone(), Live::stage("waiting"));
+                    save_library(&state.library);
+                });
+            }
+        }
+    }
+    if lost {
+        kick_worker(app);
+    }
+    if items.is_empty() {
+        emit_line(app, "search", json!({ "type": "done", "searchId": search.id, "scored": 0, "noReadyEpisodes": true }));
+        emit_state(app);
+        return;
+    }
+    let request = json!({
+        "searchId": search.id,
+        "episodes": items,
+        "reference": { "characters": search.characters_payload() },
+        "device": job_device(),
+    });
+    with_state(|state| state.search_running = Some(search.id.clone()));
+    emit_state(app);
+    let app = app.clone();
+    thread::spawn(move || {
+        // False once this run was replaced by a newer one or cancelled: from
+        // then on nothing it prints reaches the page (it shares the search's
+        // id, so its "stopped" lines would end the new run on the page).
+        let is_current = move || with_state(|state| state.search_gen == generation);
+        let outcome = (|| -> Result<(), String> {
+            let request_path = write_request(&format!("search-{}", search.id), &request)?;
+            let root = app_root()?;
+            let request_arg = request_path.to_string_lossy().to_string();
+            let mut command = charsearch_command(&charsearch_cli(&root), &["search", "--request", &request_arg], false)?;
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = command.spawn().map_err(|e| format!("Could not start the search: {e}"))?;
+            store_child_pid(&CHARSEARCH_SEARCH_PID, child.id());
+            let stdin = child.stdin.take();
+            let current = with_state(|state| {
+                if state.search_gen == generation {
+                    state.search_stdin = stdin;
+                    true
+                } else {
+                    false
+                }
+            });
+            if !current {
+                let _ = child.kill();
+            }
+            log_info("charsearch.search.start", "Character search started", json!({ "searchId": &search.id, "episodes": request["episodes"].as_array().map(|a| a.len()) }));
+            let stdout = child.stdout.take().ok_or("Could not read the search output")?;
+            let stderr = child.stderr.take().ok_or("Could not read the search errors")?;
+            let tail = stderr_tail(stderr);
+            let lines = BufReader::new(stdout).lines().map_while(Result::ok);
+            let finished = relay_search_lines(lines, &is_current, &mut |event| match event {
+                SearchEvent::Refused => stop_scoring_refused_search(&search.id),
+                SearchEvent::Failed(message) => record_search_outcome(&search.id, Some(message)),
+                SearchEvent::Line(value) => {
+                    if value.get("type").and_then(Value::as_str) == Some("done") {
+                        log_info("charsearch.search.done", "Character search finished", value.clone());
+                    }
+                    emit_line(&app, "search", value);
+                }
+            });
+            let status = child.wait().map_err(|e| e.to_string())?;
+            let pid_matches = CHARSEARCH_SEARCH_PID.get().and_then(|m| m.lock().ok().and_then(|g| *g)) == Some(child.id());
+            if pid_matches {
+                clear_child_pid(&CHARSEARCH_SEARCH_PID);
+            }
+            let tail = tail.join().unwrap_or_default();
+            // A run that was replaced or cancelled was stopped on purpose (and
+            // killed if it hung): its end is not this search's result.
+            if !finished && is_current() {
+                let message = if tail.trim().is_empty() {
+                    format!("The search stopped without a result (exit code {}).", status.code().unwrap_or(-1))
+                } else {
+                    truncate_log_text(tail.trim())
+                };
+                record_search_outcome(&search.id, Some(short_message(&message)));
+                emit_line(&app, "search", json!({ "type": "error", "searchId": &search.id, "message": message }));
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            if is_current() {
+                record_search_outcome(&search.id, Some(short_message(&error)));
+                emit_line(&app, "search", json!({ "type": "error", "searchId": &search.id, "message": error }));
+            }
+        }
+        with_state(|state| {
+            if state.search_gen == generation {
+                state.search_running = None;
+                state.search_stdin = None;
+            }
+        });
+        emit_state(&app);
+    });
+}
+
+// -- commands -------------------------------------------------------------------
+
+fn remember_mode(state: &mut State, clip_mode: Option<String>) {
+    if let Some(mode) = clip_mode.filter(|m| m == "cpu" || m == "gpu") {
+        state.clip_mode = mode;
+    }
+}
+
+/// The page's first call: loads the saved list and resumes any episode that
+/// was not scanned yet (the user added it on purpose; nothing else is warmed).
+#[tauri::command]
+pub(crate) fn charsearch_state(app: AppHandle, clip_mode: Option<String>) -> Value {
+    let value = with_state(|state| {
+        ensure_loaded(state);
+        remember_mode(state, clip_mode);
+        let mut value = snapshot(state);
+        // Shown once: the list was damaged and restored (or could not be).
+        if let (Some(notice), Some(object)) = (state.library_notice.take(), value.as_object_mut()) {
+            object.insert("notice".to_string(), json!(notice));
+        }
+        value
+    });
+    kick_worker(&app);
+    value
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_add_episodes(app: AppHandle, paths: Vec<String>, clip_mode: Option<String>) -> Value {
+    let added = with_state(|state| {
+        ensure_loaded(state);
+        remember_mode(state, clip_mode);
+        let mut added = 0;
+        for path in paths {
+            let path = path.trim().to_string();
+            if path.is_empty() || !Path::new(&path).is_file() {
+                continue;
+            }
+            let path = full_path(&path);
+            let key = path.to_lowercase();
+            if state.library.episodes.iter().any(|e| e.path.to_lowercase() == key) {
+                continue;
+            }
+            let id = format!("ep-{}", short_stable_id(&[&key, "charsearch-episode"]));
+            state.live.insert(id.clone(), Live::stage("waiting"));
+            state.library.episodes.push(Episode { id, path, added_at: now_millis(), ..Episode::default() });
+            added += 1;
+        }
+        if added > 0 {
+            save_library(&state.library);
+        }
+        added
+    });
+    log_info("charsearch.episodes.add", "Episodes added to character search", json!({ "added": added }));
+    kick_worker(&app);
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_remove_episode(app: AppHandle, episode_id: String) -> Value {
+    let removed = with_state(|state| {
+        ensure_loaded(state);
+        state.library.episodes.iter().find(|e| e.id == episode_id).cloned()
+    });
+    let (was_scanning, remaining) = with_state(|state| {
+        state.library.episodes.retain(|e| e.id != episode_id);
+        state.faces_failed.remove(&episode_id);
+        for search in &mut state.library.searches {
+            search.excluded_episodes.retain(|id| id != &episode_id);
+        }
+        save_library(&state.library);
+        let scanning = if state.scanning.as_deref() != Some(episode_id.as_str()) {
+            state.live.remove(&episode_id);
+            false
+        } else {
+            true
+        };
+        (scanning, state.library.clone())
+    });
+    if was_scanning {
+        stop_current_scan();
+    }
+    // Its saved scan is offered for deletion (worked out outside the lock:
+    // it reads the start of the file and sizes the folder).
+    let offer = removed.and_then(|episode| {
+        let fingerprint = episode_fingerprint(&episode);
+        removed_scan_offer(&scans_root(), &remaining, &episode, fingerprint)
+    });
+    with_state(|state| state.removed_scan = offer);
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+/// Waits (up to `limit`) until no scan or face check is running for an
+/// episode that is no longer in the list (one just removed is being stopped).
+fn wait_for_removed_scan_to_stop(limit: Duration) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < limit {
+        let busy = with_state(|state| {
+            state.scanning.as_ref().map(|id| !state.library.episodes.iter().any(|e| &e.id == id)).unwrap_or(false)
+        });
+        if !busy {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Deletes a folder, trying again once after a moment (a job that was just
+/// stopped can hold a file open for a little while on Windows).
+fn remove_folder(folder: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(folder) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => {
+            thread::sleep(Duration::from_millis(600));
+            match fs::remove_dir_all(folder) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
+/// Deletes the saved scan of a removed episode (the page's offer after
+/// Remove). Refused when an episode in the list uses that scan (it was added
+/// back). Frees about 150 MB per episode; adding the episode again means a
+/// new scan.
+#[tauri::command]
+pub(crate) async fn charsearch_delete_scan(app: AppHandle, fingerprint: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let library = with_state(|state| {
+            ensure_loaded(state);
+            state.library.clone()
+        });
+        if library.episodes.iter().any(|e| episode_fingerprint(e).as_deref() == Some(fingerprint.as_str())) {
+            with_state(|state| state.removed_scan = None);
+            emit_state(&app);
+            return Err("That episode is in the list again, so its scan was kept.".to_string());
+        }
+        let folder = scan_folder_in(&scans_root(), &fingerprint).ok_or("That is not a saved scan.")?;
+        wait_for_removed_scan_to_stop(Duration::from_secs(5));
+        let (files, bytes) = dir_file_stats(&folder);
+        remove_folder(&folder).map_err(|e| format!("Could not delete the saved scan: {e}"))?;
+        log_info("charsearch.scan.deleted", "Saved scan of a removed episode deleted", json!({ "files": files, "bytes": bytes }));
+        with_state(|state| {
+            if state.removed_scan.as_ref().map(|r| r.fingerprint == fingerprint).unwrap_or(false) {
+                state.removed_scan = None;
+            }
+        });
+        emit_state(&app);
+        Ok(with_state(|state| snapshot(state)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Keeps the removed episode's scan (the offer is dismissed).
+#[tauri::command]
+pub(crate) fn charsearch_keep_scan(app: AppHandle) -> Value {
+    with_state(|state| state.removed_scan = None);
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+/// Size of every saved Character Search scan, for Settings, Clear cache.
+pub(crate) fn saved_scans_size() -> (u64, u64) {
+    dir_file_stats(&scans_root())
+}
+
+/// Settings, Clear cache: deletes every saved scan. Running Character Search
+/// work is stopped first, the scan queue is paused (so it does not start
+/// rescanning, filling the disk again, the moment the space was freed), and
+/// every listed episode goes back to "Not scanned": Resume on the Character
+/// Search page scans them again. Returns (files, bytes) removed.
+pub(crate) fn clear_saved_scans(app: &AppHandle) -> Result<(u64, u64), String> {
+    let has_episodes = with_state(|state| {
+        ensure_loaded(state);
+        if !state.library.episodes.is_empty() {
+            state.paused = true;
+            state.library.paused = true;
+        }
+        !state.library.episodes.is_empty()
+    });
+    stop_current_scan();
+    stop_search_job();
+    kill_child_pid(&CHARSEARCH_GALLERY_PID);
+    stop_detect_server();
+    let started = std::time::Instant::now();
+    while with_state(|state| state.scanning.is_some()) && started.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let root = scans_root();
+    let (files, bytes) = dir_file_stats(&root);
+    let result = remove_folder(&root);
+    with_state(|state| {
+        for episode in &mut state.library.episodes {
+            episode.ready = false;
+            episode.faces_done = false;
+            episode.running = None;
+            state.live.insert(episode.id.clone(), Live::stage("waiting"));
+        }
+        state.faces_failed.clear();
+        state.removed_scan = None;
+        if has_episodes {
+            save_library(&state.library);
+        }
+    });
+    emit_state(app);
+    result.map(|_| (files, bytes)).map_err(|e| format!("Could not remove the Character Search scans: {e}"))
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_retry_episode(app: AppHandle, episode_id: String) -> Value {
+    with_state(|state| {
+        ensure_loaded(state);
+        if let Some(live) = state.live.get_mut(&episode_id) {
+            if live.stage == "error" {
+                *live = Live::stage("waiting");
+            }
+        }
+        // A failed face check is tried again too.
+        state.faces_failed.remove(&episode_id);
+    });
+    kick_worker(&app);
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+/// The final line of a gallery job: the saved gallery file's path on
+/// success, the job's own message otherwise.
+fn gallery_result(final_line: &Value, tail: &str) -> Result<PathBuf, String> {
+    match final_line.get("type").and_then(Value::as_str) {
+        Some("done") => final_line
+            .get("path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| "The head gallery job did not say where it saved the heads.".to_string()),
+        Some("cancelled") => Err("Reading the heads was stopped.".to_string()),
+        _ => {
+            let message = final_line
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| if tail.trim().is_empty() { "The head gallery job stopped without a result.".to_string() } else { short_message(tail) });
+            Err(format!("Could not read the heads of this episode: {}", short_message(&message)))
+        }
+    }
+}
+
+/// Longest a head gallery job may run. Building one took about 3 s for
+/// 1,400 heads and reading a saved one well under a second, so a job still
+/// running after this is stuck and is stopped.
+const GALLERY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How a one-shot job ended: its last done / cancelled / error line (Null if
+/// none), the end of its error output, and whether it was stopped for
+/// running past its time limit.
+struct ShortJobEnd {
+    final_line: Value,
+    tail: String,
+    timed_out: bool,
+}
+
+/// Runs a one-shot job (nothing is ever sent to it) to its end and returns
+/// its final line. Its input is closed at once: a job left with an open
+/// input pipe froze for good on Windows when it loaded scipy (the Trix
+/// gallery spun for 20 minutes, build log 2026-11-15). It is killed if it is
+/// still running after `timeout`, so a stuck job ends as an error the page
+/// can show instead of a spinner that never stops.
+fn run_short_job(
+    mut command: Command,
+    timeout: Duration,
+    pid_slot: &OnceLock<Mutex<Option<u32>>>,
+) -> Result<ShortJobEnd, String> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| format!("Could not start the job: {e}"))?;
+    store_child_pid(pid_slot, child.id());
+    let stdout = child.stdout.take().ok_or("Could not read the job's output")?;
+    let stderr = child.stderr.take().ok_or("Could not read the job's errors")?;
+    let tail = stderr_tail(stderr);
+    let child = Arc::new(Mutex::new(child));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let (finished, finished_rx) = std::sync::mpsc::channel::<()>();
+    let watchdog = {
+        let child = Arc::clone(&child);
+        let timed_out = Arc::clone(&timed_out);
+        thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished_rx.recv_timeout(timeout) {
+                timed_out.store(true, Ordering::SeqCst);
+                if let Ok(mut child) = child.lock() {
+                    let _ = child.kill();
+                }
+            }
+        })
+    };
+    let mut final_line = Value::Null;
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        match value.get("type").and_then(Value::as_str) {
+            Some("done") | Some("cancelled") | Some("error") => final_line = value,
+            _ => {}
+        }
+    }
+    let _ = finished.send(());
+    let _ = watchdog.join();
+    if let Ok(mut child) = child.lock() {
+        let _ = child.wait();
+    }
+    clear_child_pid(pid_slot);
+    Ok(ShortJobEnd { final_line, tail: tail.join().unwrap_or_default(), timed_out: timed_out.load(Ordering::SeqCst) })
+}
+
+/// Every head of one scanned episode for the page's head gallery
+/// (`charsearch_cli.py gallery`): reads the saved scan only (no model), and
+/// reuses the gallery file saved next to the scan while it is current, so a
+/// second opening takes well under a second. Returns that file's contents.
+/// Start, finish and every failure are logged.
+#[tauri::command]
+pub(crate) async fn charsearch_gallery(app: AppHandle, episode_id: String) -> Result<Value, String> {
+    let result = gallery_for_episode(app, episode_id.clone()).await;
+    if let Err(error) = &result {
+        log_error("charsearch.gallery.error", "Head gallery failed", json!({ "episodeId": &episode_id, "error": error }));
+    }
+    result
+}
+
+async fn gallery_for_episode(app: AppHandle, episode_id: String) -> Result<Value, String> {
+    let episode = with_state(|state| {
+        ensure_loaded(state);
+        state.library.episodes.iter().find(|e| e.id == episode_id).cloned()
+    })
+    .ok_or("This episode is no longer in the list.")?;
+    if with_state(|state| state.setup_running) {
+        return Err("The app is installing or repairing its parts. Press Retry when that finishes.".to_string());
+    }
+    if !episode.ready {
+        return Err("This episode is not scanned yet. Its heads can be browsed once the scan finishes.".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if !Path::new(&episode.path).is_file() {
+            return Err("The episode file is missing. Was it moved or renamed?".to_string());
+        }
+        let mode = episode.scene_mode.clone().unwrap_or_else(|| "cpu".to_string());
+        let payload = saved_scene_list(&app, &episode.path, &mode)
+            .ok_or("This episode's scene list is gone. Remove the episode and add it again to scan it.")?;
+        let (scenes, fps) = scenes_for_job(&payload);
+        let request = json!({
+            "episodeId": episode.id,
+            "episode": tool_path(&episode.path),
+            "scenes": scenes,
+            "fps": fps,
+        });
+        let request_path = write_request(&format!("gallery-{}", episode.id), &request)?;
+        let root = app_root()?;
+        let request_arg = request_path.to_string_lossy().to_string();
+        let command = charsearch_command(&charsearch_cli(&root), &["gallery", "--request", &request_arg], false)?;
+        log_info("charsearch.gallery.start", "Head gallery started", json!({ "input": &episode.path, "episodeId": &episode.id }));
+        let end = run_short_job(command, GALLERY_TIMEOUT, &CHARSEARCH_GALLERY_PID)
+            .map_err(|e| format!("Could not start reading the heads: {e}"))?;
+        if end.timed_out {
+            log_warn(
+                "charsearch.gallery.timeout",
+                "Head gallery job stopped after its time limit",
+                json!({ "input": &episode.path, "seconds": GALLERY_TIMEOUT.as_secs(), "stderrTail": truncate_log_text(&end.tail) }),
+            );
+            return Err(format!(
+                "Reading the heads took longer than {} minutes and was stopped. Press Retry to try again.",
+                GALLERY_TIMEOUT.as_secs() / 60
+            ));
+        }
+        let path = gallery_result(&end.final_line, &end.tail)?;
+        log_info("charsearch.gallery.done", "Head gallery ready", end.final_line.clone());
+        let text = fs::read_to_string(&path).map_err(|e| format!("Could not read the saved heads: {e}"))?;
+        let mut value: Value = serde_json::from_str(&text).map_err(|e| format!("The saved heads could not be read: {e}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("episodeId".to_string(), json!(episode.id));
+        }
+        Ok(value)
+    })
+    .await
+    .map_err(|e| format!("Reading the heads stopped unexpectedly: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_set_paused(app: AppHandle, paused: bool) -> Value {
+    with_state(|state| {
+        ensure_loaded(state);
+        state.paused = paused;
+        // Remembered: the queue stays paused after a restart.
+        if state.library.paused != paused {
+            state.library.paused = paused;
+            save_library(&state.library);
+        }
+    });
+    if paused {
+        stop_current_scan();
+    } else {
+        kick_worker(&app);
+    }
+    log_info("charsearch.paused", "Character scan queue paused or resumed", json!({ "paused": paused }));
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+fn references_dir() -> PathBuf {
+    library_dir().join("references")
+}
+
+/// A picture pasted with Ctrl+V, saved so the search can read it from disk.
+#[tauri::command]
+pub(crate) fn charsearch_save_pasted_reference(data: Vec<u8>, extension: String) -> Result<String, String> {
+    if data.is_empty() {
+        return Err("The pasted picture is empty.".to_string());
+    }
+    let ext = match extension.to_lowercase().as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        "bmp" => "bmp",
+        _ => "png",
+    };
+    let path = references_dir().join(format!("{}.{ext}", new_id("pasted")));
+    write_bytes_durable(&path, &data).map_err(|e| format!("Could not save the pasted picture: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Where a head picked from a scan came from: the saved still, the still's
+/// number in its scene, the head's number in that still and its padded box.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PickedHead {
+    still: String,
+    frame: u32,
+    cutout: u32,
+    crop_box: Vec<i64>,
+}
+
+/// Save a picked head's cut-out as `head-<id>.png` plus its record
+/// `head-<id>.head.json` (read by backend amv_charsearch/pipeline.py,
+/// HEAD_RECORD_SUFFIX), so the search uses the head the scan saved instead of
+/// looking for a head inside the cut-out again. The record is written first:
+/// a picture never exists without it.
+fn save_head_reference(folder: &Path, data: &[u8], head: &PickedHead) -> Result<PathBuf, String> {
+    if data.is_empty() {
+        return Err("The head picture is empty.".to_string());
+    }
+    if head.still.trim().is_empty() || head.crop_box.len() != 4 {
+        return Err("This head cannot be added: its place in the scene is missing.".to_string());
+    }
+    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let id = new_id("head");
+    let record = folder.join(format!("{id}.head.json"));
+    let picture = folder.join(format!("{id}.png"));
+    write_json_atomic(&record, head).map_err(|e| format!("Could not save the head: {e}"))?;
+    write_bytes_durable(&picture, data).map_err(|e| format!("Could not save the head: {e}"))?;
+    Ok(picture)
+}
+
+/// A head picked from a scan (head gallery or "Add to card" on a scene).
+#[tauri::command]
+pub(crate) fn charsearch_save_head_reference(data: Vec<u8>, head: PickedHead) -> Result<String, String> {
+    save_head_reference(&references_dir(), &data, &head).map(|path| path.to_string_lossy().to_string())
+}
+
+/// A picture picked from disk, copied so the saved search keeps working if
+/// the original is moved or deleted. The user's file is only read.
+#[tauri::command]
+pub(crate) fn charsearch_import_reference(path: String) -> Result<String, String> {
+    let source = Path::new(&path);
+    if !source.is_file() {
+        return Err(format!("Picture not found: {path}"));
+    }
+    let stem = source.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "picture".to_string());
+    let safe: String = stem.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect();
+    let ext = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "png".to_string());
+    let target = references_dir().join(format!("{}-{}.{ext}", safe.trim(), new_id("ref")));
+    let data = fs::read(source).map_err(|e| format!("Could not copy the picture: {e}"))?;
+    write_bytes_durable(&target, &data).map_err(|e| format!("Could not copy the picture: {e}"))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+fn clean_characters(characters: Vec<SearchCharacter>) -> Vec<SearchCharacter> {
+    characters
+        .into_iter()
+        .enumerate()
+        .map(|(number, mut c)| {
+            if c.role != "exclude" {
+                c.role = "include".to_string();
+            }
+            if c.name.trim().is_empty() {
+                c.name = format!("Character {}", number + 1);
+            }
+            if c.id.is_empty() {
+                c.id = new_id("char");
+            }
+            c
+        })
+        .collect()
+}
+
+/// The saved search a Search press runs (see `charsearch_start_search`):
+/// updated in place or newly made at the top of the list. Returns its id.
+fn search_for_run(library: &mut Library, search_id: Option<&str>, characters: Vec<SearchCharacter>, name: &str) -> String {
+    if let Some(existing) = search_id.and_then(|id| library.searches.iter_mut().find(|s| s.id == id)) {
+        if same_pictures(&existing.characters, &characters) {
+            existing.characters = characters;
+            return existing.id.clone();
+        }
+        // A failed search whose cards were fixed: run it again in place,
+        // instead of keeping the failed copy next to a new one.
+        if existing.error.is_some() {
+            existing.characters = characters;
+            if !name.trim().is_empty() {
+                existing.name = name.trim().to_string();
+            }
+            return existing.id.clone();
+        }
+    }
+    let id = new_id("search");
+    let name = if name.trim().is_empty() { format!("Search {}", library.searches.len() + 1) } else { name.trim().to_string() };
+    library.searches.insert(0, SavedSearch { id: id.clone(), name, characters, created_at: now_millis(), ..SavedSearch::default() });
+    id
+}
+
+/// Start a search. With `search_id` of a saved search whose pictures are
+/// unchanged (card by card) it re-runs that search, keeping the new names and
+/// roles. A saved search whose last run failed takes the new cards whatever
+/// they are (the user fixed them). Otherwise a new saved search is made.
+#[tauri::command]
+pub(crate) fn charsearch_start_search(
+    app: AppHandle,
+    search_id: Option<String>,
+    characters: Vec<SearchCharacter>,
+    name: String,
+) -> Result<Value, String> {
+    let characters = clean_characters(characters);
+    check_characters(&characters)?;
+    let id = with_state(|state| {
+        ensure_loaded(state);
+        let id = search_for_run(&mut state.library, search_id.as_deref(), characters, &name);
+        save_library(&state.library);
+        id
+    });
+    start_search_job(&app, &id);
+    emit_state(&app);
+    Ok(with_state(|state| snapshot(state)))
+}
+
+/// Rename characters or switch them between Include and Exclude. Nothing is
+/// re-run: every scene line already carries each character's score, and the
+/// page applies the roles. Refused when the pictures differ (that needs a
+/// new search).
+#[tauri::command]
+pub(crate) fn charsearch_update_characters(
+    app: AppHandle,
+    search_id: String,
+    characters: Vec<SearchCharacter>,
+) -> Result<Value, String> {
+    let characters = clean_characters(characters);
+    with_state(|state| {
+        ensure_loaded(state);
+        let Some(search) = state.library.searches.iter_mut().find(|s| s.id == search_id) else {
+            return Err("That search no longer exists.".to_string());
+        };
+        if !same_pictures(&search.characters, &characters) {
+            return Err("The pictures changed. Press Search to run the new search.".to_string());
+        }
+        if search.characters != characters {
+            search.characters = characters;
+            save_library(&state.library);
+        }
+        Ok(())
+    })?;
+    emit_state(&app);
+    Ok(with_state(|state| snapshot(state)))
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_open_search(app: AppHandle, search_id: String) -> Value {
+    with_state(|state| ensure_loaded(state));
+    start_search_job(&app, &search_id);
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_cancel_search(app: AppHandle) -> Value {
+    // The stopped job is silent from now on, so its end is said here.
+    if let Some(search_id) = stop_search_job() {
+        emit_line(&app, "search", json!({ "type": "cancelled", "searchId": search_id }));
+    }
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_new_search(app: AppHandle) -> Value {
+    stop_search_job();
+    with_state(|state| state.active_search = None);
+    write_to_scan(&json!({ "type": "set-search", "searchId": Value::Null }).to_string());
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_delete_search(app: AppHandle, search_id: String) -> Value {
+    let was_active = with_state(|state| {
+        ensure_loaded(state);
+        state.library.searches.retain(|s| s.id != search_id);
+        save_library(&state.library);
+        state.active_search.as_deref() == Some(search_id.as_str())
+    });
+    if was_active {
+        return charsearch_new_search(app);
+    }
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_set_episode_included(
+    app: AppHandle,
+    search_id: String,
+    episode_id: String,
+    included: bool,
+) -> Value {
+    let rerun = with_state(|state| {
+        ensure_loaded(state);
+        let Some(search) = state.library.searches.iter_mut().find(|s| s.id == search_id) else { return false };
+        search.excluded_episodes.retain(|id| id != &episode_id);
+        if !included {
+            search.excluded_episodes.push(episode_id.clone());
+        }
+        save_library(&state.library);
+        included && state.active_search.as_deref() == Some(search_id.as_str())
+    });
+    if rerun {
+        start_search_job(&app, &search_id);
+    }
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+/// Development builds only (the page hides the controls in real builds, and
+/// this refuses there too).
+#[tauri::command]
+pub(crate) fn charsearch_dev_set(app: AppHandle, gpu_runtime: Option<String>, models_root: Option<String>) -> Result<Value, String> {
+    if !cfg!(debug_assertions) {
+        return Err("Development setting only.".to_string());
+    }
+    let settings = DevSettings { gpu_runtime, models_root };
+    write_json_atomic(&dev_file(), &settings)?;
+    log_info("charsearch.dev.set", "Character search development settings changed", json!(settings));
+    emit_state(&app);
+    Ok(with_state(|state| snapshot(state)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn character_search_follows_the_saved_setup_device() {
+        let folder = std::env::temp_dir().join(format!("amv-charsearch-device-{}", new_id("t")));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("config.json");
+        let wants = |text: &str| {
+            fs::write(&file, text).unwrap();
+            setup_wants_gpu(&file)
+        };
+        assert!(wants(r#"{"setup_type":"gpu","force_cpu":false}"#));
+        assert!(wants(r#"{"setup_type":"gpu"}"#));
+        assert!(!wants(r#"{"setup_type":"gpu","force_cpu":true}"#));
+        assert!(!wants(r#"{"setup_type":"cpu","force_cpu":false}"#));
+        assert!(!wants(r#"{}"#));
+        assert!(!wants("not json"));
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(!setup_wants_gpu(&file), "a missing settings file means the processor");
+    }
+
+    #[test]
+    fn scene_list_for_a_job_keeps_index_and_times_only() {
+        let payload = json!({
+            "fps": 23.976,
+            "scenes": [
+                { "index": 0, "start": 0.0, "end": 2.5, "source": "x", "label": "Scene 1" },
+                { "index": 1, "start": 2.5, "end": 4.0, "source": "x", "label": "Scene 2" }
+            ]
+        });
+        let (scenes, fps) = scenes_for_job(&payload);
+        assert_eq!(fps, 23.976);
+        assert_eq!(scenes, json!([{ "index": 0, "start": 0.0, "end": 2.5 }, { "index": 1, "start": 2.5, "end": 4.0 }]));
+        let (empty, default_fps) = scenes_for_job(&json!({}));
+        assert_eq!(empty, json!([]));
+        assert_eq!(default_fps, 24.0);
+    }
+
+    #[test]
+    fn gallery_job_result_gives_the_saved_file_or_a_readable_reason() {
+        let done = json!({ "type": "done", "path": "C:\\scan\\gallery-1.json", "heads": 3 });
+        assert_eq!(gallery_result(&done, "").unwrap(), PathBuf::from("C:\\scan\\gallery-1.json"));
+        let failed = json!({ "type": "error", "message": "Episode file not found: 'x'." });
+        assert_eq!(
+            gallery_result(&failed, "").unwrap_err(),
+            "Could not read the heads of this episode: Episode file not found: 'x'."
+        );
+        // No final line (the job crashed): the last line of its error output.
+        let crashed = gallery_result(&Value::Null, "Traceback\nMemoryError").unwrap_err();
+        assert!(crashed.ends_with("MemoryError"), "{crashed}");
+        assert!(gallery_result(&json!({ "type": "done" }), "").is_err());
+    }
+
+    #[test]
+    fn short_message_keeps_the_last_line_only() {
+        assert_eq!(short_message("[mkv] junk\n[mkv] more\nC:\\x.mkv: I/O error\n"), "C:\\x.mkv: I/O error");
+        assert_eq!(short_message("One line."), "One line.");
+        assert_eq!(short_message(&"a".repeat(300)).chars().count(), 220);
+    }
+
+    #[test]
+    fn damaged_files_are_recognised_from_the_video_tool_output() {
+        assert!(looks_damaged("[matroska] File ended prematurely\nC:\\a.mkv: I/O error"));
+        assert!(looks_damaged("EBML header parsing failed"));
+        assert!(!looks_damaged("CUDA out of memory"));
+    }
+
+    #[test]
+    fn library_reads_old_or_partial_files() {
+        let library: Library = serde_json::from_str(r#"{"episodes":[{"id":"ep-1","path":"C:\\a.mkv"}]}"#).unwrap();
+        assert_eq!(library.episodes.len(), 1);
+        assert!(!library.episodes[0].ready);
+        assert!(library.searches.is_empty());
+        // Scanned before the face check existed: it gets the one-time catch-up.
+        let old: Library = serde_json::from_str(r#"{"episodes":[{"id":"ep-1","path":"C:\\a.mkv","ready":true,"sceneCount":3}]}"#).unwrap();
+        assert!(old.episodes[0].ready && !old.episodes[0].faces_done);
+    }
+
+    fn work_name(state: &State) -> Option<String> {
+        next_work(state).map(|work| match work {
+            Work::Scan(e) => format!("scan {}", e.id),
+            Work::Faces(e) => format!("faces {}", e.id),
+        })
+    }
+
+    #[test]
+    fn the_queue_scans_new_episodes_before_checking_faces_and_skips_failed_checks() {
+        let mut state = State::default();
+        let episode = |id: &str, ready: bool, faces_done: bool| Episode {
+            id: id.into(),
+            path: format!("C:\\{id}.mkv"),
+            ready,
+            faces_done,
+            ..Episode::default()
+        };
+        state.library.episodes = vec![episode("old", true, false), episode("done", true, true), episode("new", false, false)];
+        assert_eq!(work_name(&state).as_deref(), Some("scan new"));
+        state.library.episodes[2].ready = true;
+        assert_eq!(work_name(&state).as_deref(), Some("faces old"));
+        state.faces_failed.insert("old".into(), "offline".into());
+        assert_eq!(work_name(&state).as_deref(), Some("faces new"));
+        state.library.episodes[2].faces_done = true;
+        assert_eq!(work_name(&state), None);
+        state.faces_failed.clear();
+        state.paused = true;
+        assert_eq!(work_name(&state), None);
+        // While the app installs or repairs its parts nothing starts either.
+        state.paused = false;
+        state.library.episodes[2].faces_done = false;
+        assert_eq!(work_name(&state).as_deref(), Some("faces old"));
+        state.setup_running = true;
+        assert_eq!(work_name(&state), None);
+    }
+
+    fn character(id: &str, role: &str, references: &[&str]) -> SearchCharacter {
+        SearchCharacter {
+            id: id.into(),
+            name: format!("Name {id}"),
+            role: role.into(),
+            references: references.iter().map(|r| r.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn active_search_payload_names_each_characters_pictures_in_card_order() {
+        let mut state = State::default();
+        let characters = vec![character("k", "include", &["C:\\k.png"]), character("m", "exclude", &["C:\\m.png", "C:\\m2.png"])];
+        state.library.searches.push(SavedSearch { id: "s1".into(), characters, ..SavedSearch::default() });
+        assert_eq!(active_search_payload(&state), Value::Null);
+        state.active_search = Some("s1".into());
+        assert_eq!(
+            active_search_payload(&state),
+            json!({ "searchId": "s1", "characters": [
+                { "id": "k", "role": "include", "images": ["C:\\k.png"] },
+                { "id": "m", "role": "exclude", "images": ["C:\\m.png", "C:\\m2.png"] },
+            ] })
+        );
+        state.active_search = Some("gone".into());
+        assert_eq!(active_search_payload(&state), Value::Null);
+    }
+
+    #[test]
+    fn a_picked_head_is_saved_with_a_record_of_where_it_came_from() {
+        let folder = std::env::temp_dir().join(format!("amv-charsearch-head-{}", new_id("t")));
+        let head: PickedHead = serde_json::from_value(json!({
+            "still": "C:\\cache\\fp\\frames-abc\\clip_1.jpg", "frame": 1, "cutout": 2, "cropBox": [3, 4, 50, 60]
+        }))
+        .unwrap();
+        let picture = save_head_reference(&folder, b"png bytes", &head).unwrap();
+        let name = picture.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("head-") && name.ends_with(".png"));
+        assert_eq!(fs::read(&picture).unwrap(), b"png bytes");
+        let stem = picture.file_stem().unwrap().to_string_lossy().to_string();
+        let record: Value = serde_json::from_str(&fs::read_to_string(folder.join(format!("{stem}.head.json"))).unwrap()).unwrap();
+        // The names the search job reads (pipeline.read_head_record).
+        assert_eq!(record, json!({ "still": "C:\\cache\\fp\\frames-abc\\clip_1.jpg", "frame": 1, "cutout": 2, "cropBox": [3, 4, 50, 60] }));
+        assert!(save_head_reference(&folder, b"", &head).is_err());
+        let no_box = PickedHead { crop_box: vec![1, 2], ..head };
+        assert!(save_head_reference(&folder, b"x", &no_box).is_err());
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_old_saved_search_becomes_one_included_character() {
+        let mut library: Library = serde_json::from_value(json!({
+            "searches": [
+                { "id": "s-old", "name": "Search 1", "references": ["C:\\a.png", "C:\\b.png"], "createdAt": 5, "excludedEpisodes": ["ep-x"] },
+                { "id": "s-new", "name": "Pair", "characters": [{ "id": "c", "name": "Kaguya", "role": "odd", "references": ["C:\\k.png"] }] }
+            ]
+        }))
+        .unwrap();
+        assert!(upgrade_searches(&mut library));
+        let old = &library.searches[0];
+        assert_eq!(old.characters, vec![SearchCharacter {
+            id: "s-old-c1".into(),
+            name: "Character 1".into(),
+            role: "include".into(),
+            references: vec!["C:\\a.png".into(), "C:\\b.png".into()],
+        }]);
+        assert!(old.references.is_empty());
+        assert_eq!((old.name.as_str(), old.created_at, old.excluded_episodes.clone()), ("Search 1", 5, vec!["ep-x".to_string()]));
+        assert_eq!(library.searches[1].characters[0].role, "include"); // an unknown role reads as include
+        // Saved again, the old field is gone and a second read changes nothing.
+        let text = serde_json::to_string(&library).unwrap();
+        let saved: Value = serde_json::from_str(&text).unwrap();
+        assert!(saved["searches"][0].get("references").is_none());
+        assert_eq!(saved["searches"][0]["characters"][0]["references"], json!(["C:\\a.png", "C:\\b.png"]));
+        let mut again: Library = serde_json::from_str(&text).unwrap();
+        assert!(!upgrade_searches(&mut again));
+        assert_eq!(again.searches[0].characters.len(), 1);
+    }
+
+    #[test]
+    fn a_scan_cut_off_by_a_close_or_power_cut_reads_back_as_interrupted() {
+        let dir = scratch("interrupted");
+        let mut library = library_with(&["ep-1", "ep-2"]);
+        library.episodes[1].ready = true;
+        // ep-1's scan starts; nothing ends it (the app is closed).
+        assert!(!mark_running(&mut library, "ep-1", "scan"));
+        save_library_in(&dir, &library).unwrap();
+        let (after, _) = load_library_in(&dir);
+        let live = live_after_restart(&after.episodes[0]);
+        assert_eq!((live.stage.as_str(), live.interrupted), ("waiting", true));
+        let quiet = live_after_restart(&after.episodes[1]);
+        assert_eq!((quiet.stage.as_str(), quiet.interrupted), ("ready", false));
+        // Next time it starts, the run knows it resumes cut-off work, and the
+        // queue still picks the episode up.
+        let mut again = after.clone();
+        assert!(mark_running(&mut again, "ep-1", "scan"));
+        let mut state = State::default();
+        state.library = after;
+        state.live.insert("ep-1".into(), live);
+        assert_eq!(work_name(&state).as_deref(), Some("scan ep-1"));
+        // An old list without the field reads as not running.
+        let old: Library = serde_json::from_str(r#"{"episodes":[{"id":"ep-1","path":"C:\\a.mkv"}]}"#).unwrap();
+        assert!(!live_after_restart(&old.episodes[0]).interrupted);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn relay(lines: &[Value], current_until: usize) -> (bool, Vec<String>) {
+        let seen = std::cell::Cell::new(0usize);
+        let is_current = || {
+            seen.set(seen.get() + 1);
+            seen.get() <= current_until
+        };
+        let mut events = Vec::new();
+        let finished = relay_search_lines(lines.iter().map(|v| v.to_string()), &is_current, &mut |event| {
+            events.push(match event {
+                SearchEvent::Line(value) => format!("line {}", value["type"].as_str().unwrap_or("")),
+                SearchEvent::Refused => "refused".to_string(),
+                SearchEvent::Failed(message) => format!("failed {message}"),
+            })
+        });
+        (finished, events)
+    }
+
+    #[test]
+    fn a_replaced_search_run_goes_silent_so_its_end_never_reaches_the_new_run() {
+        let clip = json!({ "type": "clip", "searchId": "s1" });
+        let done = json!({ "type": "done", "searchId": "s1" });
+        // A normal run: every line goes to the page and it ends by itself.
+        let (finished, events) = relay(&[json!({ "type": "log" }), clip.clone(), clip.clone(), done.clone()], usize::MAX);
+        assert!(finished);
+        assert_eq!(events, ["line clip", "line clip", "line done"]);
+        // The user pressed Search again after one scene; the old run was stuck,
+        // then printed "cancelled": nothing after the restart is passed on.
+        let (finished, events) = relay(&[clip.clone(), clip.clone(), json!({ "type": "cancelled", "searchId": "s1" })], 1);
+        assert!(finished);
+        assert_eq!(events, ["line clip"]);
+        // The old run was killed without a word: it did not finish, and the
+        // caller only reports "stopped without a result" while it is current.
+        let (finished, events) = relay(&[clip.clone()], 0);
+        assert!(!finished && events.is_empty());
+        // A refused picture: kept with its reason, and the scan stops scoring it.
+        let refused = json!({ "type": "search-error", "searchId": "s1", "code": "no-character-in-reference", "message": "No character found in this image." });
+        let (finished, events) = relay(&[refused], usize::MAX);
+        assert!(finished);
+        assert_eq!(events, ["refused", "failed No character found in this image.", "line search-error"]);
+    }
+
+    #[test]
+    fn a_removed_episodes_scan_is_offered_with_its_size_unless_another_episode_uses_it() {
+        let root = scratch("scans");
+        let fingerprint = "ab12".repeat(16);
+        let folder = root.join(&fingerprint).join("frames-x");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a_1.jpg"), vec![1u8; 1000]).unwrap();
+        fs::write(folder.join("a.json"), vec![2u8; 24]).unwrap();
+        let removed = Episode { id: "ep-1".into(), path: r"C:\gone\Show - 09.mkv".into(), fingerprint: Some(fingerprint.clone()), ..Episode::default() };
+        let library = library_with(&["ep-2"]);
+        let offer = removed_scan_offer(&root, &library, &removed, Some(fingerprint.clone())).unwrap();
+        assert_eq!((offer.name.as_str(), offer.bytes), ("Show - 09.mkv", 1024));
+        assert_eq!(offer.fingerprint, fingerprint);
+        // A copy of the same file is still in the list: its scan is not offered.
+        let mut shared = library.clone();
+        shared.episodes[0].fingerprint = Some(fingerprint.clone());
+        assert!(removed_scan_offer(&root, &shared, &removed, Some(fingerprint.clone())).is_none());
+        // Nothing saved, or no fingerprint: nothing to offer.
+        assert!(removed_scan_offer(&root, &library, &removed, Some("cd34".repeat(16))).is_none());
+        assert!(removed_scan_offer(&root, &library, &removed, None).is_none());
+        // Only a plain fingerprint names a folder, never a path.
+        assert!(scan_folder_in(&root, r"..\..\Windows").is_none());
+        assert!(scan_folder_in(&root, "").is_none());
+        assert_eq!(scan_folder_in(&root, &fingerprint), Some(root.join(&fingerprint)));
+        assert!(remove_folder(&root.join(&fingerprint)).is_ok());
+        assert!(!root.join(&fingerprint).exists());
+        assert!(remove_folder(&root.join("never-there")).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    static TEST_JOB_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+
+    /// The head gallery's 2-minute limit, at a test-sized limit: a job that
+    /// never ends is killed and reported as timed out, quickly; a job that
+    /// answers in time gives its final line and is not.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_job_past_its_time_limit_is_stopped_and_reported() {
+        let mut stuck = cmd("ping");
+        stuck.args(["-n", "60", "127.0.0.1"]); // about a minute, printing lines that are not JSON
+        let started = std::time::Instant::now();
+        let end = run_short_job(stuck, Duration::from_millis(800), &TEST_JOB_PID).unwrap();
+        assert!(end.timed_out);
+        assert_eq!(end.final_line, Value::Null);
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+        assert_eq!(TEST_JOB_PID.get().and_then(|m| *m.lock().unwrap()), None);
+
+        let folder = scratch("short-job");
+        let output = folder.join("out.txt");
+        fs::write(&output, "{\"type\":\"progress\"}\r\n{\"type\":\"done\",\"path\":\"C:\\\\scan\\\\gallery-1.json\"}\r\n").unwrap();
+        let mut quick = cmd("cmd");
+        quick.arg("/C").arg("type").arg(&output);
+        let end = run_short_job(quick, Duration::from_secs(30), &TEST_JOB_PID).unwrap();
+        assert!(!end.timed_out);
+        assert_eq!(gallery_result(&end.final_line, &end.tail).unwrap(), PathBuf::from("C:\\scan\\gallery-1.json"));
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(GALLERY_TIMEOUT, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn scene_detection_is_below_normal_priority_on_the_processor_only() {
+        assert!(!detection_below_normal("gpu"));
+        assert!(detection_below_normal("cpu"));
+    }
+
+    #[test]
+    fn pause_is_remembered_and_half_written_files_are_cleaned_up() {
+        let dir = scratch("pause");
+        let mut library = library_with(&["ep-1"]);
+        library.paused = true;
+        save_library_in(&dir, &library).unwrap();
+        assert!(load_library_in(&dir).0.paused);
+        // Lists saved before Pause was remembered read as not paused.
+        let old: Library = serde_json::from_str(r#"{"episodes":[]}"#).unwrap();
+        assert!(!old.paused);
+
+        fs::create_dir_all(dir.join("jobs")).unwrap();
+        fs::create_dir_all(dir.join("references")).unwrap();
+        let stale = [dir.join("jobs").join("scan-ep-1.json.tmp"), dir.join("references").join("head-1.png.tmp")];
+        let fresh = dir.join("references").join("head-2.png.tmp"); // a save that may be going on now
+        let keep = dir.join("references").join("head-3.png");
+        for path in stale.iter().chain([&fresh, &keep]) {
+            fs::write(path, b"half").unwrap();
+        }
+        let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        for path in stale.iter().chain([&keep]) {
+            fs::File::options().write(true).open(path).unwrap().set_modified(an_hour_ago).unwrap();
+        }
+        assert_eq!(remove_leftover_tmp_files(&dir), 2);
+        assert!(stale.iter().all(|p| !p.exists()) && fresh.exists() && keep.exists());
+        assert!(dir.join("library.json").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn library_with(episodes: &[&str]) -> Library {
+        Library {
+            episodes: episodes.iter().map(|id| Episode { id: id.to_string(), path: format!("C:\\{id}.mkv"), ..Episode::default() }).collect(),
+            searches: vec![SavedSearch { id: "s1".into(), name: "Kaguya".into(), ..SavedSearch::default() }],
+            ..Library::default()
+        }
+    }
+
+    fn ids(library: &Library) -> Vec<String> {
+        library.episodes.iter().map(|e| e.id.clone()).collect()
+    }
+
+    /// What a power cut can leave in a file that was being written.
+    fn damage(path: &Path, how: &str) {
+        let data = fs::read(path).unwrap();
+        let damaged = match how {
+            "empty" => Vec::new(),
+            "cut" => data[..data.len() / 2].to_vec(),
+            _ => vec![0u8; data.len()],
+        };
+        fs::write(path, damaged).unwrap();
+    }
+
+    #[test]
+    fn the_saved_list_keeps_a_last_good_copy_and_recovers_from_a_damaged_file() {
+        for how in ["empty", "cut", "zeroed"] {
+            let dir = scratch(&format!("library-{how}"));
+            let file = dir.join("library.json");
+            assert_eq!(load_library_in(&dir).0.episodes.len(), 0); // first run: nothing, no notice
+            assert!(load_library_in(&dir).1.is_none());
+            save_library_in(&dir, &library_with(&["ep-1"])).unwrap();
+            save_library_in(&dir, &library_with(&["ep-1", "ep-2"])).unwrap();
+            // The copy is the list before the last save.
+            assert_eq!(ids(&read_library(&with_suffix(&file, ".bak")).unwrap()), ["ep-1"]);
+            assert_eq!(ids(&read_library(&file).unwrap()), ["ep-1", "ep-2"]);
+
+            let original = fs::read(&file).unwrap();
+            damage(&file, how);
+            let damaged_bytes = fs::read(&file).unwrap();
+            let (library, notice) = load_library_in(&dir);
+            assert_eq!(ids(&library), ["ep-1"], "{how}: restored from the last good copy");
+            assert_eq!(library.searches.len(), 1);
+            assert!(notice.unwrap().contains("restored from the last good copy"));
+            // The restored list is saved again, and the damaged file is kept aside, untouched.
+            assert_eq!(ids(&read_library(&file).unwrap()), ["ep-1"]);
+            let aside: Vec<PathBuf> = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("library.damaged-"))
+                .collect();
+            assert_eq!(aside.len(), 1);
+            assert_eq!(fs::read(&aside[0]).unwrap(), damaged_bytes);
+            assert_ne!(damaged_bytes, original);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_save_cut_off_before_its_rename_loses_nothing() {
+        let dir = scratch("library-rename");
+        let file = dir.join("library.json");
+        save_library_in(&dir, &library_with(&["ep-1"])).unwrap();
+        save_library_in(&dir, &library_with(&["ep-1", "ep-2"])).unwrap();
+        // Cut between "keep the old list as the copy" and "rename the new one in".
+        fs::rename(&file, with_suffix(&file, ".bak")).unwrap();
+        fs::write(with_suffix(&file, ".tmp"), serde_json::to_string(&library_with(&["ep-1", "ep-2", "ep-3"])).unwrap()).unwrap();
+        let (library, notice) = load_library_in(&dir);
+        assert_eq!(ids(&library), ["ep-1", "ep-2", "ep-3"]);
+        assert!(notice.is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_list_with_no_good_copy_starts_empty_but_is_never_overwritten() {
+        let dir = scratch("library-lost");
+        let file = dir.join("library.json");
+        fs::write(&file, b"{\"episodes\":[{\"id\":\"ep-1\",\"pa").unwrap();
+        let (library, notice) = load_library_in(&dir);
+        assert!(library.episodes.is_empty());
+        let notice = notice.unwrap();
+        assert!(notice.contains("could not be read") && notice.contains("library.damaged-"), "{notice}");
+        save_library_in(&dir, &library_with(&["ep-9"])).unwrap();
+        let kept = fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with("library.damaged-")
+                && fs::read(e.path()).unwrap() == b"{\"episodes\":[{\"id\":\"ep-1\",\"pa"
+        });
+        assert!(kept, "the damaged list must survive the next save");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_search_stays_in_the_list_with_its_reason_and_is_fixed_in_place() {
+        let mut library = Library::default();
+        let first = vec![character("k", "include", &["C:\\back-of-head.png"])];
+        let id = search_for_run(&mut library, None, first.clone(), "Kaguya");
+        assert!(set_search_error(&mut library, &id, Some("No character found in this image.".into())));
+        // Saved and read back (a restart): still there, with the reason.
+        let text = serde_json::to_string(&library).unwrap();
+        let mut again: Library = serde_json::from_str(&text).unwrap();
+        assert_eq!(again.searches.len(), 1);
+        assert_eq!(again.searches[0].error.as_deref(), Some("No character found in this image."));
+        // The user swaps the refused picture and presses Search: the same
+        // entry is run again, no second copy.
+        let fixed = vec![character("k", "include", &["C:\\face.png"])];
+        assert_eq!(search_for_run(&mut again, Some(&id), fixed.clone(), "Kaguya 2"), id);
+        assert_eq!(again.searches.len(), 1);
+        assert_eq!((again.searches[0].name.as_str(), again.searches[0].characters.clone()), ("Kaguya 2", fixed));
+        assert!(set_search_error(&mut again, &id, None));
+        assert!(!set_search_error(&mut again, &id, None));
+        assert!(serde_json::to_value(&again).unwrap()["searches"][0].get("error").is_none());
+        // A search that did not fail keeps its pictures: changed pictures make a new one.
+        let other = search_for_run(&mut again, Some(&id), vec![character("m", "include", &["C:\\m.png"])], "");
+        assert_ne!(other, id);
+        assert_eq!(again.searches.len(), 2);
+        assert_eq!(again.searches[0].name, "Search 2");
+    }
+
+    #[test]
+    fn a_search_needs_pictures_on_every_card_and_one_included_character() {
+        assert!(check_characters(&[]).is_err());
+        assert!(check_characters(&[character("k", "include", &["a"])]).is_ok());
+        assert!(check_characters(&[character("k", "include", &["a"]), character("m", "exclude", &["b"])]).is_ok());
+        let empty = check_characters(&[character("k", "include", &["a"]), character("m", "include", &[])]).unwrap_err();
+        assert!(empty.contains("Name m has no picture yet"));
+        assert!(check_characters(&[character("m", "exclude", &["b"])]).unwrap_err().contains("Include"));
+        let ten = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        assert!(check_characters(&[character("k", "include", &ten)]).is_ok());
+        let eleven = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
+        assert!(check_characters(&[character("k", "include", &eleven)]).is_err());
+        let cast: Vec<SearchCharacter> = (0..10).map(|n| character(&n.to_string(), "include", &["a"])).collect();
+        assert!(check_characters(&cast).is_ok());
+        let too_many: Vec<SearchCharacter> = (0..11).map(|n| character(&n.to_string(), "include", &["a"])).collect();
+        assert!(check_characters(&too_many).is_err());
+        // Renaming or switching roles keeps the search; changing a picture does not.
+        let a = vec![character("k", "include", &["a"]), character("m", "include", &["b"])];
+        let mut renamed = a.clone();
+        renamed[1].role = "exclude".into();
+        renamed[1].name = "Miyuki".into();
+        assert!(same_pictures(&a, &renamed));
+        let mut swapped = a.clone();
+        swapped.swap(0, 1);
+        assert!(!same_pictures(&a, &swapped));
+    }
+
+    #[test]
+    fn saved_short_paths_become_full_paths_and_ids_stay() {
+        let long = r"D:\Anime\Show Name Season 2 - 09.mkv";
+        let mut library: Library = serde_json::from_value(json!({
+            "episodes": [
+                { "id": "ep-short", "path": r"D:\Anime\SHOWNA~1.MKV", "ready": true },
+                { "id": "ep-other", "path": r"C:\b.mkv" },
+                { "id": "ep-copy", "path": long }
+            ],
+            "searches": [{ "id": "s1", "excludedEpisodes": ["ep-copy", "ep-other"] }]
+        }))
+        .unwrap();
+        let full = |path: &str| if path.contains('~') { long.to_string() } else { path.to_string() };
+        assert!(upgrade_episode_paths(&mut library, full));
+        let paths: Vec<(&str, &str)> = library.episodes.iter().map(|e| (e.id.as_str(), e.path.as_str())).collect();
+        // The short entry keeps its id (saved scans and searches point at it);
+        // the later entry for the same file is dropped, and so is its exclusion.
+        assert_eq!(paths, vec![("ep-short", long), ("ep-other", r"C:\b.mkv")]);
+        assert!(library.episodes[0].ready);
+        assert_eq!(library.searches[0].excluded_episodes, vec!["ep-other".to_string()]);
+        // Already full: nothing to save.
+        assert!(!upgrade_episode_paths(&mut library, full));
+    }
+
+    #[test]
+    fn short_paths_are_only_used_for_tools_when_the_real_path_is_too_long() {
+        assert_eq!(tool_path(r"C:\a.mkv"), r"C:\a.mkv");
+        assert_eq!(full_path(r"C:\no such folder\a.mkv"), r"C:\no such folder\a.mkv");
+    }
+
+    /// Real Windows round trip on a file whose path is over 260 characters,
+    /// made inside the build folder and removed afterwards.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_over_260_characters_round_trips_through_windows() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("charsearch-long-path-test");
+        let _ = fs::remove_dir_all(&root);
+        let folder = root.join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Kaguya Sama - Love Is War Season 2 - 09.mkv");
+        fs::write(&file, b"x").unwrap();
+        let long = file.to_string_lossy().to_string();
+        assert!(long.encode_utf16().count() > CLASSIC_MAX_PATH);
+
+        let short = tool_path(&long);
+        assert!(Path::new(&short).is_file());
+        if short != long {
+            // Short names are on for this drive: the tool gets a classic-length
+            // name, and turning it back gives the real path.
+            assert!(short.encode_utf16().count() <= CLASSIC_MAX_PATH);
+            assert!(short.contains('~'));
+            assert_eq!(full_path(&short), long);
+        }
+        assert_eq!(full_path(&long), long);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A video-sized file (bigger than the three 64 KB samples the content
+    /// fingerprint reads), with one byte in the middle that can be changed.
+    fn fake_episode(path: &Path, middle: u8) {
+        let mut bytes: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
+        bytes[200_000] = middle;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("charsearch-scene-reuse-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn scene_splitter_saved_list_is_reused_for_the_same_content_and_mode_only() {
+        let root = scratch("key");
+        let app_data = root.join("app data");
+        let original = root.join("downloads").join("Episode 01.mkv");
+        let renamed_copy = root.join("library").join("Show - 01 (renamed).mkv");
+        let other_episode = root.join("downloads").join("Episode 02.mkv");
+        fake_episode(&original, 1);
+        fake_episode(&renamed_copy, 1);
+        fake_episode(&other_episode, 2); // same size, one byte different
+
+        // What Scene Splitter saves after detecting the original in GPU mode.
+        let input = original.to_string_lossy().to_string();
+        let payload = json!({
+            "type": "done", "mode": "gpu", "input": &input, "sceneCount": 2, "fps": 23.976,
+            "scenes": [{ "index": 0, "start": 0.0, "end": 4.2 }, { "index": 1, "start": 4.2, "end": 9.0 }],
+        });
+        try_persist_scene_cache(&app_data, &payload);
+
+        let found = saved_scene_list_in(&app_data, &input, "gpu").expect("same file, same mode");
+        assert_eq!(found["sceneCount"], 2);
+        // Keyed by content, not path: a renamed copy finds it too.
+        assert!(saved_scene_list_in(&app_data, &renamed_copy.to_string_lossy(), "gpu").is_some());
+        // Processor and graphics card detect differently, so never across modes.
+        assert!(saved_scene_list_in(&app_data, &input, "cpu").is_none());
+        // Different bytes of the same size: a different episode.
+        assert!(saved_scene_list_in(&app_data, &other_episode.to_string_lossy(), "gpu").is_none());
+        // A missing file has no key.
+        assert!(saved_scene_list_in(&app_data, &root.join("gone.mkv").to_string_lossy(), "gpu").is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_saved_list_without_scenes_is_not_reused() {
+        let root = scratch("empty");
+        let app_data = root.join("app data");
+        let episode = root.join("Episode 01.mkv");
+        fake_episode(&episode, 1);
+        let input = episode.to_string_lossy().to_string();
+        try_persist_scene_cache(&app_data, &json!({ "type": "done", "mode": "gpu", "input": &input, "scenes": [] }));
+        assert!(saved_scene_list_in(&app_data, &input, "gpu").is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The saved list is keyed by content and mode only, which is correct only
+    /// while both pages detect with the same settings. Character Search builds
+    /// its request from the very function Scene Splitter sends.
+    #[test]
+    fn character_search_detects_with_scene_splitters_settings() {
+        let request = scene_detection_request(r"C:\a.mkv", "gpu");
+        assert_eq!(
+            request,
+            json!({
+                "command": "extract", "input_file": r"C:\a.mkv", "mode": "gpu", "threshold": 0.5,
+                "cpu_threshold": 27.0, "min_clip_seconds": 0.35, "batch_frames": 100, "overlap": 50
+            }),
+            "detection settings changed: bump CLIP_SCENES_CACHE_VERSION in clips.rs so old saved lists are not reused"
+        );
+        let args = scene_detection_cli_args(r"C:\a.mkv", "cpu");
+        assert_eq!(
+            args,
+            [
+                "extract", r"C:\a.mkv", "--mode", "cpu", "--threshold", "0.5", "--cpu-threshold", "27.0",
+                "--min-clip-seconds", "0.35", "--batch-frames", "100", "--overlap", "50",
+            ]
+        );
+    }
+}

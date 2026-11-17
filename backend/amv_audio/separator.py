@@ -85,6 +85,38 @@ def _pad_audio_if_needed(input_path, output_dir):
     return processing_input, temp_input_path, is_padded, original_duration_ms, pydub_ok
 
 
+def _keep_on_processor(separator):
+    """Run the whole separation on the processor.
+
+    For cards older than GTX 16 / RTX 20 (hw["card_too_old"]): audio-separator
+    would pick the card because PyTorch reports it, but neither the app's
+    CUDA PyTorch nor the CUDA 12 ONNX runtime has complete code for it. Must
+    be called before load_model, which hands these settings to the model.
+    """
+    separator.torch_device = separator.torch_device_cpu
+    separator.onnx_execution_provider = ["CPUExecutionProvider"]
+
+
+def _device_label(separator, model_settings, hw):
+    """Where the loaded model really runs, for the progress line.
+
+    An ONNX model (Kim Vocal 2) runs in an ONNX runtime session, which is on
+    the card only when the runtime can really use it (hw["onnx_device"],
+    from a test session). A PyTorch model (BS-Roformer) runs on PyTorch's
+    device. Before, Kim Vocal 2 on the card was labelled "CPU", and a model
+    on the processor could be labelled "CUDA".
+    """
+    model = getattr(separator, "model_instance", None)
+    if getattr(model, "uses_pytorch_inference", None) is False:
+        providers = getattr(separator, "onnx_execution_provider", None) or []
+        on_gpu = "CUDAExecutionProvider" in providers and hw.get("onnx_device") == "gpu"
+    else:
+        on_gpu = str(getattr(separator, "torch_device", "") or "").startswith("cuda")
+    if not on_gpu:
+        return "CPU"
+    return "CUDA (FP16)" if model_settings.get("fp16") else "CUDA"
+
+
 def _run_audio_separator(processing_input, output_dir, model_name, model_settings, hw, progress_callback, output_format):
     from audio_separator.separator import Separator
 
@@ -127,11 +159,13 @@ def _run_audio_separator(processing_input, output_dir, model_name, model_setting
     try:
         sys.stderr = capture
         separator = Separator(**sep_config)
+        if hw.get("card_too_old"):
+            _keep_on_processor(separator)
         separator.load_model(model_filename=model_name)
         phase["name"] = "processing"
 
         if progress_callback:
-            device_label = "CUDA (FP16)" if hw.get("gpu_type") != "cpu" and model_settings.get("fp16") else "CPU"
+            device_label = _device_label(separator, model_settings, hw)
             progress_callback("processing", 0, f"Processing on {device_label}...")
         output_files = separator.separate(processing_input)
     finally:
@@ -174,14 +208,41 @@ def _process_output_files(output_files, input_path, output_dir, is_padded, pydub
             except Exception as exc:
                 logging.warning("Could not trim padded audio: %s", exc)
 
-        suffix = "[vocals]" if "vocal" in src.name.lower() else "[instrumental]"
+        suffix = f"[{_stem_label(src.name)}]"
         dst = output_dir / f"{clean_stem} {suffix}{src.suffix}"
+        if str(dst) in outputs:
+            # Two stems of this run mapped to one name: keep both.
+            dst = output_dir / f"{clean_stem} {suffix} ({len(outputs) + 1}){src.suffix}"
         if dst.exists():
+            # Left over from an earlier run of the same file: replaced.
             os.remove(str(dst))
         os.rename(str(src), str(dst))
         outputs.append(str(dst))
 
     return outputs, original_backup
+
+
+# audio-separator names each stem "<input>_(<Stem>)_<model>.<ext>".
+_STEM_IN_NAME = re.compile(r"_\(([^()]+)\)_[^()]*$")
+
+
+def _stem_label(file_name):
+    """"vocals", "instrumental", or the stem's own name, read from the part
+    of the file name audio-separator reserves for it.
+
+    Searching the whole name for "vocal" (as before) also matched the model
+    name: both Kim Vocal 2 stems ("..._(Instrumental)_Kim_Vocal_2.wav")
+    became "[vocals]", and the second overwrote the first.
+    """
+    match = _STEM_IN_NAME.search(Path(file_name).stem)
+    stem = (match.group(1) if match else "").strip().lower()
+    if not stem:
+        return "vocals" if "vocal" in file_name.lower() else "instrumental"
+    if stem in {"instrumental", "no vocals", "no_vocals", "accompaniment"}:
+        return "instrumental"
+    if "vocal" in stem:
+        return "vocals"
+    return stem
 
 
 def _cleanup_resources(temp_input_path):

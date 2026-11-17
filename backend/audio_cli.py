@@ -97,6 +97,8 @@ def _config_payload(cfg):
         "clip_preview_speed": float(cfg.get("clip_preview_speed", 1.0)),
         "tsukyio_api_key": cfg.get("tsukyio_api_key", ""),
         "enable_project_sync": bool(cfg.get("enable_project_sync", False)),
+        "character_search_matcher": cfg.get("character_search_matcher", "ccip"),
+        "character_search_detector": cfg.get("character_search_detector", "head"),
     }
 
 
@@ -251,6 +253,19 @@ def set_config(key, value):
         cfg["tsukyio_api_key"] = (value or "").strip()
     elif key == "enable_project_sync":
         cfg["enable_project_sync"] = value.lower() == "true"
+    elif key == "character_search_matcher":
+        from amv_charsearch.matchers import available_matchers
+
+        names = available_matchers()
+        if value not in names:
+            emit({"type": "error", "message": f"character_search_matcher must be one of {', '.join(names)}"})
+            return 1
+        cfg["character_search_matcher"] = value
+    elif key == "character_search_detector":
+        if value not in ("person", "head"):
+            emit({"type": "error", "message": "character_search_detector must be person or head"})
+            return 1
+        cfg["character_search_detector"] = value
     save_config(cfg)
     emit(_config_payload(cfg))
 

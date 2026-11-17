@@ -30,7 +30,7 @@ def _get_setup():
 
 
 # ---------------------------------------------------------------------------
-# _nelux_importable — subprocess-level probe
+# _nelux_importable - subprocess-level probe
 # ---------------------------------------------------------------------------
 
 
@@ -80,7 +80,7 @@ def test_nelux_importable_returns_false_on_file_not_found(mocker):
 
 
 def test_nelux_importable_probe_includes_torch_import(mocker):
-    """The subprocess probe must import torch before nelux — per CLAUDE.md requirement."""
+    """The subprocess probe must import torch before nelux - per CLAUDE.md requirement."""
     m = _get_setup()
     captured_calls = []
     def fake_run(cmd, **kwargs):
@@ -146,7 +146,7 @@ def test_installed_torch_mode_missing_returns_missing(mocker):
 
 
 # ---------------------------------------------------------------------------
-# collect_setup_plan — shape validation
+# collect_setup_plan - shape validation
 # ---------------------------------------------------------------------------
 
 
@@ -166,6 +166,12 @@ def _patch_setup_checks(mocker, *, nvidia=True, installed_mode="gpu", ort_gpu=Tr
         "onnxruntime-gpu": ort_gpu,
         "nelux": nelux_installed,
     }.get(pkg, False))
+    # The GPU runtime counts as installed only when it is the pinned CUDA 12
+    # build, which setup reads from the build itself, not the package record.
+    mocker.patch(
+        "amv_audio.installer.gpu_runtime_build",
+        return_value={"version": "1.29.0", "cuda": "12.8"} if ort_gpu else None,
+    )
     mocker.patch("amv_audio.setup._missing_audio_runtime_modules", return_value=missing_audio_rt)
     mocker.patch("amv_audio.setup._nelux_importable", return_value=nelux_importable)
     mocker.patch("amv_audio.setup._numeric_runtime_ready", return_value=numeric_runtime)
@@ -333,7 +339,7 @@ def test_summarize_command_error_empty_lines_uses_exit_code():
 
 
 # ---------------------------------------------------------------------------
-# install_setup — the run must check its own work, not only plan it
+# install_setup - the run must check its own work, not only plan it
 # ---------------------------------------------------------------------------
 
 
@@ -420,7 +426,7 @@ def test_the_mode_is_not_saved_when_the_repair_fails(mocker):
 
 
 # ---------------------------------------------------------------------------
-# apply_success_mode — config mutation
+# apply_success_mode - config mutation
 # ---------------------------------------------------------------------------
 
 
@@ -467,7 +473,7 @@ def test_apply_success_mode_cpu_sets_force_cpu_true(mocker):
 
 
 # ---------------------------------------------------------------------------
-# Final verification — all slow independent work overlaps before config save
+# Final verification - all slow independent work overlaps before config save
 # ---------------------------------------------------------------------------
 
 

@@ -1,0 +1,731 @@
+/**
+ * Character Search page, with the desktop shell mocked: the episode list
+ * shows each scan's live status, a search fills the grid as lines arrive,
+ * the slider only filters, a plain click plays the scene's padded window in
+ * the big preview, Ctrl/Shift select like Scene Splitter, and a refused
+ * picture shows its message.
+ */
+import React from "react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { dispatchTauriEvent, mockInvoke } from "../../../tests/setup/tauri";
+import { mockDialogOpen } from "../../../tests/setup/dialog";
+import { CharacterSearchPanel } from "./CharacterSearchPanel";
+import { claimClipJobs, releaseClipJobs } from "../clips/clipExportRun";
+import type { CharClipLine, CharSavedSearch, CharSearchSnapshot } from "../../types/charsearch";
+
+// jsdom has no layout, so render every row of the virtual grid.
+vi.mock("react-virtuoso", () => ({
+  Virtuoso: (props: { data: unknown[]; itemContent: (index: number, item: unknown) => React.ReactNode }) =>
+    React.createElement("div", null, props.data.map((item, index) =>
+      React.createElement(React.Fragment, { key: index }, props.itemContent(index, item)))),
+}));
+
+const EPISODE = "C:\\anime\\Show - 09.mkv";
+
+function snapshot(overrides: Partial<CharSearchSnapshot> = {}): CharSearchSnapshot {
+  return {
+    episodes: [
+      { id: "ep-a", path: EPISODE, name: "Show - 09.mkv", addedAt: 1, ready: true, sceneCount: 377, scanSeconds: 100.4, scanDevice: "gpu", status: "ready", percent: null, message: null, device: "gpu", error: null },
+      { id: "ep-b", path: "C:\\anime\\Show - 10.mkv", name: "Show - 10.mkv", addedAt: 2, ready: false, sceneCount: null, scanSeconds: null, scanDevice: null, status: "scanning", percent: 37.4, message: null, device: "cpu", error: null },
+      { id: "ep-c", path: "C:\\anime\\Show - 11.mkv", name: "Show - 11.mkv", addedAt: 3, ready: false, sceneCount: null, scanSeconds: null, scanDevice: null, status: "waiting", percent: null, message: null, device: null, error: null },
+    ],
+    searches: [],
+    paused: false,
+    activeSearchId: null,
+    searchRunning: null,
+    scanningEpisodeId: "ep-b",
+    jobDevice: "cpu",
+    dev: null,
+    ...overrides,
+  };
+}
+
+const KAGUYA_REF = "C:\\refs\\Kaguya 2-ref-1-0.jpg";
+const SEARCH: CharSavedSearch = {
+  id: "s1",
+  name: "Kaguya 2",
+  characters: [{ id: "c1", name: "Character 1", role: "include", references: [KAGUYA_REF] }],
+  createdAt: 1,
+  excludedEpisodes: [],
+};
+
+function clip(clipId: string, start: number, score: number, extra: Partial<CharClipLine> = {}): CharClipLine {
+  return {
+    type: "clip", searchId: "s1", episodeId: "ep-a", clipId, sceneIndex: Number(clipId), start: start + 0.125,
+    end: start + 1.8, sourceStart: start, sourceEnd: start + 2, fps: 24, score, status: "scored",
+    still: `C:\\cache\\${clipId}_1.jpg`, cached: true, ...extra,
+  };
+}
+
+async function renderWithSearch() {
+  mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "gpu" }));
+  mockInvoke("charsearch_state", () => snapshot());
+  mockInvoke("charsearch_import_reference", () => KAGUYA_REF);
+  const start = vi.fn(() => snapshot({ searches: [SEARCH], activeSearchId: "s1", searchRunning: "s1" }));
+  mockInvoke("charsearch_start_search", start);
+  render(<CharacterSearchPanel active />);
+  await screen.findByText("Show - 09.mkv", { exact: false });
+  fireEvent.click(screen.getByRole("button", { name: "Add character" }));
+  mockDialogOpen.mockResolvedValueOnce(["C:\\pictures\\Kaguya 2.jpg"]);
+  fireEvent.click(screen.getByRole("button", { name: "Add a picture of Character 1" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: /^Search$/ })).not.toBeDisabled());
+  fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
+  await waitFor(() => expect(start).toHaveBeenCalled());
+  return start;
+}
+
+/** Ctrl+V with a copied picture on the clipboard. */
+function paste() {
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  const file = { type: "image/png", arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer };
+  Object.defineProperty(event, "clipboardData", {
+    value: { items: [{ type: "image/png", getAsFile: () => file }] },
+  });
+  act(() => {
+    document.body.dispatchEvent(event);
+  });
+}
+
+function sendLines(lines: Array<Record<string, unknown>>) {
+  act(() => {
+    for (const line of lines) dispatchTauriEvent("charsearch-line", { job: "search", line });
+  });
+}
+
+describe("CharacterSearchPanel", () => {
+  it("lists each episode with its live scan status", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    const state = vi.fn(() => snapshot());
+    mockInvoke("charsearch_state", state);
+    render(<CharacterSearchPanel active />);
+    expect(await screen.findByText(/377 scenes, scanned in 1 min 40 s on graphics card/)).toBeInTheDocument();
+    expect(screen.getByText(/Scanning 37%/)).toBeInTheDocument();
+    expect(screen.getByText("Not scanned")).toBeInTheDocument();
+    expect(screen.getByText(/Scanning in E10 \(episode 2 of 3\), 37%, on processor/)).toBeInTheDocument();
+    expect(state).toHaveBeenCalledWith({ clipMode: "cpu" });
+  });
+
+  it("names the scan's current step with its elapsed time, and an interrupted scan as such", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    const base = snapshot().episodes;
+    const started = Date.now() - 65_000;
+    const states = [
+      { ...base[1], step: "stills", percent: 12.2, startedAt: started },
+      { ...base[1], step: "characters", percent: 56.9, startedAt: started, resumed: true },
+      { ...base[1], status: "detecting" as const, step: "scenes", percent: 30, startedAt: started },
+    ];
+    mockInvoke("charsearch_state", () => snapshot({
+      episodes: [base[0], states[0], { ...base[2], interrupted: true }],
+    }));
+    render(<CharacterSearchPanel active />);
+    expect(await screen.findByText(/^Reading stills 12%, 1 min 0\d s$/)).toBeInTheDocument();
+    expect(screen.getByText(/Reading stills in E10 \(episode 2 of 3\), 12%, 1 min 0\d s, on processor/)).toBeInTheDocument();
+    // An episode whose scan was cut off by a close or a power cut.
+    expect(screen.getByText("Interrupted, will resume")).toBeInTheDocument();
+    act(() => dispatchTauriEvent("charsearch-state", snapshot({ episodes: [base[0], states[1], base[2]] })));
+    expect(screen.getByText(/^Resuming: Recognising characters 56%, 1 min 0\d s$/)).toBeInTheDocument();
+    act(() => dispatchTauriEvent("charsearch-state", snapshot({ episodes: [base[0], states[2], base[2]] })));
+    expect(screen.getByText(/^Finding scenes 30%, 1 min 0\d s$/)).toBeInTheDocument();
+    // Paused with an interrupted scan waiting.
+    act(() => dispatchTauriEvent("charsearch-state", snapshot({
+      paused: true, scanningEpisodeId: null,
+      episodes: [base[0], { ...base[1], status: "waiting", percent: null, interrupted: true }, base[2]],
+    })));
+    expect(screen.getByText("Interrupted, resumes when you press Resume")).toBeInTheDocument();
+    expect(screen.getByText("Not scanned (paused)")).toBeInTheDocument();
+  });
+
+  it("shows the face check as its own step, and a failed check with a retry", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    const base = snapshot().episodes;
+    mockInvoke("charsearch_state", () => snapshot({
+      episodes: [
+        { ...base[0], status: "faces", percent: 42.6, device: "cpu", facesDone: false },
+        { ...base[1], ready: true, status: "ready", percent: null, facesDone: false, facesError: "Face check failed: offline" },
+        { ...base[2], ready: true, status: "ready", facesDone: true },
+      ],
+      scanningEpisodeId: "ep-a",
+    }));
+    render(<CharacterSearchPanel active />);
+    expect(await screen.findByText("Checking faces 42%")).toBeInTheDocument();
+    expect(screen.getByText(/Checking faces in E09 \(episode 2 of 3\), 42%, on processor/)).toBeInTheDocument();
+    expect(screen.getByText("Face check failed: offline")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Check faces in Show - 10.mkv again" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pause" })).toBeInTheDocument();
+  });
+
+  it("says so when the saved list was damaged and restored from its last good copy", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    const notice = "The episode list and saved searches were damaged, probably by a power cut, and were restored from the last good copy.";
+    mockInvoke("charsearch_state", () => ({ ...snapshot(), notice }));
+    render(<CharacterSearchPanel active />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(notice);
+    expect(screen.getByText("Show - 09.mkv", { exact: false })).toBeInTheDocument();
+  });
+
+  it("says it is waiting while the app installs or repairs its parts", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    const base = snapshot().episodes;
+    mockInvoke("charsearch_state", () => snapshot({
+      setupRunning: true, scanningEpisodeId: null,
+      episodes: [base[0], { ...base[1], status: "waiting", percent: null }, base[2]],
+    }));
+    render(<CharacterSearchPanel active />);
+    expect(await screen.findByText("Waiting while the app installs or repairs its parts")).toBeInTheDocument();
+  });
+
+  it("offers to delete a removed episode's saved scan, with its size", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot());
+    const offer = { fingerprint: "ab12", name: "Show - 09.mkv", bytes: 152 * 1024 * 1024 };
+    const remove = vi.fn(() => snapshot({ episodes: snapshot().episodes.slice(1), removedScan: offer }));
+    const deleteScan = vi.fn(() => snapshot({ episodes: snapshot().episodes.slice(1) }));
+    mockInvoke("charsearch_remove_episode", remove);
+    mockInvoke("charsearch_delete_scan", deleteScan);
+    render(<CharacterSearchPanel active />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove Show - 09.mkv" }));
+    expect(await screen.findByText(/Show - 09\.mkv was removed\. Its saved scan still uses 152 MB/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Delete saved scan/ }));
+    await waitFor(() => expect(deleteScan).toHaveBeenCalledWith({ fingerprint: "ab12" }));
+    await waitFor(() => expect(screen.queryByText(/was removed/)).toBeNull());
+  });
+
+  it("starts a search with the picked picture, named after it", async () => {
+    const start = await renderWithSearch();
+    expect(start).toHaveBeenCalledWith({
+      characters: [expect.objectContaining({ name: "Character 1", role: "include", references: [KAGUYA_REF] })],
+      name: "Kaguya 2",
+      searchId: null,
+    });
+  });
+
+  it("fills the grid as scenes arrive and the slider only filters", async () => {
+    await renderWithSearch();
+    sendLines([
+      { type: "started", searchId: "s1", episodeCount: 1 },
+      clip("1", 10, 0.9),
+      clip("2", 20, 0.55),
+      clip("3", 30, 0.2),
+      clip("4", 40, 0, { status: "no-character" }),
+      { type: "done", searchId: "s1", elapsedSeconds: 2.7, devices: { matcher: "gpu" } },
+    ]);
+    await waitFor(() => expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(2));
+    expect(screen.getByText(/4 scenes checked\. The search took 2\.7 s on graphics card\./)).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("slider", { name: "Strictness" }), { target: { value: "0.1" } });
+    expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(3); // the no-character scene never shows
+    fireEvent.change(screen.getByRole("slider", { name: "Strictness" }), { target: { value: "0.8" } });
+    expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(1);
+  });
+
+  it("Face must be visible hides back-of-head-only scenes at once and is remembered", async () => {
+    window.localStorage.removeItem("charsearch.faceVisible");
+    try {
+      await renderWithSearch();
+      const head = (face: boolean) => ({
+        frame: 0, cutout: 0, box: [0, 0, 10, 10], cropBox: null, size: [100, 100], confidence: 0.9,
+        character: 0, score: 0.9, junk: [], face,
+      });
+      sendLines([
+        clip("1", 10, 0.9, { characters: [{ score: 0.9 }], detail: { heads: [head(true)] } }),
+        clip("2", 20, 0.9, { characters: [{ score: 0.9 }], detail: { heads: [head(false)] } }),
+      ]);
+      await waitFor(() => expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(2));
+      const toggle = screen.getByRole("switch", { name: "Face must be visible" });
+      expect(toggle).toHaveAttribute("aria-checked", "false");
+      // The test episode's face check has not finished: the note says its scenes stay in.
+      expect(screen.getByText(/Faces are not checked yet in 1 episode; its scenes stay in\./)).toBeInTheDocument();
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-checked", "true");
+      expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(1);
+      expect(window.localStorage.getItem("charsearch.faceVisible")).toBe("1");
+      fireEvent.click(toggle);
+      expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(2);
+    } finally {
+      window.localStorage.removeItem("charsearch.faceVisible");
+    }
+  });
+
+  it("plays a clicked scene's padded window and selects with Ctrl and Shift", async () => {
+    const render = vi.fn((_args: unknown) => JSON.stringify({ type: "done", sceneId: "x", path: "C:\\cache\\scene.mp4", duration: 1.7, cached: false }));
+    mockInvoke("scene_clip_render", render);
+    await renderWithSearch();
+    sendLines([clip("1", 10, 0.9), clip("2", 20, 0.8), clip("3", 30, 0.7), clip("4", 40, 0.6)]);
+    await waitFor(() => expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(4));
+    const tiles = () => [...document.querySelectorAll<HTMLButtonElement>(".charsearch-tile .clip-preview-tile")];
+
+    fireEvent.click(tiles()[1]);
+    await waitFor(() => expect(render).toHaveBeenCalled());
+    expect(render.mock.calls[0][0]).toMatchObject({ start: 20.125, end: 21.8, sourcePath: EPISODE });
+    const preview = screen.getByRole("region", { name: "Scene preview" });
+    expect(within(preview).getByText(/E09 · 0:20 to 0:22/)).toBeInTheDocument();
+
+    fireEvent.click(tiles()[0], { ctrlKey: true });
+    fireEvent.click(tiles()[2], { shiftKey: true });
+    expect(screen.getByText("3 selected")).toBeInTheDocument();
+    fireEvent.click(tiles()[3], { ctrlKey: true });
+    expect(screen.getByText("4 selected")).toBeInTheDocument();
+    fireEvent.click(tiles()[3], { ctrlKey: true });
+    expect(screen.getByText("3 selected")).toBeInTheDocument();
+  });
+
+  it("boxes each head in the preview and adds a clicked head to a card", async () => {
+    mockInvoke("scene_clip_render", () => JSON.stringify({ type: "done", sceneId: "x", path: "C:\\cache\\scene.mp4", duration: 1.7, cached: false }));
+    const saved = vi.fn(() => "C:\\refs\\head-1.png");
+    mockInvoke("charsearch_save_head_reference", saved);
+    const head = (cutout: number, junk: string[]) => ({
+      frame: 0, cutout, box: [100, 100, 300, 300], cropBox: [90, 90, 310, 310], size: [1280, 720],
+      confidence: 0.9, character: 0, score: 0.8, junk,
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob([new Uint8Array([1])]) })));
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 1280, height: 720, close: () => undefined })));
+    const drawImage = vi.fn();
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage } as never);
+    const toBlob = vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(function (callback: BlobCallback) {
+      callback({ arrayBuffer: async () => new Uint8Array([7, 8]).buffer } as Blob);
+    });
+    try {
+      await renderWithSearch();
+      sendLines([clip("1", 10, 0.9, {
+        stills: ["C:\\cache\\1_0.jpg", "C:\\cache\\1_1.jpg", "C:\\cache\\1_2.jpg"],
+        detail: { heads: [head(0, []), head(1, ["small"]), { ...head(2, []), face: false, faceScore: 0.04 }] },
+      })]);
+      await waitFor(() => expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(1));
+      fireEvent.click(document.querySelector<HTMLButtonElement>(".charsearch-tile .clip-preview-tile")!);
+      const preview = screen.getByRole("region", { name: "Scene preview" });
+      // No face visible: labelled and shown by default, and offered with a warning.
+      const back = within(preview).getByRole("button", { name: /^Head with no face visible: Character 1 0\.80/ });
+      expect(back).toHaveTextContent("No face");
+      expect(back).not.toBeDisabled();
+      fireEvent.click(back);
+      expect(within(preview).getByText(/No face, ignored by Only/)).toBeInTheDocument();
+      expect(within(preview).getByText(/Back views tend to pull in wrong matches/)).toBeInTheDocument();
+      fireEvent.click(back);
+      expect(within(preview).queryByRole("button", { name: /Hidden head/ })).toBeNull();
+      fireEvent.click(within(preview).getByLabelText(/Show hidden \(1\)/));
+      expect(within(preview).getByRole("button", { name: "Hidden head: too small" })).toBeDisabled();
+      fireEvent.click(within(preview).getByRole("button", { name: /^Head: Character 1 0\.80/ }));
+      fireEvent.click(within(preview).getByRole("menuitem", { name: "Add to Character 1" }));
+      // Saved with where it came from, so the search uses the scan's head as it is.
+      await waitFor(() => expect(saved).toHaveBeenCalledWith({
+        data: [7, 8], head: { still: "C:\\cache\\1_0.jpg", frame: 0, cutout: 0, cropBox: [90, 90, 310, 310] },
+      }));
+      // The padded head cut-out, at full size.
+      expect(drawImage).toHaveBeenCalledWith(expect.anything(), 90, 90, 220, 220, 0, 0, 220, 220);
+      await waitFor(() => expect(document.querySelectorAll(".charsearch-ref")).toHaveLength(2));
+    } finally {
+      getContext.mockRestore();
+      toBlob.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows the refusal for a picture with no character", async () => {
+    await renderWithSearch();
+    sendLines([{
+      type: "search-error", searchId: "s1", code: "no-character-in-reference", reference: KAGUYA_REF,
+      message: "No character found in this image. Use a clear still of the character, taken from the anime itself.",
+    }]);
+    expect(await screen.findByRole("alert")).toHaveTextContent("No character found in this image.");
+    expect(document.querySelector(".charsearch-ref.is-refused")).not.toBeNull();
+    expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(0);
+  });
+
+  it("names an Include card with no usable picture when the search cannot run", async () => {
+    await renderWithSearch();
+    sendLines([{
+      type: "search-error", searchId: "s1", code: "no-character-in-reference", reference: KAGUYA_REF, blocked: [0],
+      refused: [{ character: 0, characterId: "c1", picture: 0, path: KAGUYA_REF }],
+      message: "No character found in this image. Use a clear still of the character, taken from the anime itself.",
+    }]);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "No character found in the picture on Character 1, so the search did not run.");
+    expect(document.querySelector(".charsearch-ref.is-refused")).not.toBeNull();
+  });
+
+  it("keeps a refused search in the list with its reason, and Search on the fixed card runs that same search", async () => {
+    const start = await renderWithSearch();
+    const reason = "No character found in this image. Use a clear still of the character, taken from the anime itself.";
+    sendLines([{ type: "search-error", searchId: "s1", code: "no-character-in-reference", reference: KAGUYA_REF, message: reason }]);
+    act(() => {
+      dispatchTauriEvent("charsearch-state", snapshot({ searches: [{ ...SEARCH, error: reason }], activeSearchId: null }));
+    });
+    await waitFor(() => expect(document.querySelector(".charsearch-search-list")).not.toBeNull());
+    const list = document.querySelector<HTMLElement>(".charsearch-search-list")!;
+    expect(within(list).getByText("Kaguya 2")).toBeInTheDocument();
+    expect(within(list).getByText(`Did not run: ${reason}`)).toBeInTheDocument();
+    // Swap the refused picture for another one and press Search again.
+    fireEvent.click(screen.getByRole("button", { name: "Remove this picture of Character 1" }));
+    mockInvoke("charsearch_import_reference", () => "C:\\refs\\Kaguya face-ref-2-0.jpg");
+    mockDialogOpen.mockResolvedValueOnce(["C:\\pictures\\Kaguya face.jpg"]);
+    fireEvent.click(screen.getByRole("button", { name: "Add a picture of Character 1" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Search$/ })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+    expect(start).toHaveBeenLastCalledWith(expect.objectContaining({
+      searchId: "s1",
+      characters: [expect.objectContaining({ references: ["C:\\refs\\Kaguya face-ref-2-0.jpg"] })],
+    }));
+  });
+
+  it("marks a picture the search left out, names its card and picture, and still shows the scenes", async () => {
+    await renderWithSearch();
+    sendLines([
+      { type: "reference-note", searchId: "s1", refused: [{ character: 0, characterId: "c1", picture: 0, path: KAGUYA_REF }], skipped: [] },
+      clip("1", 10, 0.9),
+    ]);
+    await waitFor(() => expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(1));
+    expect(screen.getByText("No character found in Character 1, picture 1. The search ran without it.")).toBeInTheDocument();
+    const refused = document.querySelector<HTMLElement>(".charsearch-ref.is-refused");
+    expect(refused).toHaveAttribute("title", "Picture 1: no character found, the search leaves it out");
+    expect(screen.queryByRole("alert")).toBeNull();
+    // Removing the picture clears the mark and the message.
+    fireEvent.click(screen.getByRole("button", { name: "Remove this picture of Character 1" }));
+    await waitFor(() => expect(screen.queryByText(/The search ran without it/)).toBeNull());
+  });
+
+  it("pastes into the selected card only, and a paste with no cards starts an Include card", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot());
+    let pasted = 0;
+    mockInvoke("charsearch_save_pasted_reference", () => `C:\\refs\\pasted-${++pasted}.png`);
+    render(<CharacterSearchPanel active />);
+    await screen.findByText("Show - 09.mkv", { exact: false });
+    const cards = () => [...document.querySelectorAll<HTMLElement>(".charsearch-card")];
+    const pictures = (card: HTMLElement) =>
+      [...card.querySelectorAll("img")].map((img) => img.getAttribute("src")?.replace(/^.*pasted-(\d)\.png$/, "$1"));
+
+    paste();
+    await waitFor(() => expect(cards()).toHaveLength(1));
+    expect(within(cards()[0]).getByRole("textbox", { name: "Character name" })).toHaveValue("Character 1");
+    expect(within(cards()[0]).getByRole("radio", { name: "Include" })).toHaveAttribute("aria-checked", "true");
+    expect(cards()[0]).toHaveClass("is-target");
+    await waitFor(() => expect(pictures(cards()[0])).toEqual(["1"]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Add character" }));
+    expect(cards()[1]).toHaveClass("is-target"); // a new card is the paste target
+    expect(cards()[0]).not.toHaveClass("is-target");
+    expect(within(cards()[1]).getByText("pastes here", { exact: false })).toBeInTheDocument();
+    paste();
+    await waitFor(() => expect(pictures(cards()[1])).toEqual(["2"]));
+
+    fireEvent.click(cards()[0]);
+    expect(cards()[0]).toHaveClass("is-target");
+    paste();
+    await waitFor(() => expect(pictures(cards()[0])).toEqual(["1", "3"]));
+    expect(pictures(cards()[1])).toEqual(["2"]);
+  });
+
+  it("applies Include and Exclude to the results at once, without a new search", async () => {
+    const pair: CharSavedSearch = {
+      id: "s2",
+      name: "Kaguya + Miyuki",
+      characters: [
+        { id: "k", name: "Kaguya", role: "include", references: ["C:\\refs\\k.png"] },
+        { id: "m", name: "Miyuki", role: "include", references: ["C:\\refs\\m.png"] },
+      ],
+      createdAt: 2,
+      excludedEpisodes: [],
+    };
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot({ searches: [pair] }));
+    mockInvoke("charsearch_open_search", () => snapshot({ searches: [pair], activeSearchId: "s2" }));
+    const update = vi.fn((args: { characters: CharSavedSearch["characters"] }) =>
+      snapshot({ searches: [{ ...pair, characters: args.characters }], activeSearchId: "s2" }));
+    mockInvoke("charsearch_update_characters", update);
+    const start = vi.fn(() => snapshot());
+    mockInvoke("charsearch_start_search", start);
+    render(<CharacterSearchPanel active />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Kaguya \+ Miyuki/ }));
+    sendLines([
+      clip("1", 10, 0.9, { searchId: "s2", characters: [{ score: 0.72 }, { score: 0.61 }] }),
+      clip("2", 20, 0.9, { searchId: "s2", characters: [{ score: 0.9 }, { score: 0 }] }),
+      clip("3", 30, 0.8, { searchId: "s2", characters: [{ score: 0 }, { score: 0.8 }] }),
+    ]);
+    await waitFor(() => expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(1));
+    expect(screen.getByText(/Kaguya 0\.72 · Miyuki 0\.61/)).toBeInTheDocument();
+
+    const miyukiCard = [...document.querySelectorAll<HTMLElement>(".charsearch-card")][1];
+    fireEvent.click(within(miyukiCard).getByRole("radio", { name: "Exclude" }));
+    await waitFor(() => expect(screen.getByText(/Kaguya 0\.90/)).toBeInTheDocument());
+    expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(1);
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][0].characters[1]).toMatchObject({ id: "m", role: "exclude" });
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("offers Retry when the heads could not be read, and reads them again", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot());
+    let calls = 0;
+    const gallery = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) throw "Reading the heads took more than 2 minutes and was stopped.";
+      return { episodeId: "ep-a", facesDone: true, stills: [], heads: [], lookOrder: { clean: [], all: [] }, similar: [], similarScores: [] };
+    });
+    mockInvoke("charsearch_gallery", gallery);
+    render(<CharacterSearchPanel active />);
+    fireEvent.click(await screen.findByRole("button", { name: "Heads in Show - 09.mkv" }));
+    expect(await screen.findByText(/took more than 2 minutes/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(gallery).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("The scan found no heads in this episode.")).toBeInTheDocument();
+    expect(screen.queryByText(/took more than 2 minutes/)).toBeNull();
+  });
+
+  it("ends a head gallery that never answers with a message and Retry", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot());
+    let calls = 0;
+    const gallery = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) return new Promise(() => undefined); // stuck: no answer at all
+      return { episodeId: "ep-a", facesDone: true, stills: [], heads: [], lookOrder: { clean: [], all: [] }, similar: [], similarScores: [] };
+    });
+    mockInvoke("charsearch_gallery", gallery);
+    render(<CharacterSearchPanel active galleryLimitMs={60} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Heads in Show - 09.mkv" }));
+    expect(await screen.findByText("Reading the heads did not finish in time. Press Retry to try again.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("The scan found no heads in this episode.")).toBeInTheDocument();
+    expect(gallery).toHaveBeenCalledTimes(2);
+  });
+
+  it("picks heads from an episode's head gallery onto a new card and an existing one", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot());
+    const galleryHead = (scene: number, extra: Record<string, unknown> = {}) => ({
+      scene, clipId: String(scene), frame: 0, cutout: 0, still: scene, time: 60 + scene,
+      box: [100, 100, 300, 300], cropBox: [90, 90, 310, 310], size: [1280, 720], confidence: 0.9, junk: [], face: true, ...extra,
+    });
+    const gallery = vi.fn(() => ({
+      episodeId: "ep-a",
+      facesDone: true,
+      stills: [0, 1, 2, 3, 4].map((n) => `C:\\cache\\${n}_0.jpg`),
+      heads: [galleryHead(0), galleryHead(1), galleryHead(2), galleryHead(3, { junk: ["small"] }), galleryHead(4, { face: false })],
+      lookOrder: { clean: [2, 0, 1], all: [2, 0, 4, 1, 3] },
+      similar: [[2, 1, 4, 3], [0, 2, 3, 4], [0, 1, 4, 3], [4, 1, 0, 2], [3, 0, 1, 2]],
+      similarScores: [[0.9, 0.4, 0.3, 0.1], [0.5, 0.4, 0.3, 0.1], [0.9, 0.4, 0.3, 0.1], [0.5, 0.4, 0.3, 0.1], [0.5, 0.4, 0.3, 0.1]],
+    }));
+    mockInvoke("charsearch_gallery", gallery);
+    let pasted = 0;
+    const saved = vi.fn(() => `C:\\refs\\head-${++pasted}.png`);
+    mockInvoke("charsearch_save_head_reference", saved);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob([new Uint8Array([1])]) })));
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 1280, height: 720, close: () => undefined })));
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage: () => undefined } as never);
+    const toBlob = vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(function (callback: BlobCallback) {
+      callback({ arrayBuffer: async () => new Uint8Array([7, 8]).buffer } as Blob);
+    });
+    const heads = () => [...document.querySelectorAll<HTMLButtonElement>(".charsearch-headtile-face")];
+    const times = () => heads().map((tile) => tile.getAttribute("aria-label"));
+    try {
+      render(<CharacterSearchPanel active />);
+      fireEvent.click(await screen.findByRole("button", { name: "Heads in Show - 09.mkv" }));
+      await waitFor(() => expect(gallery).toHaveBeenCalledWith({ episodeId: "ep-a" }));
+      await waitFor(() => expect(heads()).toHaveLength(3));
+      expect(screen.getByText(/3 heads, 2 hidden/)).toBeInTheDocument();
+      expect(times()).toEqual(["Head, Scene 1 · 1:00", "Head, Scene 2 · 1:01", "Head, Scene 3 · 1:02"]);
+
+      // Hidden heads on request, labelled with why they are hidden.
+      fireEvent.click(screen.getByLabelText("Show hidden (2)"));
+      expect(heads()).toHaveLength(5);
+      expect(times()[3]).toBe("Head, Scene 4 · 1:03, too small");
+      expect(times()[4]).toBe("Head, Scene 5 · 1:04, No face");
+      fireEvent.click(screen.getByLabelText("Show hidden (2)"));
+
+      // By look: the saved order, no group names.
+      fireEvent.click(screen.getByRole("radio", { name: "By look" }));
+      expect(times()[0]).toBe("Head, Scene 3 · 1:02");
+      fireEvent.click(screen.getByRole("radio", { name: "Scene order" }));
+
+      // A plain click shows the head in its scene; Find similar lists the closest heads.
+      fireEvent.click(heads()[0]);
+      const pane = screen.getByRole("region", { name: "Head preview" });
+      expect(within(pane).getByText(/E09 · Scene 1 · 1:00/)).toBeInTheDocument();
+      fireEvent.click(within(pane).getByRole("button", { name: /Find similar/ }));
+      expect(screen.getByText("Looks like the head at 1:00")).toBeInTheDocument();
+      expect(times()).toEqual(["Head, Scene 1 · 1:00", "Head, Scene 3 · 1:02", "Head, Scene 2 · 1:01"]);
+      expect(heads()[1]).toHaveTextContent("0.90");
+      fireEvent.click(screen.getByRole("button", { name: /All heads/ }));
+
+      // Ctrl and Shift select, as on the scene grid; then a new Include card.
+      fireEvent.click(heads()[0], { ctrlKey: true });
+      fireEvent.click(heads()[1], { shiftKey: true });
+      expect(screen.getByText("2 selected")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "New card" }));
+      await waitFor(() => expect(saved).toHaveBeenCalledTimes(2));
+      expect(saved).toHaveBeenCalledWith({
+        data: [7, 8], head: { still: "C:\\cache\\1_0.jpg", frame: 0, cutout: 0, cropBox: [90, 90, 310, 310] },
+      });
+      await waitFor(() => expect(document.querySelectorAll(".charsearch-ref")).toHaveLength(2));
+      expect(screen.getByDisplayValue("Character 1")).toBeInTheDocument();
+      expect(screen.queryByText("2 selected")).toBeNull();
+
+      // The corner circle selects too; "Add to" puts it on the existing card.
+      fireEvent.click(within(heads()[2].parentElement!).getByRole("button", { name: "Select head" }));
+      fireEvent.click(screen.getByRole("button", { name: /^Add to/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /Character 1/ }));
+      await waitFor(() => expect(document.querySelectorAll(".charsearch-ref")).toHaveLength(3));
+      expect(screen.getAllByDisplayValue(/^Character/)).toHaveLength(1);
+
+      // Closing goes back to the found scenes.
+      fireEvent.click(screen.getByRole("button", { name: "Close the heads and show found scenes" }));
+      expect(screen.queryByRole("main", { name: "Heads in this episode" })).toBeNull();
+    } finally {
+      getContext.mockRestore();
+      toBlob.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("CharacterSearchPanel export", () => {
+  const OUT = "C:\\exports";
+  const tiles = () => [...document.querySelectorAll<HTMLButtonElement>(".charsearch-tile .clip-preview-tile")];
+  const exportPanel = () => screen.getByRole("region", { name: "Export" });
+
+  /** A search showing these scenes. Each fixture scene's padded preview
+   * window (start / end) differs from its raw times, so an export that used
+   * the preview times would fail the assertions. */
+  async function withScenes(lines: CharClipLine[]) {
+    await renderWithSearch();
+    sendLines(lines);
+    await waitFor(() => expect(document.querySelectorAll(".charsearch-tile")).toHaveLength(lines.length));
+  }
+
+  afterEach(() => {
+    window.localStorage.removeItem("charsearch.exportMerge");
+    releaseClipJobs("scene-splitter");
+  });
+
+  it("exports the selected scenes with their raw scene times through Scene Splitter's export", async () => {
+    let written = 0;
+    const exported = vi.fn((_args: unknown) => JSON.stringify({ type: "done", output: `${OUT}\\${++written}.mov` }));
+    mockInvoke("clip_export", exported);
+    await withScenes([clip("1", 10, 0.9), clip("2", 20, 0.8), clip("3", 30, 0.7)]);
+
+    expect(within(exportPanel()).getByRole("button", { name: "Select scenes to export" })).toBeDisabled();
+    // Scene Splitter's own options open in a panel from the row naming the
+    // format (ProRes LT to start); Escape closes it.
+    expect(within(exportPanel()).queryByRole("group", { name: "Export options" })).toBeNull();
+    fireEvent.click(within(exportPanel()).getByRole("button", { name: /^Export format: ProRes LT MOV\. Show/ }));
+    const options = within(exportPanel()).getByRole("group", { name: "Export options" });
+    expect(within(options).getByText("Export Format")).toBeInTheDocument();
+    expect(within(options).getByText("Smooth motion · 2× FPS")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(within(exportPanel()).queryByRole("group", { name: "Export options" })).toBeNull();
+    fireEvent.click(tiles()[0], { ctrlKey: true });
+    fireEvent.click(tiles()[2], { ctrlKey: true });
+    mockDialogOpen.mockResolvedValueOnce(OUT);
+    fireEvent.click(within(exportPanel()).getByRole("button", { name: "Export 2 scenes" }));
+
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Export progress" })).toHaveTextContent("Exported 2 of 2 clips"));
+    expect(exported).toHaveBeenCalledTimes(2);
+    expect(exported.mock.calls[0][0]).toEqual({
+      clips: [{ source: EPISODE, start: 10, end: 12, index: 0, fps: 24 }],
+      outputDir: OUT,
+      preset: "prores-lt",
+      qualityValue: null,
+      rateMode: null,
+      bitrateMbps: null,
+    });
+    expect(exported.mock.calls[1][0]).toMatchObject({ clips: [{ source: EPISODE, start: 30, end: 32, index: 1, fps: 24 }] });
+    // Done: the selection clears, as in Scene Splitter.
+    expect(within(exportPanel()).getByText("0 selected")).toBeInTheDocument();
+  });
+
+  it("merges one episode's scenes into one file in play order, and refuses scenes from two episodes", async () => {
+    const merged = vi.fn((_args: unknown) => JSON.stringify({ type: "done", output: `${OUT}\\1.mov` }));
+    mockInvoke("clip_export_merged", merged);
+    await withScenes([clip("1", 10, 0.9), clip("2", 20, 0.8), clip("5", 50, 0.8, { episodeId: "ep-b" })]);
+
+    fireEvent.click(within(exportPanel()).getByRole("switch", { name: "Merge into one file" }));
+    expect(window.localStorage.getItem("charsearch.exportMerge")).toBe("1");
+    fireEvent.click(tiles()[1], { ctrlKey: true });
+    fireEvent.click(tiles()[0], { ctrlKey: true });
+    mockDialogOpen.mockResolvedValueOnce(OUT);
+    fireEvent.click(within(exportPanel()).getByRole("button", { name: "Merge 2 scenes into one file" }));
+
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Export progress" })).toHaveTextContent("Merge complete"));
+    expect(merged).toHaveBeenCalledTimes(1);
+    expect(merged.mock.calls[0][0]).toMatchObject({
+      clips: [
+        { source: EPISODE, start: 10, end: 12, index: 1, fps: 24 },
+        { source: EPISODE, start: 20, end: 22, index: 2, fps: 24 },
+      ],
+      outputDir: OUT,
+    });
+    const dialog = screen.getByRole("dialog", { name: "Export progress" });
+    fireEvent.click(within(dialog).getAllByRole("button", { name: "Close" }).at(-1)!);
+    expect(screen.queryByRole("dialog", { name: "Export progress" })).toBeNull();
+
+    // A scene from another episode in the selection: merging is refused, with the reason.
+    fireEvent.click(tiles()[0], { ctrlKey: true });
+    fireEvent.click(tiles()[2], { ctrlKey: true });
+    expect(within(exportPanel()).getByText(/these come from 2 episodes\. Select scenes from one episode, or turn off Merge/)).toBeInTheDocument();
+    expect(within(exportPanel()).getByRole("button", { name: "Merge 2 scenes into one file" })).toBeDisabled();
+    // Merge off: both export as their own files.
+    fireEvent.click(within(exportPanel()).getByRole("switch", { name: "Merge into one file" }));
+    expect(within(exportPanel()).getByRole("button", { name: "Export 2 scenes" })).not.toBeDisabled();
+  });
+
+  it("names a moved or deleted episode file in plain words", async () => {
+    mockInvoke("clip_export", () => Promise.reject(`Input file not found: ${EPISODE}`));
+    await withScenes([clip("1", 10, 0.9)]);
+    fireEvent.click(tiles()[0], { ctrlKey: true });
+    mockDialogOpen.mockResolvedValueOnce(OUT);
+    fireEvent.click(within(exportPanel()).getByRole("button", { name: "Export 1 scene" }));
+
+    const message = `Show - 09.mkv is no longer at ${EPISODE}. Move it back, or remove the episode and add it again from where it is now.`;
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Export progress" })).toHaveTextContent("Export failed"));
+    expect(within(screen.getByRole("dialog", { name: "Export progress" })).getByText(message)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    // Nothing was written: the selection stays for another try.
+    expect(within(exportPanel()).getByText("1 selected")).toBeInTheDocument();
+  });
+
+  it("stops on Cancel, says so, and keeps the selection", async () => {
+    let fail!: (reason: string) => void;
+    mockInvoke("clip_export", () => new Promise<string>((_resolve, reject) => {
+      fail = reject;
+    }));
+    // The export-only cancel: the catch-all one would also stop the
+    // Interpolate page, tool installs and Scene Splitter's previews.
+    const cancel = vi.fn(() => undefined);
+    const catchAll = vi.fn(() => undefined);
+    mockInvoke("cancel_clip_export", cancel);
+    mockInvoke("cancel_clip", catchAll);
+    await withScenes([clip("1", 10, 0.9), clip("2", 20, 0.8)]);
+    fireEvent.click(tiles()[0], { ctrlKey: true });
+    fireEvent.click(tiles()[1], { ctrlKey: true });
+    mockDialogOpen.mockResolvedValueOnce(OUT);
+    fireEvent.click(within(exportPanel()).getByRole("button", { name: "Export 2 scenes" }));
+
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Export progress" })).toHaveTextContent("Exporting clip 1 of 2"));
+    expect(within(exportPanel()).getByRole("button", { name: "Exporting..." })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(catchAll).not.toHaveBeenCalled();
+    await act(async () => {
+      fail("Exporting clip 1/2 cancelled.");
+    });
+
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Export progress" })).toHaveTextContent("Export cancelled"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(within(exportPanel()).getByText("2 selected")).toBeInTheDocument();
+  });
+
+  it("waits while Scene Splitter is finding scenes or exporting", async () => {
+    await withScenes([clip("1", 10, 0.9)]);
+    fireEvent.click(tiles()[0], { ctrlKey: true });
+    act(() => {
+      claimClipJobs("scene-splitter");
+    });
+    expect(within(exportPanel()).getByText("Scene Splitter is finding scenes or exporting. Export here once it finishes.")).toBeInTheDocument();
+    expect(within(exportPanel()).getByRole("button", { name: "Export 1 scene" })).toBeDisabled();
+    act(() => {
+      releaseClipJobs("scene-splitter");
+    });
+    expect(within(exportPanel()).getByRole("button", { name: "Export 1 scene" })).not.toBeDisabled();
+  });
+});

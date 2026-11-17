@@ -1,9 +1,11 @@
 use std::{
+    collections::HashMap,
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     thread,
 };
 
@@ -22,7 +24,8 @@ use crate::{
     sanitize_path_segment,
     serialize_clip_preview_done, short_stable_id, store_child_pid, truncate_log_text,
     append_app_log, MediaSummary, CLIP_CANCEL_REQUESTED, CLIP_CHILD_PID, CLIP_SERVER,
-    PROXY_BUILD_LOCK, PROXY_CHILD_PID, ConversionDone, H264_NVENC_AVAILABLE,
+    PREVIEW_MERGE_CHILD_PID, PROXY_BUILD_LOCK, PROXY_CHILD_PID, ConversionDone,
+    H264_NVENC_AVAILABLE,
 };
 
 #[derive(Deserialize)]
@@ -39,7 +42,7 @@ fn preset_extension(preset: &str) -> &'static str {
         "h264-cpu" | "h264-10bit-cpu" | "hevc-cpu" | "h264-nvenc" | "h264-10bit-nvenc" | "av1-nvenc" => "mp4",
         // Stream-copy presets: container must tolerate arbitrary source codecs
         // (10-bit HEVC, AV1, exotic profiles) without re-muxing limits. MKV is
-        // the robust choice — MP4/MOV reject several codecs on -c copy.
+        // the robust choice - MP4/MOV reject several codecs on -c copy.
         // Smart cut narrows this per-source, see smart_cut_extension().
         "lossless-cut" | "smart-cut" => "mkv",
         _ => "mov",
@@ -58,12 +61,12 @@ fn is_mp4_family(path: &Path) -> bool {
 // Smart cut keeps the source's container instead of always writing MKV.
 //
 // It can, where lossless-cut cannot, because smart cut already refuses anything
-// that is not H.264/HEVC at 8 or 10 bit — both native to MP4. The decision is
+// that is not H.264/HEVC at 8 or 10 bit - both native to MP4. The decision is
 // made from the file NAME rather than a probe on purpose: the output path is
 // chosen before the source is opened, and the UI predicts the same name in
 // advance, so both need an answer without touching the file. An MP4/MOV source
-// is safe by construction (its audio already lives in an MP4). Anything else —
-// MKV with FLAC/DTS/PCM, WebM, unknown — keeps today's MKV behavior, because
+// is safe by construction (its audio already lives in an MP4). Anything else -
+// MKV with FLAC/DTS/PCM, WebM, unknown - keeps today's MKV behavior, because
 // ffmpeg's MP4 muxer accepts those audio codecs WITHOUT error and produces
 // files players then refuse; there is no failure to fall back on.
 fn smart_cut_extension(sources: &[PathBuf]) -> &'static str {
@@ -85,7 +88,7 @@ fn preset_extension_for(preset: &str, sources: &[PathBuf]) -> &'static str {
 }
 
 // HEVC in MP4 defaults to the `hev1` brand, which QuickTime/Final Cut (and some
-// Premiere builds) refuse to open — same bitstream, unacceptable label. `hvc1`
+// Premiere builds) refuse to open - same bitstream, unacceptable label. `hvc1`
 // is the tag they accept; it is metadata only, applied on a stream copy, and
 // meaningless outside MP4. H.264 needs nothing (it gets `avc1` already).
 fn mp4_codec_tag_args(target: &Path, codec: &str) -> Vec<String> {
@@ -199,7 +202,7 @@ fn probe_color_metadata(ffprobe: &Path, input: &Path) -> ColorMetadata {
 }
 
 // Resolve the four color fields to concrete values, defaulting untagged
-// sources to BT.709 limited (tv) — the anime BD standard. Returned as
+// sources to BT.709 limited (tv) - the anime BD standard. Returned as
 // (primaries, transfer, matrix, range) where range is normalized to tv/pc.
 fn resolved_color(meta: &ColorMetadata) -> (String, String, String, &'static str) {
     let primaries = meta.primaries.clone().unwrap_or_else(|| "bt709".to_string());
@@ -215,7 +218,7 @@ fn resolved_color(meta: &ColorMetadata) -> (String, String, String, &'static str
 
 // Build the output-side color TAG flags. These label the bitstream; they do
 // not run any zscale/colorspace pixel conversion. NOTE: on their own these
-// flags are not enough — ffmpeg only writes color_primaries / color_trc into
+// flags are not enough - ffmpeg only writes color_primaries / color_trc into
 // the encoder VUI when the *frames* carry those properties, so a matching
 // setparams filter (see setparams_filter) must run on the video too. We emit
 // both: the filter stamps the frame metadata, these flags stamp the muxer.
@@ -237,7 +240,7 @@ fn color_tag_args(meta: &ColorMetadata) -> Vec<String> {
 // frames. Required alongside color_tag_args so color_primaries / color_trc
 // actually reach the encoder VUI (passing the -color_* output flags alone
 // leaves primaries + transfer "unknown" in the bitstream). Pixel data is
-// untouched — setparams only labels.
+// untouched - setparams only labels.
 fn setparams_filter(meta: &ColorMetadata) -> String {
     let (primaries, transfer, matrix, range) = resolved_color(meta);
     format!(
@@ -667,7 +670,7 @@ fn smart_cut_fps(params: &SourceVideoParams) -> Result<f64, String> {
 
 // Bit depth carried by an ffprobe pix_fmt name. The depth is the digit run
 // after the last plane marker ("yuv420p10le" -> 10, "p010le" -> 10); names with
-// no such run are 8-bit ("yuv420p", "nv12", "rgb24"). Note "yuv410p" is 8-bit —
+// no such run are 8-bit ("yuv420p", "nv12", "rgb24"). Note "yuv410p" is 8-bit -
 // which is why this reads the suffix rather than searching for "10" anywhere.
 fn pix_fmt_bit_depth(pix_fmt: &str) -> Option<u8> {
     if pix_fmt.trim().is_empty() {
@@ -739,7 +742,7 @@ struct SourceMergeProfile {
 // everything after it under that description, so anything that disagrees comes
 // out broken rather than rejected: a different codec plays as garbage, a
 // different size shows as a torn picture, and a first clip with no sound throws
-// away the sound of every later clip. None of that surfaces as an error — the
+// away the sound of every later clip. None of that surfaces as an error - the
 // export reports success. So every source is compared up front and the whole
 // merge is refused before a single file is written.
 //
@@ -814,7 +817,7 @@ fn smart_cut_merge_mismatch(profiles: &[SourceMergeProfile]) -> Option<String> {
 
 // Earliest keyframe at or after `start` in ffprobe's `packet=pts_time,flags`
 // CSV. Packets are listed in decode order, so a stream with B-frames can print
-// a later pts before an earlier one — every line is scanned for the minimum
+// a later pts before an earlier one - every line is scanned for the minimum
 // rather than trusting the first `K`. A keyframe up to half a frame before
 // `start` still counts as landing on the cut.
 //
@@ -1684,7 +1687,7 @@ mod smart_cut_tests {
     fn a_source_that_starts_late_is_measured_from_its_first_frame() {
         // The file's timestamps begin at 1.000, so its keyframes at 1/3/5/7 are
         // 0/2/4/6 counted from the first visible frame. A cut asked for at 3.0
-        // must NOT be told it landed on the keyframe printed as 3.000000 —
+        // must NOT be told it landed on the keyframe printed as 3.000000 -
         // that one is two seconds into the picture.
         let csv = "1.000000,K__\n3.000000,K__\n5.000000,K__\n7.000000,K__\n";
         assert_eq!(first_keyframe_at_or_after(csv, 3.0, 0.02, 1.0), Some(4.0));
@@ -1982,7 +1985,7 @@ mod smart_cut_tests {
     fn pixel_format_depth_reads_the_suffix_not_any_digit() {
         assert_eq!(pix_fmt_bit_depth("yuv420p"), Some(8));
         assert_eq!(pix_fmt_bit_depth("nv12"), Some(8));
-        // 4:1:0 chroma — "10" in the name, still 8-bit.
+        // 4:1:0 chroma - "10" in the name, still 8-bit.
         assert_eq!(pix_fmt_bit_depth("yuv410p"), Some(8));
         assert_eq!(pix_fmt_bit_depth("yuv420p10le"), Some(10));
         assert_eq!(pix_fmt_bit_depth("p010le"), Some(10));
@@ -3303,7 +3306,7 @@ fn run_clip_export(
                 format!("Encoding HEVC (CPU) clip {}/{}", i + 1, clips.len())
             }
             "lossless-cut" => {
-                // Bit-exact stream copy — no re-encode. Keyframe-only seek:
+                // Bit-exact stream copy - no re-encode. Keyframe-only seek:
                 // -ss BEFORE -i snaps the cut to the nearest preceding
                 // keyframe (NOT frame-accurate; surfaced in the UI). Color
                 // metadata rides along untouched with -c copy, so no color
@@ -3540,7 +3543,7 @@ fn run_clip_export_merged(
     // Lossless-cut merge takes a separate stream-copy path (filter_complex
     // requires re-encoding, which would defeat the point). Each segment is
     // copied to a temp keyframe-snapped file, then concatenated with the
-    // concat demuxer — bit-exact, color tags ride along untouched.
+    // concat demuxer - bit-exact, color tags ride along untouched.
     if preset == "lossless-cut" {
         return run_lossless_cut_merge(
             &window,
@@ -3587,7 +3590,7 @@ fn run_clip_export_merged(
     let n = clips.len();
     // filter_complex (trim/concat) strips stream-level color metadata, so we
     // re-stamp it inside the graph with setparams (matched by the output -color*
-    // flags below). Untagged sources default to BT.709 limited — the anime BD
+    // flags below). Untagged sources default to BT.709 limited - the anime BD
     // standard.
     let setparams = setparams_filter(&color);
     if any_has_audio {
@@ -3810,7 +3813,7 @@ fn run_clip_export_merged(
     serde_json::to_string(&done).map_err(|error| error.to_string())
 }
 
-// RAII-ish cleanup of a segment temp dir on every exit path — success, error,
+// RAII-ish cleanup of a segment temp dir on every exit path - success, error,
 // and cancel (the ffmpeg child dies first, then this unwinds).
 struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
@@ -3824,7 +3827,7 @@ impl Drop for TempDirGuard {
 //
 // ffmpeg creates its output file the moment it opens it, so a failure, a
 // cancel, or a killed process leaves a playable-looking file sitting in the
-// export folder under the name the user asked for — usually zero bytes or a
+// export folder under the name the user asked for - usually zero bytes or a
 // fraction of the clip. Writing beside it and renaming afterwards means the
 // export folder only ever gains a file that is finished. The temp name keeps
 // the real extension so ffmpeg still picks the right container, and starts with
@@ -4760,8 +4763,8 @@ fn run_smart_cut_clip(
 
     // Audio, cut once for the whole clip. Two-stage seek: the input -ss gets
     // the demuxer near the cut (on its own it would snap back to a keyframe and
-    // hand back seconds of extra audio), then the output -ss — measured from the
-    // REQUESTED input seek, not from wherever the demuxer landed — drops the
+    // hand back seconds of extra audio), then the output -ss - measured from the
+    // REQUESTED input seek, not from wherever the demuxer landed - drops the
     // overshoot packet by packet. Exact, and it never reads more than the
     // backoff window extra.
     let audio = temp_dir.join("audio.mka");
@@ -4897,7 +4900,7 @@ fn run_smart_cut_merge(
 ) -> Result<String, String> {
     // Compatibility first, before anything is written. The join copies every
     // segment under the first one's stream description, so mismatched sources
-    // produce a file that plays for a few seconds and then breaks — with no
+    // produce a file that plays for a few seconds and then breaks - with no
     // error anywhere. Refusing here costs the user one clear message instead.
     let mut profiles: Vec<SourceMergeProfile> = Vec::with_capacity(input_paths.len());
     for path in input_paths {
@@ -4996,7 +4999,7 @@ fn run_smart_cut_merge(
 // Lossless-cut merge: stream-copy each segment to a keyframe-snapped temp MKV,
 // then concat-demux them into one MKV with -c copy. Bit-exact, no re-encode;
 // color metadata + every other stream parameter ride along untouched. Cuts
-// snap to the nearest preceding keyframe (not frame-accurate — surfaced in the
+// snap to the nearest preceding keyframe (not frame-accurate - surfaced in the
 // UI). Audio is copied per-segment if present; segments with no audio simply
 // have none in the concat (the concat demuxer tolerates a missing audio stream
 // across parts so long as the muxer settings line up, which they do for
@@ -5179,7 +5182,7 @@ fn generate_scene_clip(
     let input = canonical_input_path(&source_path)?;
     // Carry the source's color metadata through onto the preview so the player
     // shows the same range/matrix the final export will use (defaults to
-    // BT.709 limited when untagged). ffprobe is optional here — if it's
+    // BT.709 limited when untagged). ffprobe is optional here - if it's
     // missing we still render with the BT.709 default.
     let color = if ensure_tool(&ffprobe).is_ok() {
         probe_color_metadata(&ffprobe, &input)
@@ -5200,13 +5203,20 @@ fn generate_scene_clip(
 
     let start_key = format!("{:.3}", start);
     let end_key = format!("{:.3}", end);
-    // v6: tag source color metadata onto the preview (bumped from v5 to
-    // regenerate previews that were cached untagged). v5: dropped scene_id
-    // from filename; (start, end) is unique-per-source by definition since
-    // scenes don't overlap. v4: -hwaccel auto for universal hw decode accel.
-    let range_key = short_stable_id(&[&start_key, &end_key, "scene-clip-v6"]);
+    // v7: software decode, and files are written whole then renamed into place
+    // (bumped from v6 so previews left corrupt by two renders writing the same
+    // file at once are made again). v6: tag source color metadata onto the
+    // preview. v5: dropped scene_id from filename; (start, end) is
+    // unique-per-source by definition since scenes don't overlap.
+    let range_key = short_stable_id(&[&start_key, &end_key, "scene-clip-v7"]);
     let output = cache_dir.join(format!("{range_key}.mp4"));
     let duration = (end - start).max(0.05);
+
+    // A second request for the same scene waits here for the first one and
+    // then gets its finished file from the cache check below, instead of
+    // starting a second ffmpeg on the same output.
+    let lock = scene_clip_lock(&output);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
     if output
         .metadata()
@@ -5219,18 +5229,45 @@ fn generate_scene_clip(
     let use_nvenc = *H264_NVENC_AVAILABLE
         .get_or_init(|| ffmpeg_listing(&ffmpeg, "-encoders").contains("h264_nvenc"));
 
-    if let Err(error) = render_scene_clip_job(&ffmpeg, &input, &output, start, duration, use_nvenc, &color)
-    {
+    // Render into a private file and rename it into place only once ffmpeg
+    // has finished, so the cache never holds a half-written or failed mp4.
+    let partial = cache_dir.join(format!(
+        "{range_key}.{}-{}.part.mp4",
+        std::process::id(),
+        SCENE_CLIP_PART_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let rendered = match render_scene_clip_job(&ffmpeg, &input, &partial, start, duration, use_nvenc, &color) {
+        Ok(()) => Ok(()),
         // Software fallback: NVENC can refuse some sources (10-bit HEVC, exotic
         // pixel formats) where libx264 still happily encodes.
-        if use_nvenc {
-            render_scene_clip_job(&ffmpeg, &input, &output, start, duration, false, &color)?;
-        } else {
-            return Err(error);
-        }
+        Err(_) if use_nvenc => render_scene_clip_job(&ffmpeg, &input, &partial, start, duration, false, &color),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = rendered {
+        let _ = fs::remove_file(&partial);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&partial, &output) {
+        let _ = fs::remove_file(&partial);
+        return Err(format!("Could not save the scene preview: {error}"));
     }
 
     serialize_clip_preview_done(scene_id, output, duration, false)
+}
+
+// One lock per scene preview file. Two requests for the same scene arrive at
+// once whenever the player asks twice (React runs effects twice in development
+// builds; a remount does it too). Before this, both started ffmpeg on the same
+// output file, the two writes interleaved, and the result was a corrupt mp4
+// that played as a black picture and was then served from the cache forever.
+// Entries are tiny (one path each) and live for the session.
+static SCENE_CLIP_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>> = OnceLock::new();
+static SCENE_CLIP_PART_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn scene_clip_lock(output: &Path) -> Arc<StdMutex<()>> {
+    let locks = SCENE_CLIP_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut locks = locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.entry(output.to_path_buf()).or_default().clone()
 }
 
 fn render_scene_clip_job(
@@ -5264,11 +5301,10 @@ fn render_scene_clip_job(
         "error".to_string(),
         "-ss".to_string(),
         format!("{coarse_start:.3}"),
-        // Universal HW decode: NVDEC on NVIDIA, QSV on Intel, D3D11VA on AMD,
-        // software fallback otherwise. NOT NVIDIA-gated - works on any GPU and
-        // degrades to software cleanly per the CPU/GPU parity rule.
-        "-hwaccel".to_string(),
-        "auto".to_string(),
+        // Software decode, per the frame-accuracy rule (no hardware input
+        // decoders when seeking or cutting). Measured 2026-11-15 on a 1080p
+        // HEVC 10-bit episode: a 2.7 s scene took 0.73 to 0.84 s with software
+        // decode against 0.78 to 0.91 s with -hwaccel auto, so nothing is lost.
         "-i".to_string(),
         input.to_string_lossy().to_string(),
         "-ss".to_string(),
@@ -5356,7 +5392,7 @@ fn render_scene_clip_job(
 }
 
 // ============================================================================
-// Featherweight offset-playback previews — playback plan + source proxy.
+// Featherweight offset-playback previews - playback plan + source proxy.
 //
 // Instead of materializing one re-encoded clip per scene, the frontend points
 // ONE <video> at a single decode-friendly source and produces the illusion of
@@ -5379,9 +5415,9 @@ const FRIENDLY_MAX_HEIGHT: u32 = 1080;
 // (and `None` when absent) for the "Source"/unlimited preset. The two helpers
 // below intentionally map None/0 DIFFERENTLY because the ceiling means two
 // different things in the two call sites:
-//   * resolve_preview_cap — the DIRECT-vs-PROXY decision. Source = no cap, so a
+//   * resolve_preview_cap - the DIRECT-vs-PROXY decision. Source = no cap, so a
 //     friendly file at any height stays "direct" (current behavior preserved).
-//   * resolve_proxy_height — the forced ENCODE height. Source = cap at 1080,
+//   * resolve_proxy_height - the forced ENCODE height. Source = cap at 1080,
 //     because WebView2 gains nothing above 1080 even when a proxy is forced.
 
 // Decision ceiling: None/0 (Source preset) -> None (don't force a proxy on an
@@ -5418,7 +5454,7 @@ pub(crate) struct PlaybackPlan {
 }
 
 // True iff `path` resolves under one of the asset-protocol scope roots
-// ($HOME / $APPDATA / $RESOURCE — see tauri.conf.json assetProtocol.scope).
+// ($HOME / $APPDATA / $RESOURCE - see tauri.conf.json assetProtocol.scope).
 // convertFileSrc() 403s for anything outside these, so an off-scope original
 // is unplayable in WebView2 regardless of codec and MUST be proxied.
 fn path_in_asset_scope(app: &tauri::AppHandle, path: &Path) -> bool {
@@ -5563,7 +5599,7 @@ fn compute_playback_plan(
 // Build (or reuse) the shared low-res short-GOP proxy for an unfriendly / off-
 // scope source. Whole-file (NO -ss) so scene timecodes map 1:1 onto the proxy
 // timeline; capped at the chosen preview height (the Settings "Preview quality"
-// dropdown — default 240p, never upscaled), short fixed GOP + no B-frames so
+// dropdown - default 240p, never upscaled), short fixed GOP + no B-frames so
 // currentTime seeks land near a keyframe; yuv420p + AAC/Opus + faststart mp4 so it is
 // friendly by construction and always lives under $APPDATA (in asset scope).
 // Mirrors generate_scene_clip: NVENC fast path with a libx264 fallback (CPU/GPU
@@ -5590,11 +5626,11 @@ pub(crate) async fn build_source_proxy(
     // Serialize proxy builds: the single PROXY_CHILD_PID slot can only track one
     // encode, so hold this guard across the supersede-kill below AND the
     // spawn_blocking await. This guarantees exactly one live proxy encode owns
-    // the slot at a time — a second invoke waits here instead of racing past the
+    // the slot at a time - a second invoke waits here instead of racing past the
     // best-effort kill and orphaning the first ffmpeg.
     let _build_guard = PROXY_BUILD_LOCK.get_or_init(|| AsyncMutex::new(())).lock().await;
 
-    // A new source build supersedes any in-flight one — cancel it first so we
+    // A new source build supersedes any in-flight one - cancel it first so we
     // never run two proxy encodes at once (mirror the single-source contract).
     kill_child_pid(&PROXY_CHILD_PID);
 
@@ -5644,13 +5680,13 @@ fn generate_source_proxy(
     // WebView2 benefit above that); any preset height is used verbatim. The
     // min(h,ih) clamp in the scale filter still prevents upscaling. Defaulting
     // here also defends any non-Settings caller (warmup/other paths) that omits
-    // the arg — they get the historical behavior.
+    // the arg - they get the historical behavior.
     let h: u32 = resolve_proxy_height(height);
 
     let input = canonical_input_path(&source_path)?;
     // Carry the source's color metadata onto the proxy so offset playback looks
     // identical to the original (defaults to BT.709 limited when untagged).
-    // ffprobe is optional — without it we still encode with the BT.709 default.
+    // ffprobe is optional - without it we still encode with the BT.709 default.
     let ffprobe_ok = ensure_tool(&ffprobe).is_ok();
     let color = if ffprobe_ok {
         probe_color_metadata(&ffprobe, &input)
@@ -6253,7 +6289,7 @@ pub(crate) async fn warmup_clip_server(app: tauri::AppHandle) -> Result<(), Stri
 // is fully determined by the input file's content + extraction mode, so
 // the result can be reused verbatim on re-select. The cache key is purely
 // content-based:
-// - sampling SHA-256 fingerprint (head + middle + tail + size) — uniquely
+// - sampling SHA-256 fingerprint (head + middle + tail + size) - uniquely
 //   identifies the bytes regardless of path, rename, or copy. Renaming a
 //   file or extracting a duplicate copy in a different folder both reuse
 //   the cache for free.
@@ -6264,17 +6300,17 @@ pub(crate) async fn warmup_clip_server(app: tauri::AppHandle) -> Result<(), Stri
 // user actually selected, so the rest of the app sees the correct path.
 //
 // v4: CPU detector switched from the old mean-abs-diff scorer to
-// PySceneDetect's ContentDetector — the bump forces existing CPU-mode
+// PySceneDetect's ContentDetector - the bump forces existing CPU-mode
 // results to re-detect once on next select instead of serving stale cuts.
 // (GPU caches drop too; GPU re-detection is deterministic, so it's cheap.)
 const CLIP_SCENES_CACHE_VERSION: &str = "clip-scenes-v4";
 
-fn scene_cache_key(input: &Path, mode: &str) -> Option<String> {
+pub(crate) fn scene_cache_key(input: &Path, mode: &str) -> Option<String> {
     // Path/size/mtime are deliberately NOT in the key. The fingerprint
     // already uniquely identifies the file's content (it folds in the
     // size as a salt), so any path-dependent factor would just defeat
     // cross-rename and cross-copy dedup. canonicalize() is still needed
-    // to resolve the file the user pointed at — but only so we can read
+    // to resolve the file the user pointed at - but only so we can read
     // its bytes for the fingerprint, not to make it part of the key.
     let canonical = input.canonicalize().ok()?;
     let fingerprint = content_fingerprint(&canonical)?;
@@ -6285,13 +6321,13 @@ fn scene_cache_key(input: &Path, mode: &str) -> Option<String> {
     ]))
 }
 
-fn scene_cache_path(app_data_dir: &Path, key: &str) -> PathBuf {
+pub(crate) fn scene_cache_path(app_data_dir: &Path, key: &str) -> PathBuf {
     app_data_dir
         .join("clip_scenes_cache")
         .join(format!("{key}.json"))
 }
 
-fn read_scene_cache(path: &Path) -> Option<Value> {
+pub(crate) fn read_scene_cache(path: &Path) -> Option<Value> {
     let content = fs::read_to_string(path).ok()?;
     serde_json::from_str(&content).ok()
 }
@@ -6316,11 +6352,53 @@ fn write_scene_cache(path: &Path, payload: &Value) {
 // regardless of which path produced them. The input + mode come straight
 // from the done payload (clip_cli.py emits them), so this stays correct
 // even if multiple extractions overlap.
-fn try_persist_scene_cache(app_data_dir: &Path, done_payload: &Value) {
+pub(crate) fn try_persist_scene_cache(app_data_dir: &Path, done_payload: &Value) {
     let Some(input) = done_payload.get("input").and_then(Value::as_str) else { return };
     let Some(mode) = done_payload.get("mode").and_then(Value::as_str) else { return };
     let Some(key) = scene_cache_key(Path::new(input), mode) else { return };
     write_scene_cache(&scene_cache_path(app_data_dir, &key), done_payload);
+}
+
+/// The scene detection request Scene Splitter sends its server. Character
+/// Search sends this same request (or the same values as command-line
+/// arguments), so a saved scene list, which is keyed by file content and mode
+/// only, means the same thing whichever page made it. Changing a value here
+/// changes the scenes detection finds: bump CLIP_SCENES_CACHE_VERSION with it,
+/// or lists saved with the old values would still be reused.
+pub(crate) fn scene_detection_request(input_file: &str, mode: &str) -> Value {
+    serde_json::json!({
+        "command": "extract",
+        "input_file": input_file,
+        "mode": mode,
+        "threshold": 0.5,
+        "cpu_threshold": 27.0,
+        "min_clip_seconds": 0.35,
+        "batch_frames": 100,
+        "overlap": 50
+    })
+}
+
+/// `scene_detection_request` as `clip_cli.py extract` arguments, for a
+/// one-off detection process.
+pub(crate) fn scene_detection_cli_args(input_file: &str, mode: &str) -> Vec<String> {
+    let request = scene_detection_request(input_file, mode);
+    let value = |key: &str| request.get(key).map(Value::to_string).unwrap_or_default();
+    vec![
+        "extract".to_string(),
+        input_file.to_string(),
+        "--mode".to_string(),
+        mode.to_string(),
+        "--threshold".to_string(),
+        value("threshold"),
+        "--cpu-threshold".to_string(),
+        value("cpu_threshold"),
+        "--min-clip-seconds".to_string(),
+        value("min_clip_seconds"),
+        "--batch-frames".to_string(),
+        value("batch_frames"),
+        "--overlap".to_string(),
+        value("overlap"),
+    ]
 }
 
 #[tauri::command]
@@ -6370,7 +6448,7 @@ pub(crate) async fn clip_extract(
                     // Cache may have been written by an earlier extraction
                     // of the same content at a different path (rename, copy
                     // to another folder, etc.). Rewrite the user-visible
-                    // paths to whatever they selected this time — the
+                    // paths to whatever they selected this time - the
                     // top-level "input" used by progress messages AND each
                     // scene's "source" which the frontend feeds back into
                     // the preview backend as the clip's path. Leaving the
@@ -6416,16 +6494,7 @@ pub(crate) async fn clip_extract(
 
     if let Some(child) = guard.as_mut() {
         if let Some(stdin) = child.stdin.as_mut() {
-            let command = serde_json::json!({
-                "command": "extract",
-                "input_file": source_path,
-                "mode": mode,
-                "threshold": 0.5,
-                "cpu_threshold": 27.0,
-                "min_clip_seconds": 0.35,
-                "batch_frames": 100,
-                "overlap": 50
-            });
+            let command = scene_detection_request(&source_path, &mode);
 
             let mut payload = serde_json::to_string(&command).map_err(|e| e.to_string())?;
             payload.push('\n');
@@ -6873,8 +6942,9 @@ pub(crate) async fn stop_clip_processes_for_dependency_setup(window: &tauri::Win
     // start another one against a runtime that is being reinstalled underneath it.
     CLIP_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
     kill_child_pid(&CLIP_CHILD_PID);
+    kill_child_pid(&PREVIEW_MERGE_CHILD_PID);
     // A dependency-setup run reinstalls the Python/ffmpeg runtime an in-flight
-    // proxy build is using — stop that build too, not just the clip child.
+    // proxy build is using - stop that build too, not just the clip child.
     kill_child_pid(&PROXY_CHILD_PID);
 
     let Some(mutex) = CLIP_SERVER.get() else {
@@ -6930,6 +7000,7 @@ pub(crate) async fn cancel_clip(window: tauri::Window) {
     // runs right now still sees it and stops instead of starting the next one.
     CLIP_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
     kill_child_pid(&CLIP_CHILD_PID);
+    kill_child_pid(&PREVIEW_MERGE_CHILD_PID);
     crate::interpolate_cmds::cancel_interpolate_now();
     // A featherweight source-proxy build can be running independently of the
     // clip child; stop it on cancel too so it isn't left burning GPU/CPU after
@@ -6964,6 +7035,23 @@ pub(crate) async fn cancel_clip(window: tauri::Window) {
             }
         }
     }
+}
+
+/// Stops a clip export and nothing else: the export's ffmpeg run, the next
+/// run it would start, and its smoothing batch while that is running. Unlike
+/// cancel_clip it leaves Scene Splitter's previews, proxy build and clip
+/// server, the Interpolate page and tool installs alone, so a page that only
+/// exports (Character Search) can cancel without stopping work elsewhere.
+pub(crate) fn cancel_clip_export_now() {
+    log_warn("clip.export.cancel", "Cancelling active clip export", Value::Null);
+    CLIP_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    kill_child_pid(&CLIP_CHILD_PID);
+    crate::interpolate_cmds::cancel_export_smoothing_now();
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_clip_export() {
+    cancel_clip_export_now();
 }
 
 #[tauri::command]
@@ -7213,9 +7301,9 @@ fn run_preview_merge_encode(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("Could not start ffmpeg for preview merge: {error}"))?;
-    store_child_pid(&CLIP_CHILD_PID, child.id());
+    store_child_pid(&PREVIEW_MERGE_CHILD_PID, child.id());
     let wait_result = child.wait_with_output();
-    clear_child_pid(&CLIP_CHILD_PID);
+    clear_child_pid(&PREVIEW_MERGE_CHILD_PID);
     let result =
         wait_result.map_err(|error| format!("Could not run ffmpeg for preview merge: {error}"))?;
 
@@ -7232,5 +7320,80 @@ fn run_preview_merge_encode(
         });
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod export_cancel_tests {
+    use super::*;
+    use crate::INTERPOLATE_CHILD_PID;
+    use std::process::{Child, Command};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    // A harmless process that keeps running for half a minute unless killed.
+    fn long_child() -> Child {
+        Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start ping")
+    }
+
+    fn ended_within(child: &mut Child, limit: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn stop(slot: &OnceLock<Mutex<Option<u32>>>, mut child: Child) {
+        clear_child_pid(slot);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // Only spawned children go into the slots: the kill helper runs taskkill
+    // on whatever number is stored there. The slots are shared by the whole
+    // test run, so the slot lock keeps other cancelling tests out meanwhile.
+    #[test]
+    fn export_cancel_stops_only_the_export() {
+        let _slots = crate::PROCESS_SLOT_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut export = long_child();
+        let preview = long_child();
+        let proxy = long_child();
+        let interpolate = long_child();
+        store_child_pid(&CLIP_CHILD_PID, export.id());
+        store_child_pid(&PREVIEW_MERGE_CHILD_PID, preview.id());
+        store_child_pid(&PROXY_CHILD_PID, proxy.id());
+        store_child_pid(&INTERPOLATE_CHILD_PID, interpolate.id());
+
+        cancel_clip_export_now();
+
+        assert!(ended_within(&mut export, Duration::from_secs(10)), "the export's ffmpeg is stopped");
+        assert!(CLIP_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::SeqCst));
+        let mut others = [preview, proxy, interpolate];
+        for (name, child) in ["preview", "proxy", "interpolate"].iter().zip(others.iter_mut()) {
+            assert!(child.try_wait().unwrap().is_none(), "the {name} process keeps running");
+        }
+        let [preview, proxy, mut interpolate] = others;
+        stop(&PREVIEW_MERGE_CHILD_PID, preview);
+        stop(&PROXY_CHILD_PID, proxy);
+        clear_child_pid(&CLIP_CHILD_PID);
+
+        // While the export's own smoothing batch runs, the cancel stops it too.
+        {
+            let _smoothing = crate::interpolate_cmds::ExportSmoothingRun::start();
+            cancel_clip_export_now();
+            assert!(ended_within(&mut interpolate, Duration::from_secs(10)), "the smoothing batch is stopped");
+        }
+        assert!(!crate::interpolate_cmds::export_smoothing_running());
+        clear_child_pid(&INTERPOLATE_CHILD_PID);
+        CLIP_CANCEL_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 

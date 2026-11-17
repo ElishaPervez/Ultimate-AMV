@@ -152,7 +152,7 @@ def test_missing_feature_dependencies_clip_gpu_checks_torch_cuda(mocker):
 
 
 # ---------------------------------------------------------------------------
-# _install_torch — must use --force-reinstall when force=True
+# _install_torch - must use --force-reinstall when force=True
 # ---------------------------------------------------------------------------
 
 
@@ -196,7 +196,7 @@ def test_install_torch_always_pins_the_tested_versions(mocker):
 
 
 # ---------------------------------------------------------------------------
-# repair_missing_module — gpu-aware package resolution
+# repair_missing_module - gpu-aware package resolution
 # ---------------------------------------------------------------------------
 
 
@@ -220,7 +220,7 @@ def test_repair_missing_module_rembg_cpu_installs_plain_package(mocker):
 
 
 # ---------------------------------------------------------------------------
-# _install_runtime — onnxruntime and onnxruntime-gpu may never coexist
+# _install_runtime - onnxruntime and onnxruntime-gpu may never coexist
 # ---------------------------------------------------------------------------
 
 
@@ -237,7 +237,8 @@ def test_install_runtime_removes_only_the_opposite_variant(mocker):
 
     assert mock_uninstall.call_args[0][0] == ["onnxruntime"]
     cmd = mock_install.call_args[0][0]
-    assert "onnxruntime-gpu" in cmd
+    # Named as the exact pinned CUDA 12 wheel, never the bare package name.
+    assert any(part.startswith("onnxruntime-gpu @ https://") for part in cmd)
     # Removing the twin can take shared files with it while leaving the
     # wanted variant's record intact, and a plain install trusts that record.
     assert "--force-reinstall" in cmd or "--reinstall" in cmd
@@ -265,7 +266,7 @@ def test_repair_missing_onnxruntime_module_does_not_crash(mocker):
 
 
 # ---------------------------------------------------------------------------
-# _runtime_ready(gpu=True) — must not trust stale dist metadata
+# _runtime_ready(gpu=True) - must not trust stale dist metadata
 # ---------------------------------------------------------------------------
 
 
@@ -287,6 +288,7 @@ def test_runtime_ready_gpu_consults_cuda_probe_when_clean(mocker):
     def fake_package_exists(name):
         return name == "onnxruntime-gpu"
     mocker.patch("amv_audio.dependencies._package_exists", side_effect=fake_package_exists)
+    mocker.patch("amv_audio.installer.gpu_runtime_build", return_value={"version": "1.29.0", "cuda": "12.8"})
     mocker.patch("amv_audio.dependencies._ort_cuda_probe", return_value=False)
     assert deps_mod._runtime_ready(True) is False
 
@@ -318,7 +320,7 @@ def test_known_module_packages_has_numba_pin():
 
 
 # ---------------------------------------------------------------------------
-# NumPy/Numba compatibility — do not trust stale dist-info metadata
+# NumPy/Numba compatibility - do not trust stale dist-info metadata
 # ---------------------------------------------------------------------------
 
 

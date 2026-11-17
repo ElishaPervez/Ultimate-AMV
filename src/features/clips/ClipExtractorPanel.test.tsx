@@ -14,7 +14,7 @@
  * NOTE: previewClipRange is private (not exported) but its output is observable
  *       via the `previewStart`/`previewEnd` fields of ClipPreviewItem when the
  *       component renders clips. We test it via a thin unit-test shim that
- *       duplicates the function — this is acceptable since the spec encodes
+ *       duplicates the function - this is acceptable since the spec encodes
  *       the *correct* expected behaviour and will fail if the source changes.
  *
  *       If the function is ever exported, replace these shim tests with direct
@@ -138,6 +138,7 @@ import {
   collectProxySourcesForActiveClips,
 } from './ClipExtractorPanel'
 import { ClipPreviewTile } from './ClipPreviewTile'
+import { claimClipJobs, releaseClipJobs } from './clipExportRun'
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -182,7 +183,7 @@ function installMinimalMocks() {
 
 // ─── previewClipRange padding semantics ──────────────────────────────────────
 
-describe('previewClipRange — padding semantics (shim)', () => {
+describe('previewClipRange - padding semantics (shim)', () => {
   it('first scene (index === 0): start pad is zero', () => {
     const result = previewClipRange(5.0, 9.0, 24, 0)
     expect(result.start).toBe(5.0) // no start pad for index 0
@@ -211,7 +212,7 @@ describe('previewClipRange — padding semantics (shim)', () => {
   })
 
   it('pads do not exceed scene duration (very short scene)', () => {
-    // 0.3 s scene — should still produce start < end
+    // 0.3 s scene - should still produce start < end
     const result = previewClipRange(20.0, 20.3, 24, 1)
     expect(result.start).toBeLessThan(result.end)
     expect(result.start).toBeGreaterThanOrEqual(20.0)
@@ -240,7 +241,7 @@ describe('previewClipRange — padding semantics (shim)', () => {
 
 // ─── grab-and-scroll drag threshold ──────────────────────────────────────────
 
-describe('isPastDragThreshold — click-vs-drag decision', () => {
+describe('isPastDragThreshold - click-vs-drag decision', () => {
   it('a still press (no movement) is NOT a drag', () => {
     expect(isPastDragThreshold(0, 0, GRID_GRAB_DRAG_THRESHOLD_PX)) .toBe(false)
   })
@@ -264,7 +265,7 @@ describe('isPastDragThreshold — click-vs-drag decision', () => {
 
 // ─── selected-clip scrollbar markers ──────────────────────────────────────────
 
-describe('computeSelectionMarkers — position math', () => {
+describe('computeSelectionMarkers - position math', () => {
   const ids = ['a', 'b', 'c', 'd', 'e', 'f'] // 6 clips
 
   it('returns nothing when nothing is selected', () => {
@@ -596,6 +597,33 @@ describe('H.264 10-bit export controls', () => {
 
 // ─── Smart cut export preset ─────────────────────────────────────────────────
 
+describe('ClipExtractorPanel - while Character Search exports', () => {
+  afterEach(() => releaseClipJobs('character-search'))
+
+  it('does not start scene detection, and says why', async () => {
+    mockInvoke('get_config', () =>
+      JSON.stringify({ clip_extraction_mode: 'cpu', clip_hover_preview: false, featherweight_previews: false }),
+    )
+    mockInvoke('video_gpu_status', () =>
+      JSON.stringify({ hasHevcNvenc: false, hasH264Nvenc: false, hasAv1Nvenc: false }),
+    )
+    mockInvoke('discord_set_state', () => null)
+    mockInvoke('discord_clear', () => null)
+    const extract = vi.fn(() => JSON.stringify({ type: 'done' }))
+    mockInvoke('clip_extract', extract)
+    mockDialogOpen.mockResolvedValueOnce(['C:\\episode.mp4'])
+
+    const user = userEvent.setup()
+    render(<ClipExtractorPanel active={true} />)
+    await user.click(await screen.findByRole('button', { name: /select episodes/i }))
+    expect(claimClipJobs('character-search')).toBe(true)
+    await user.click(await screen.findByRole('button', { name: /extract clips/i }))
+
+    expect((await screen.findAllByText(/Character Search is exporting scenes right now/)).length).toBeGreaterThan(0)
+    expect(extract).not.toHaveBeenCalled()
+  })
+})
+
 describe('Smart cut export preset', () => {
   it('offers no quality or rate control, like the other stream-copy presets', () => {
     expect(clipQualitySpec('smart-cut')).toBeNull()
@@ -699,7 +727,7 @@ describe('Smart cut export preset', () => {
 
 // ─── hover-preview default (commit 97601c3) ──────────────────────────────────
 
-describe('ClipExtractorPanel — hover-preview default is false', () => {
+describe('ClipExtractorPanel - hover-preview default is false', () => {
   beforeEach(() => installMinimalMocks())
 
   it('renders Hover preview only button WITHOUT is-active class by default', async () => {
@@ -713,7 +741,7 @@ describe('ClipExtractorPanel — hover-preview default is false', () => {
   })
 })
 
-describe('ClipExtractorPanel — grid preview speed', () => {
+describe('ClipExtractorPanel - grid preview speed', () => {
   it('shows the saved speed with the full supported range', async () => {
     installMinimalMocks()
     render(<ClipExtractorPanel active={true} />)
@@ -787,7 +815,7 @@ describe('ClipExtractorPanel — grid preview speed', () => {
 
 // ─── hover-preview toggle ─────────────────────────────────────────────────────
 
-describe('ClipExtractorPanel — hover-preview toggle', () => {
+describe('ClipExtractorPanel - hover-preview toggle', () => {
   beforeEach(() => installMinimalMocks())
 
   it('clicking Hover preview only invokes set_config with key=clip_hover_preview and value="true"', async () => {
@@ -868,7 +896,7 @@ describe('ClipExtractorPanel — hover-preview toggle', () => {
 
 // ─── basic render ─────────────────────────────────────────────────────────────
 
-describe('ClipExtractorPanel — basic render', () => {
+describe('ClipExtractorPanel - basic render', () => {
   beforeEach(() => installMinimalMocks())
 
   it('renders Extract clips button', async () => {
@@ -893,7 +921,7 @@ describe('ClipExtractorPanel — basic render', () => {
   })
 })
 
-describe('ClipExtractorPanel — lazy proxy scheduling', () => {
+describe('ClipExtractorPanel - lazy proxy scheduling', () => {
   it('does not queue proxies for selected episodes before scenes are visible', async () => {
     const detectionResolvers: Array<(value: string) => void> = []
     const detectionResult = (input: string) => JSON.stringify({

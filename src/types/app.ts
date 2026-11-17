@@ -1,6 +1,7 @@
 export type SectionId =
   | "home"
   | "clip-hunting"
+  | "character-search"
   | "downloader"
   | "tsukyio"
   | "audio-extraction"
@@ -65,6 +66,6 @@ export type BackgroundState = {
   videoSource: string;
   videoFps: number;
   /** Dark workspace text for bright wallpapers (user-opted, suggested by the
-   * customizer's brightness sniff — never forced). */
+   * customizer's brightness sniff - never forced). */
   brightText: boolean;
 };

@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -6,6 +8,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from . import installer
+from .config import STATE_DIR
 from .logs import add_log, append_terminal_log
 from .runtime_versions import (
     NELUX_PACKAGE,
@@ -13,6 +16,7 @@ from .runtime_versions import (
     NUMBA_VERSION,
     NUMPY_PACKAGE,
     NUMPY_VERSION,
+    ONNXRUNTIME_GPU_PACKAGE,
     TORCH_PACKAGES,
 )
 
@@ -67,6 +71,19 @@ FEATURE_REQUIREMENTS = {
         ],
         "packages": [],
     },
+    # Character search: the detector runs on whichever onnxruntime flavour is
+    # already installed (the BG remover's). A missing runtime is installed by
+    # _install_runtime(gpu); there is deliberately no GPU-runtime check here,
+    # because that would swap an installed CPU runtime for the GPU one.
+    "charsearch": {
+        "modules": [
+            ("typing_extensions", "typing_extensions"),
+            ("numpy", NUMPY_PACKAGE),
+            ("PIL", "Pillow"),
+            ("onnxruntime", "onnxruntime"),
+        ],
+        "packages": [],
+    },
     "interpolate_cpu": {
         "modules": [
             ("typing_extensions", "typing_extensions"),
@@ -90,6 +107,7 @@ FEATURE_REQUIREMENTS = {
 KNOWN_MODULE_PACKAGES = {
     "audio_separator": "audio-separator",
     "audioop": "audioop-lts",
+    "audioread": "audioread",
     "beartype": "beartype>=0.18.5,<0.19.0",
     "cv2": "opencv-python",
     "diffq": "diffq-fixed",
@@ -132,6 +150,9 @@ GPU_MODULE_PACKAGES = {
 
 AUDIO_RUNTIME_MODULES = [
     ("audioop", "audioop-lts"),
+    # Imported by audio-separator, no longer brought in by librosa 1.0 (see
+    # AUDIO_RUNTIME_PACKAGES in gpu.py).
+    ("audioread", "audioread"),
     ("beartype", "beartype>=0.18.5,<0.19.0"),
     ("diffq", "diffq-fixed"),
     ("einops", "einops"),
@@ -672,6 +693,64 @@ def _ort_cuda_probe():
         return False
 
 
+def _ort_still_imports():
+    """True when the installed onnxruntime module still loads. Checked in a
+    subprocess for the same reason as _ort_cuda_probe."""
+    code = "import onnxruntime; onnxruntime.get_available_providers()"
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            capture_output=True,
+            timeout=120,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+# Set by the desktop app on every job it starts, one value per app launch.
+APP_SESSION_ENV = "ULTIMATE_AMV_APP_SESSION"
+
+
+def _download_failure_file():
+    return STATE_DIR / "gpu-runtime-download-failed.json"
+
+
+def _replacement_failed_this_session():
+    """True when a job started by this same app launch already failed to
+    download the CUDA 12 runtime. Runs outside the app (no session) always
+    try again, and so does the next launch."""
+    session = os.environ.get(APP_SESSION_ENV, "").strip()
+    if not session:
+        return False
+    try:
+        record = json.loads(_download_failure_file().read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return isinstance(record, dict) and record.get("session") == session
+
+
+def _remember_replacement_failed(error):
+    session = os.environ.get(APP_SESSION_ENV, "").strip()
+    if not session:
+        return
+    try:
+        path = _download_failure_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"session": session, "error": str(error)}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _forget_replacement_failed():
+    if not os.environ.get(APP_SESSION_ENV, "").strip():
+        return
+    try:
+        _download_failure_file().unlink()
+    except Exception:
+        pass
+
+
 def _runtime_ready(gpu):
     if not gpu:
         return _onnxruntime_import_error() is None
@@ -681,6 +760,11 @@ def _runtime_ready(gpu):
         # Both runtime dists registered: they ship the same onnxruntime module
         # directory, so whichever installed last owns the files and pip's
         # metadata is stale. Treat as broken so the repair reinstalls cleanly.
+        return False
+    if not installer.gpu_runtime_acceptable(installer.gpu_runtime_build()):
+        # Not the pinned CUDA 12 build. A CUDA 13 build passes the provider
+        # probe below while running everything on the processor, so the
+        # probe alone would never trigger the replacement.
         return False
     # Dist metadata alone can lie (a CPU build may have clobbered the files),
     # so ask the installed module which providers its build actually has.
@@ -699,13 +783,17 @@ def _install_runtime(gpu, progress_callback=None):
     # because removing its twin can take shared files with it while leaving
     # its record intact -- and a plain install trusts that record and does
     # nothing.
+    #
+    # The GPU runtime is named as the exact pinned wheel (CUDA 12); the bare
+    # name would also be pinned by the constraints file, but naming it keeps
+    # the command correct on its own.
     wanted = "onnxruntime-gpu" if gpu else "onnxruntime"
     opposite = "onnxruntime" if gpu else "onnxruntime-gpu"
     if _package_exists(opposite):
         _run_pip_uninstall([opposite], progress_callback)
     _run_prepared_install(
         installer.install_cmd(
-            [wanted],
+            [ONNXRUNTIME_GPU_PACKAGE if gpu else wanted],
             upgrade_packages=[wanted],
             reinstall_packages=[wanted],
             constraints=installer.runtime_constraints_file(),
@@ -772,8 +860,59 @@ def ensure_feature_dependencies(feature, gpu=False, progress_callback=None):
     if any(module == "torch" for module, _package in missing):
         _install_torch(gpu, progress_callback, force=_module_exists("torch"))
 
+    runtime_kept_as_is = False
     if any(module == "onnxruntime" for module, _package in missing):
-        _install_runtime(gpu, progress_callback)
+        # A GPU runtime that is installed but is not the pinned CUDA 12 build
+        # still works, on the processor. Replacing it is a 333 MB download;
+        # if that fails (offline, blocked), the job carries on with the build
+        # it has, as it did before the pin existed, instead of failing. The
+        # startup check keeps offering the replacement. Only when it still
+        # loads, though: removing the processor twin first can take the shared
+        # module files with it while the GPU build's record stays, and a job
+        # started on that would crash partway instead of failing up front.
+        #
+        # A failed download is remembered until the app restarts, so later
+        # jobs of the same launch go straight to the processor instead of each
+        # waiting through another failed 333 MB download. The repair in
+        # Settings and on the startup screen does not read this and always
+        # tries.
+        build = installer.gpu_runtime_build() if gpu else None
+        wrong_build_present = build is not None and not installer.is_locked_gpu_runtime(build)
+        if wrong_build_present and _replacement_failed_this_session() and _ort_still_imports():
+            runtime_kept_as_is = True
+            add_log(
+                "deps.gpu_runtime.replace_skipped",
+                "The CUDA 12 runtime download already failed in this app session; this job runs on the processor",
+                level="warning",
+                details={"feature": feature, "installed": installer.describe_gpu_runtime(build)},
+            )
+            if progress_callback:
+                progress_callback(
+                    "dependency-repair",
+                    -1,
+                    "The graphics card runtime could not be downloaded earlier; this job runs on the processor.",
+                )
+    if any(module == "onnxruntime" for module, _package in missing) and not runtime_kept_as_is:
+        try:
+            _install_runtime(gpu, progress_callback)
+            _forget_replacement_failed()
+        except Exception as error:
+            if not (wrong_build_present and installer.gpu_runtime_build() is not None and _ort_still_imports()):
+                raise
+            _remember_replacement_failed(error)
+            runtime_kept_as_is = True
+            add_log(
+                "deps.gpu_runtime.replace_failed",
+                "Could not replace the GPU runtime with the CUDA 12 build; this job runs on the processor",
+                level="warning",
+                details={"feature": feature, "installed": installer.describe_gpu_runtime(build), "error": str(error)},
+            )
+            if progress_callback:
+                progress_callback(
+                    "dependency-repair",
+                    -1,
+                    "Could not download the graphics card runtime; this job runs on the processor.",
+                )
 
     pip_packages = []
     for module_name, package_name in missing:
@@ -793,6 +932,8 @@ def ensure_feature_dependencies(feature, gpu=False, progress_callback=None):
         _prune_stale_numeric_metadata()
 
     remaining = missing_feature_dependencies(feature, gpu=gpu)
+    if runtime_kept_as_is:
+        remaining = [(module, package) for module, package in remaining if module != "onnxruntime"]
     if remaining:
         labels = [package for _module, package in remaining]
         torch_error = _torch_import_error() if any(module == "torch" for module, _package in remaining) else None

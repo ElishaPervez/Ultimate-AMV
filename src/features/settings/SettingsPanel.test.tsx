@@ -194,6 +194,26 @@ describe('SettingsPanel', () => {
     })
   })
 
+  it('shows what Clear cache frees, including Character Search scans, and says they need a new scan', async () => {
+    const user = userEvent.setup()
+    mockInvoke('get_config', () => configJson())
+    mockInvoke('audio_status', () => statusJson())
+    let size = { bytes: 450 * 1024 * 1024, characterSearchBytes: 440 * 1024 * 1024 }
+    mockInvoke('app_cache_size', () => size)
+    mockInvoke('clear_app_cache', () => {
+      size = { bytes: 0, characterSearchBytes: 0 }
+      return { files_removed: 9000, bytes_freed: 450 * 1024 * 1024 }
+    })
+    render(<SettingsPanel themeColors={{ primary: '#48d7ff', secondary: '#63e6a2' }} />)
+    expect(await screen.findByText(/Using 450(\.0)? MB now, of which Character Search scans 440(\.0)? MB/)).toBeInTheDocument()
+    await user.click(screen.getAllByRole('button', { name: /Clear cache/i })[0])
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveTextContent(/also deletes Character Search's saved scans \(440(\.0)? MB\)/)
+    await user.click(dialog.querySelector('.episode-label-confirm') as HTMLButtonElement)
+    expect(await screen.findByText(/Character Search episodes are scanned again when you press Resume/)).toBeInTheDocument()
+    expect(await screen.findByText(/Nothing saved right now\./)).toBeInTheDocument()
+  })
+
   it('cancelling clear cache modal does NOT call clear_app_cache', async () => {
     const user = userEvent.setup()
     setupDefaultMocks()
@@ -258,6 +278,56 @@ describe('SettingsPanel', () => {
     expect(mockInvokeFn.mock.calls.filter((call) => call[0] === 'get_config')).toHaveLength(1)
     expect(mockInvokeFn.mock.calls.filter((call) => call[0] === 'set_config')).toHaveLength(0)
     expect(mockInvokeFn.mock.calls.filter((call) => call[0] === 'audio_setup')).toHaveLength(1)
+  })
+
+  describe('graphics card repair', () => {
+    const gpuDeps = {
+      audio_separator: true, pydub: true, typing_extensions: true,
+      torch: true, torch_version: '2.11.0+cu128',
+      onnxruntime: true, onnxruntime_version: '1.31.1',
+      runtime_ready: true, ready: true,
+    }
+    const wrongBuildStatus = {
+      hardware: { device: 'Test GPU', device_short: 'CUDA', gpu_type: 'nvidia', fp16_capable: true, provider: 'The graphics card files need a repair.', onnx_device: 'cpu' },
+      dependencies: { ...gpuDeps, gpu_runtime_repair: true },
+    }
+
+    async function pressRepair(setupResult: string) {
+      const user = userEvent.setup()
+      mockInvoke('get_config', () => configJson({ setup_type: 'gpu', clip_extraction_mode: 'gpu' }))
+      mockInvoke('audio_status', () => statusJson(wrongBuildStatus))
+      mockInvoke('audio_setup', () => setupResult)
+      const changed = vi.fn()
+      window.addEventListener('ai-engine-changed', changed)
+      render(<SettingsPanel themeColors={{ primary: '#48d7ff', secondary: '#63e6a2' }} />)
+      await user.click(await screen.findByRole('button', { name: /Repair graphics card engine/i }))
+      const dialog = screen.getByRole('dialog')
+      expect(dialog).toHaveTextContent('Repair the graphics card engine?')
+      expect(dialog).toHaveTextContent('No restart needed')
+      await user.click(dialog.querySelector('.episode-label-confirm') as HTMLButtonElement)
+      window.removeEventListener('ai-engine-changed', changed)
+      return changed
+    }
+
+    it('runs the same GPU setup as the startup repair and says the card is used again', async () => {
+      const changed = await pressRepair(setupResultJson('gpu', {
+        hardware: { device: 'Test GPU', device_short: 'CUDA', gpu_type: 'nvidia', fp16_capable: true, provider: 'CUDAExecutionProvider', onnx_device: 'gpu' },
+        dependencies: { ...gpuDeps, onnxruntime_version: '1.29.0', gpu_runtime_repair: false },
+      }))
+
+      await waitFor(() => expect(screen.getByText(/Graphics card engine repaired\./)).toBeInTheDocument())
+      const setupCalls = mockInvokeFn.mock.calls.filter((call) => call[0] === 'audio_setup')
+      expect(setupCalls).toEqual([['audio_setup', { mode: 'gpu' }]])
+      expect(changed).toHaveBeenCalledTimes(1)
+      expect(screen.getByText('GPU READY')).toBeInTheDocument()
+    })
+
+    it('says so plainly when the repair did not replace the files', async () => {
+      await pressRepair(setupResultJson('gpu', wrongBuildStatus))
+
+      expect(await screen.findByText(/The repair finished, but the graphics card files are still not the right ones/)).toBeInTheDocument()
+      expect(screen.queryByText(/Graphics card engine repaired/)).not.toBeInTheDocument()
+    })
   })
 
   it('shows verification instead of claiming installation is still running', async () => {

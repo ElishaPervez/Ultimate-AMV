@@ -106,6 +106,39 @@ pub(crate) async fn cancel_interpolate() {
     cancel_interpolate_now();
 }
 
+// How many clip-export smoothing batches are running right now. The batch
+// shares the Interpolate page's process slot and the tools install switch, so
+// an export-only cancel may stop them only while this is above zero; at any
+// other time they belong to the Interpolate page or a tool install.
+static EXPORT_SMOOTHING_RUNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) struct ExportSmoothingRun;
+
+impl ExportSmoothingRun {
+    pub(crate) fn start() -> Self {
+        EXPORT_SMOOTHING_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ExportSmoothingRun
+    }
+}
+
+impl Drop for ExportSmoothingRun {
+    fn drop(&mut self) {
+        EXPORT_SMOOTHING_RUNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn export_smoothing_running() -> bool {
+    EXPORT_SMOOTHING_RUNS.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// Stops a clip export's smoothing batch if one is running, and nothing else.
+pub(crate) fn cancel_export_smoothing_now() {
+    if export_smoothing_running() {
+        cancel_interpolate_now();
+    }
+}
+
 pub(crate) fn cancel_interpolate_now() {
     log_info(
         "interpolate.cancel",
@@ -409,6 +442,9 @@ pub(crate) async fn interpolate_exported_clips(
     if paths.is_empty() {
         return Err("No exported clips were available for smoothing.".to_string());
     }
+    // Held until this command returns, on every path (including the model
+    // install and each early error), so an export cancel can find the batch.
+    let _smoothing_run = ExportSmoothingRun::start();
     // The smoothed file has to slot back in where the export was, so its
     // container is whatever that clip already used and only the video codec is
     // fixed here.
@@ -680,6 +716,7 @@ mod tests {
 
     #[test]
     fn cancelling_without_a_running_job_is_a_no_op() {
+        let _slots = crate::PROCESS_SLOT_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         cancel_interpolate_now();
     }
 

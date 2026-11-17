@@ -4,7 +4,6 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ArrowRight, CheckCircle2, ChevronDown, ChevronUp, Clapperboard, FileDown, FileUp, Film, Info, Loader2, Scissors, Upload, X, Zap } from "lucide-react";
-import { Dropdown } from "../../components/Dropdown";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import {
   CLIP_AUDIO_SETTINGS_KEY,
@@ -25,12 +24,37 @@ import { setDiscordJob } from "../../lib/discord";
 import { logFrontend, safeLogValue } from "../../lib/log";
 import { fileName, fileStem, normalizeSelectedPaths } from "../../lib/paths";
 import { clampNumber } from "../../lib/numbers";
+import { episodeTag } from "../../lib/episode";
+import { applySelectionClick } from "../../lib/gridSelection";
+import { previewClipRange } from "../../lib/sceneRange";
 import { extensionAccept, useFileDrop } from "../../lib/useFileDrop";
 import { parseBridgePayload, readBridgeError } from "../../utils/bridge";
-import { VideoOutputControl } from "../video/VideoOutputControl";
-import { ClipRateControl } from "./ClipRateControl";
+import { ClipExportSettings } from "./ClipExportSettings";
+import {
+  applyClipExportProgress,
+  claimClipJobs,
+  currentClipJobOwner,
+  finishClipExportSession,
+  releaseClipJobs,
+  runClipExportJobs,
+  startClipExportSession,
+  type ClipExportJob,
+  type ClipExportOutcome,
+} from "./clipExportRun";
+import { useClipExportSettings } from "./useClipExportSettings";
+import { clipPresetExtension } from "./clipExportFormats";
+
+export {
+  clipBitrateDefault,
+  clipExportOptions,
+  clipPresetExtension,
+  clipQualitySpec,
+  formatSupportsRateControl,
+} from "./clipExportFormats";
 
 const CLIP_INPUT_EXTENSIONS = ["mp4", "mkv", "mov", "webm", "avi"];
+const CHARACTER_SEARCH_EXPORTING =
+  "Character Search is exporting scenes right now. Start this again once that export finishes or is cancelled.";
 const clipInputAccept = extensionAccept(CLIP_INPUT_EXTENSIONS);
 // Only .umv is a project file. The drop zone lets it through only while
 // project sync is on; the video picker never offers it.
@@ -50,8 +74,6 @@ import type { AppConfig } from "../../types/app";
 import type {
   ClipAudioSettings,
   ClipBatchProgressContext,
-  ClipExportFormat,
-  ClipExportRateMode,
   ClipExtractionResult,
   ClipPreviewBatchResult,
   ClipPreviewItem,
@@ -60,7 +82,7 @@ import type {
   ClipScene,
   PlaybackPlan,
 } from "../../types/clip";
-import type { ConversionProgress, VideoControlSpec, VideoGpuStatus } from "../../types/conversion";
+import type { ConversionProgress, VideoGpuStatus } from "../../types/conversion";
 import { ClipCompatConvertModal } from "./ClipCompatConvertModal";
 import { RelinkMediaModal } from "./RelinkMediaModal";
 import {
@@ -76,7 +98,7 @@ import type {
   UMVProjectManifest,
 } from "../../types/project";
 import { ClipExportProgressModal } from "./ClipExportProgressModal";
-import type { ClipExportRow, ClipExportSession } from "./ClipExportProgressModal";
+import type { ClipExportSession } from "./ClipExportProgressModal";
 import { ClipPreviewScroller } from "./ClipPreviewScroller";
 import { ClipPreviewTile, offsetMarginWindow, sameTileProps } from "./ClipPreviewTile";
 import { gridPerfEnabled } from "../../dev/gridPerfSwitches";
@@ -118,7 +140,7 @@ type ClipSegment = NonNullable<ClipPreviewItem["segments"]>[number];
  * Flatten a list of clips into the ordered constituent-segment array the
  * backend merge/export commands consume.
  *
- * INVARIANTS (do not break — these keep the output byte-identical to the four
+ * INVARIANTS (do not break - these keep the output byte-identical to the four
  * inline flatMaps this replaced, on which export correctness depends):
  *  - ORDER IS PRESERVED VERBATIM. Segments come out in the exact order the
  *    input clips appear, and within a unified clip in its STORED segments-array
@@ -126,7 +148,7 @@ type ClipSegment = NonNullable<ClipPreviewItem["segments"]>[number];
  *  - A unified clip's already-built `segments` are flattened RECURSIVELY and
  *    passed through BY REFERENCE (never rebuilt), so their object shape stays
  *    exactly `{ source, start, end, index, fps }`. (Stored segments are always
- *    leaf objects, so the recursion bottoms out immediately — but recursing
+ *    leaf objects, so the recursion bottoms out immediately - but recursing
  *    keeps the helper correct if nested unified clips are ever passed in.)
  *  - A single (non-unified) clip emits exactly ONE leaf segment with property
  *    order `{ source, start, end, index, fps }`, identical to the prior inline
@@ -160,7 +182,7 @@ function buildSegmentsFromStored(segments: ClipSegment[]): ClipSegment[] {
 }
 
 /**
- * CONTIGUOUS-MERGE DETECTION (Step D) — the LOCKED definition, evaluated over a
+ * CONTIGUOUS-MERGE DETECTION (Step D) - the LOCKED definition, evaluated over a
  * unified clip's segments in their STORED ARRAY ORDER (never mergeOrder, which is
  * reset to [] right after a merge). A merge is contiguous when EVERY pair of
  * adjacent stored segments:
@@ -195,7 +217,7 @@ function isContiguousMerge(segments: ClipSegment[]): boolean {
  * file-relative seconds on the shared source. The opening edge reuses the SHARED
  * margin helper on the FIRST segment (so the scene-0 head exemption keeps a
  * merge that begins at the file head from losing its opening frames), and the
- * closing edge reuses it on the LAST segment. Inner seams are skipped entirely —
+ * closing edge reuses it on the LAST segment. Inner seams are skipped entirely -
  * the segments are adjacent in source time, so [firstStart, lastEnd] is exactly
  * the joined range. Caller must have verified isContiguousMerge first.
  */
@@ -218,7 +240,7 @@ function contiguousMergeWindow(
  * REPLACES the retired per-tile IntersectionObserver mount decision so the
  * live-<video> union can never exceed the EFFECTIVE cap (clamped to
  * MAX_GRID_VIDEO_PLAYERS_CEILING by the caller). Computed from scroll GEOMETRY
- * only — never from Virtuoso's inflated overscan range and never from
+ * only - never from Virtuoso's inflated overscan range and never from
  * offsetMetrics.activeCount (a feedback loop).
  *
  *  1. Eligible band = the visible rows EXTENDED by `marginRows` on each side (the
@@ -230,8 +252,8 @@ function contiguousMergeWindow(
  *     below the visible band. The incoming `cap` (the knob value, already
  *     ceiling-clamped by the caller) can only RAISE the cap above that floor to
  *     add pre-warm headroom; MAX_GRID_VIDEO_PLAYERS_CEILING still bounds the top.
- *  3. Grant in TWO phases: (a) every VISIBLE tile unconditionally — the floor
- *     guarantees they fit — then (b) fill the remaining budget with PRE-WARM
+ *  3. Grant in TWO phases: (a) every VISIBLE tile unconditionally - the floor
+ *     guarantees they fit - then (b) fill the remaining budget with PRE-WARM
  *     tiles, walking OUTWARD from the viewport-center row (nearest first) until
  *     the effective cap is reached. Granting visible tiles in their own phase
  *     (not via the center walk) is what prevents a nearer-to-center pre-warm tile
@@ -332,35 +354,6 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
   const [mergeMode, setMergeMode] = React.useState(false);
   const [mergeOrder, setMergeOrder] = React.useState<string[]>([]);
   const [selectedClipIds, setSelectedClipIds] = React.useState<Set<string>>(() => new Set());
-  const [exportFormat, setExportFormat] = React.useState<ClipExportFormat>("prores-lt");
-  const [smoothExport, setSmoothExport] = React.useState(false);
-  const [rateMode, setRateMode] = React.useState<ClipExportRateMode>("quality");
-  const [exportBitrate, setExportBitrate] = React.useState<Record<ClipExportFormat, number>>({
-    "gpu-intra": 60,
-    "h264-nvenc": 20,
-    "h264-10bit-nvenc": 20,
-    "av1-nvenc": 8,
-    "h264-cpu": 20,
-    "h264-10bit-cpu": 20,
-    "hevc-cpu": 12,
-    "prores-lt": 20,
-    "prores-hq": 20,
-    "lossless-cut": 20,
-    "smart-cut": 20,
-  });
-  const [exportQuality, setExportQuality] = React.useState<Record<ClipExportFormat, number>>({
-    "gpu-intra": 16,
-    "h264-nvenc": 18,
-    "h264-10bit-nvenc": 18,
-    "av1-nvenc": 24,
-    "h264-cpu": 18,
-    "h264-10bit-cpu": 18,
-    "hevc-cpu": 18,
-    "prores-lt": 0,
-    "prores-hq": 0,
-    "lossless-cut": 0,
-    "smart-cut": 0,
-  });
   const [visibleRowRange, setVisibleRowRange] = React.useState<{ startIndex: number; endIndex: number } | null>(null);
   // Held as state (not a ref) so useClipPlaybackWindow re-runs the moment
   // Virtuoso hands us the scroll element via scrollerRef.
@@ -371,6 +364,21 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
   const [isExtracting, setIsExtracting] = React.useState(false);
   const [serverStatus, setServerStatus] = React.useState<"cold" | "warming" | "ready">("cold");
   const [gpuStatus, setGpuStatus] = React.useState<VideoGpuStatus | null>(null);
+  // Export format, rate mode, bitrate, quality and motion smoothing (shared
+  // with Character Search, see useClipExportSettings).
+  const exportSettings = useClipExportSettings(clipMode, gpuStatus);
+  const {
+    exportFormat,
+    setExportFormat,
+    smoothExport,
+    rateMode,
+    setRateMode,
+    exportBitrate,
+    setExportBitrate,
+    exportQuality,
+    setExportQuality,
+    selectedExportOption,
+  } = exportSettings;
   const [compatModal, setCompatModal] = React.useState<{
     failedPath: string;
     failedIndex: number;
@@ -381,12 +389,12 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
   const [convertedSources, setConvertedSources] = React.useState<Record<string, string>>({});
   // Maps a RAW source path -> a converted proxy path used ONLY to feed the GPU
   // detector. The proxy is a lossy 8-bit transcode, so it must never reach
-  // preview or export — those always read the raw. Scene timecodes from the
+  // preview or export - those always read the raw. Scene timecodes from the
   // proxy align with the raw because the convert is a straight full transcode
   // (same fps/duration, no trimming). See clip_compat_convert in clips.rs.
   const [detectorProxies, setDetectorProxies] = React.useState<Record<string, string>>({});
   /* DEV TOOLS: featherweight offset-playback wiring. ALL gated behind the
-   * persisted `featherweight_previews` config flag — when off, none of the maps
+   * persisted `featherweight_previews` config flag - when off, none of the maps
    * below ever populate and the grid renders byte-for-byte as before.
    *  - playbackPlans:    sourcePath -> PlaybackPlan (probe once per distinct source).
    *  - sourceProxyPaths: sourcePath -> resolved proxy file path (proxy plans only).
@@ -418,7 +426,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
    * indefinite spinner. Cleared whenever the per-source maps reset. */
   const failedProxiesRef = React.useRef<Set<string>>(new Set());
   const activeProxyRequestsRef = React.useRef<Map<string, ActiveProxyRequest>>(new Map());
-  /* Sources whose proxy must be REBUILT (not cache-hit) on the next build —
+  /* Sources whose proxy must be REBUILT (not cache-hit) on the next build -
    * populated by "extract again" (force) so a stale/buggy proxy can't survive a
    * full re-extraction. Consumed (one-shot) when that source's proxy build fires. */
   const forceProxyRebuildRef = React.useRef<Set<string>>(new Set());
@@ -517,6 +525,13 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
     setDiscordJob("Extracting clips", isExtracting);
     return () => setDiscordJob("Extracting clips", false);
   }, [isExtracting]);
+  // Detection and export here share the backend's one clip process with
+  // Character Search's export, so that page waits while this one runs.
+  React.useEffect(() => {
+    if (isExtracting) claimClipJobs("scene-splitter");
+    else releaseClipJobs("scene-splitter");
+  }, [isExtracting]);
+  React.useEffect(() => () => releaseClipJobs("scene-splitter"), []);
   React.useEffect(() => {
     setDiscordJob("Converting clips", isConverting);
     return () => setDiscordJob("Converting clips", false);
@@ -611,7 +626,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
     } catch (configError) {
       console.error("Could not load clip extraction mode:", configError);
       // Keep featherweight previews on by default if the config read fails,
-      // matching SceneViewerModal — a transient failure shouldn't silently
+      // matching SceneViewerModal - a transient failure shouldn't silently
       // drop the grid back to the classic path.
       setFeatherweightPreviews(true);
       setClipPreviewSpeed(1);
@@ -668,32 +683,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
       // Otherwise route only compatibility-conversion ticks to the dedicated
       // channel. Proxy builds use their source-specific progress stream.
       if (exportProgressActiveRef.current && exportSessionRef.current?.phase === "running") {
-        const percent = typeof payload.percent === "number" ? payload.percent : 0;
-        const smoothingIndex = typeof payload.clipIndex === "number"
-          ? Math.max(0, payload.clipIndex - 1)
-          : null;
-        setExportSession((current) =>
-          current
-            ? {
-                ...current,
-                activeIndex: smoothingIndex ?? current.activeIndex,
-                activePercent: Math.max(0, Math.min(100, percent)),
-                activeFps: payload.fps ?? current.activeFps,
-                activeSpeed: payload.speed ?? current.activeSpeed,
-                activeMessage: payload.message || current.activeMessage,
-                rows: smoothingIndex == null
-                  ? current.rows
-                  : current.rows.map((row, index) => ({
-                    ...row,
-                    status: index < smoothingIndex || (index === smoothingIndex && percent >= 100)
-                      ? "done"
-                      : index === smoothingIndex
-                        ? "active"
-                        : "pending",
-                  })),
-              }
-            : current,
-        );
+        setExportSession((current) => applyClipExportProgress(current, payload));
         return;
       }
       if (!isConvertingRef.current) return;
@@ -905,8 +895,8 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
         const plan = playbackPlans[scene.source];
         const proxyPath = sourceProxyPaths[scene.source];
         if (proxyPath) {
-          // Play the 240p short-GOP proxy whenever it's built — even for "direct"
-          // sources — so ~20 concurrent decoders don't starve rVFC (seam bleed).
+          // Play the 240p short-GOP proxy whenever it's built - even for "direct"
+          // sources - so ~20 concurrent decoders don't starve rVFC (seam bleed).
           playbackSrc = convertFileSrc(proxyPath);
           playbackMode = "proxy";
         } else if (plan?.mode === "direct") {
@@ -953,7 +943,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
         const indices = constituentClips.map((c) => c.index + 1).join("+");
         const combinedId = `unified-${constituentClips.map((c) => c.id).join("_")}`;
 
-        // Stored segments (array order is verbatim; never sorted) — the single
+        // Stored segments (array order is verbatim; never sorted) - the single
         // source of truth for the contiguous-merge fast path below.
         const segments = buildSegments(constituentClips);
 
@@ -975,7 +965,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
           segments,
         };
 
-        /* STEP D — CONTIGUOUS MERGE FAST PATH. All gated on featherweightActive;
+        /* STEP D - CONTIGUOUS MERGE FAST PATH. All gated on featherweightActive;
          * flag-off the object above is returned byte-for-byte unchanged.
          *
          * When the merge is contiguous (all segments same source, adjacent in
@@ -986,7 +976,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
          * margined start (head exemption applies) and previewEnd = last segment's
          * margined end. The synthetic summary sourceStart/sourceEnd stay as-is.
          *
-         * NON-contiguous merges get NO playbackSrc this stage — they keep their
+         * NON-contiguous merges get NO playbackSrc this stage - they keep their
          * current poster / first-scene behavior; the segmented playlist arrives
          * in a later stage. */
         if (featherweightActive) {
@@ -1016,7 +1006,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
             unified.previewStart = mergeWindow.previewStart;
             unified.previewEnd = mergeWindow.previewEnd;
           } else {
-            /* STEP A — NON-CONTIGUOUS MERGE PLAYBACK. The segments jump around
+            /* STEP A - NON-CONTIGUOUS MERGE PLAYBACK. The segments jump around
              * the SAME source (single-source rule), so there's no single joined
              * window; instead the segmented playlist seeks between per-segment
              * windows on ONE shared proxy/direct source.
@@ -1365,48 +1355,6 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
       })
       .catch(() => {});
   }, [projectSyncEnabled, handleImportProject]);
-  const exportOptions = React.useMemo(
-    () => clipExportOptions(clipMode, gpuStatus),
-    [clipMode, gpuStatus],
-  );
-
-  const dropdownOptions = React.useMemo(() => {
-    return exportOptions.map((opt) => ({
-      value: opt.value,
-      label: opt.label,
-      disabled: opt.disabled,
-      description: opt.description ?? opt.reason,
-    }));
-  }, [exportOptions]);
-  const selectedExportOption = exportOptions.find((option) => option.value === exportFormat);
-  const qualitySpec = React.useMemo(() => clipQualitySpec(exportFormat), [exportFormat]);
-  const supportsRateControl = formatSupportsRateControl(exportFormat);
-
-  React.useEffect(() => {
-    if (!supportsRateControl) {
-      setRateMode("quality");
-    }
-  }, [supportsRateControl]);
-
-  React.useEffect(() => {
-    if (!qualitySpec) return;
-    setExportQuality((current) => {
-      const existing = current[exportFormat];
-      if (existing != null && existing >= qualitySpec.min && existing <= qualitySpec.max) {
-        return current;
-      }
-      return { ...current, [exportFormat]: qualitySpec.defaultValue };
-    });
-  }, [exportFormat, qualitySpec]);
-
-  React.useEffect(() => {
-    const current = clipExportOptions(clipMode, gpuStatus);
-    const active = current.find((option) => option.value === exportFormat);
-    if (!active || active.disabled) {
-      setExportFormat(current.find((option) => !option.disabled)?.value ?? "prores-lt");
-    }
-  }, [clipMode, exportFormat, gpuStatus]);
-
   const clipRows = React.useMemo<ClipPreviewItem[][]>(() => {
     if (!hasClips) return [];
     const rows: ClipPreviewItem[][] = [];
@@ -1418,7 +1366,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
 
   // Ordered clip ids for the selected-clip scrollbar markers. Kept as its own
   // memo so the marker computation doesn't re-run on every unrelated clip-object
-  // change (preview state ticks) — only when the id list itself changes.
+  // change (preview state ticks) - only when the id list itself changes.
   const displayedClipIds = React.useMemo(
     () => displayedClips.map((clip) => clip.id),
     [displayedClips],
@@ -1672,7 +1620,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
    * re-render -> new identity -> infinite loop ("Maximum update depth exceeded";
    * the components object compounds it by remounting the scroller). Memoizing pins
    * the identities and breaks the cycle. Real Virtuoso only runs in the live app,
-   * not jsdom, so this never surfaces in tests — verify the fix live. */
+   * not jsdom, so this never surfaces in tests - verify the fix live. */
   const virtuosoStyle = React.useMemo(
     () => ({ "--clip-cols": gridCols }) as React.CSSProperties,
     [gridCols],
@@ -1759,7 +1707,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
    * proxy paths so both re-run at the new height: the plan re-probes (a source can
    * flip direct<->proxy when the cap crosses its height) and the proxy rebuilds at
    * the new resolution (the Rust cache key folds in the height, so distinct heights
-   * are separate proxies — the old one stays on disk and is reused if reverted). */
+   * are separate proxies - the old one stays on disk and is reused if reverted). */
   const prevScenePreviewHeightRef = React.useRef(scenePreviewHeight);
   React.useEffect(() => {
     if (prevScenePreviewHeightRef.current === scenePreviewHeight) return;
@@ -1979,6 +1927,10 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
   async function startExtraction(overrideVideos?: string[], options?: { force?: boolean; proxies?: Record<string, string> }) {
     const videos = overrideVideos ?? selectedVideos;
     if (videos.length === 0 || isExtracting) return;
+    if (currentClipJobOwner() === "character-search") {
+      setError(CHARACTER_SEARCH_EXPORTING);
+      return;
+    }
     const force = options?.force ?? false;
     const proxies = options?.proxies ?? detectorProxies;
     const runGeneration = beginClipRunProgress();
@@ -2096,7 +2048,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
         });
         const raw = await invoke<string>("clip_extract", { inputPath, mode: clipMode, force });
         if (!isCurrentRun()) return;
-        // Strict type check rather than substring — the cached "done" payload
+        // Strict type check rather than substring - the cached "done" payload
         // returned for a cache hit is the same shape as a real done event and
         // could theoretically contain the literal string in a path, scene
         // label, or error field. Substring matching would route those to the
@@ -2244,16 +2196,6 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
     [selectedVideos, convertedSources],
   );
 
-  function selectClip(clipId: string) {
-    setSelectedClipIds((current) => {
-      if (current.has(clipId)) return current;
-      const next = new Set(current);
-      next.add(clipId);
-      return next;
-    });
-    lastSelectedIdRef.current = clipId;
-  }
-
   function toggleClipSelection(clipId: string) {
     setSelectedClipIds((current) => {
       const next = new Set(current);
@@ -2265,24 +2207,6 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
       return next;
     });
     lastSelectedIdRef.current = clipId;
-  }
-
-  function selectRange(fromId: string, toId: string, addToExisting = false) {
-    const fromIndex = displayedClips.findIndex((c) => c.id === fromId);
-    const toIndex = displayedClips.findIndex((c) => c.id === toId);
-    if (fromIndex === -1 || toIndex === -1) return;
-
-    const start = Math.min(fromIndex, toIndex);
-    const end = Math.max(fromIndex, toIndex);
-
-    setSelectedClipIds((current) => {
-      const next = addToExisting ? new Set(current) : new Set<string>();
-      for (let i = start; i <= end; i++) {
-        next.add(displayedClips[i].id);
-      }
-      return next;
-    });
-    lastSelectedIdRef.current = toId;
   }
 
   function jumpToSelection(direction: "next" | "prev") {
@@ -2351,23 +2275,17 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
       return;
     }
 
-    // Ctrl+Shift+click: add range to existing selection (falls back to plain select if no anchor)
-    if (modifiers.ctrl && modifiers.shift) {
-      if (lastSelectedIdRef.current) selectRange(lastSelectedIdRef.current, clip.id, true);
-      else selectClip(clip.id);
-      return;
-    }
-
-    // Ctrl+click: toggle selection
-    if (modifiers.ctrl) {
-      toggleClipSelection(clip.id);
-      return;
-    }
-
-    // Shift+click: range selection (replaces). Anchor missing -> seed it with this tile.
-    if (modifiers.shift) {
-      if (lastSelectedIdRef.current) selectRange(lastSelectedIdRef.current, clip.id, false);
-      else selectClip(clip.id);
+    // Ctrl / Shift / Ctrl+Shift clicks select (shared rules, lib/gridSelection,
+    // also used by Character Search). A plain click falls through and opens the scene.
+    const selection = applySelectionClick(
+      { selected: selectedClipIds, anchor: lastSelectedIdRef.current },
+      displayedClips.map((item) => item.id),
+      clip.id,
+      modifiers,
+    );
+    if (selection) {
+      setSelectedClipIds(selection.selected);
+      lastSelectedIdRef.current = selection.anchor;
       return;
     }
 
@@ -2494,7 +2412,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
 
   /* Snapshot live on-screen rects (+ thumbnail src) for the given display clip
    * ids, scoped to the grid scroller. Tiles scrolled out of Virtuoso's overscan
-   * band aren't mounted and are silently skipped — the caller no-ops the merge
+   * band aren't mounted and are silently skipped - the caller no-ops the merge
    * animation when fewer than 2 are found, so it degrades cleanly. */
   function captureMergeGhostRects(ids: string[]): MergeGhost[] {
     const root = scrollerEl;
@@ -2561,7 +2479,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
     // Snapshot where the selected tiles sit RIGHT NOW (before the layout
     // collapses and their DOM recycles) so we can fly ghost copies into the new
     // card. Query by the rendered display ids (mergeOrder), not the underlying
-    // ids — an already-unified selected card renders under its `unified-...` id.
+    // ids - an already-unified selected card renders under its `unified-...` id.
     const combinedId = `unified-${selectedUnderlyingIds.join("_")}`;
     const ghostRects = captureMergeGhostRects(mergeOrder);
 
@@ -2569,7 +2487,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
     setMergeOrder([]);
     setMergeMode(false);
 
-    // Spring the freshly-formed card in, and — if we measured ≥2 source tiles —
+    // Spring the freshly-formed card in, and - if we measured ≥2 source tiles -
     // converge their ghosts into the tiles' shared centre. Both clear on one timer.
     setJustMergedId(combinedId);
     if (ghostRects.length >= 2) {
@@ -2664,7 +2582,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
       if (!candidate) return prev;
 
       // The FIRST pick sets the allowed source. Subsequent picks from a
-      // different source are rejected (no-op) — cross-episode / cross-source
+      // different source are rejected (no-op) - cross-episode / cross-source
       // merges are forbidden. The merge corner-select renders disabled for
       // those tiles, but guard here too so every add path is covered.
       const allowedSource = prev
@@ -2705,7 +2623,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
   }, [mergeOrder]);
 
   // The source the in-progress merge is locked to: set by the first pick,
-  // null while the merge selection is empty. Single-source merges only — clips
+  // null while the merge selection is empty. Single-source merges only - clips
   // from any other source can't join, so the grid disables their corner-select.
   const mergeLockedSource = React.useMemo<string | null>(() => {
     for (const id of mergeOrder) {
@@ -2718,6 +2636,10 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
 
   async function startExport() {
     if (selectedClipIds.size === 0 || isExtracting) return;
+    if (currentClipJobOwner() === "character-search") {
+      setError(CHARACTER_SEARCH_EXPORTING);
+      return;
+    }
     if (selectedExportOption?.disabled) {
       setError(selectedExportOption.reason ?? "This export format is not available on the current hardware/mode.");
       return;
@@ -2735,229 +2657,43 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
     const selectedClips = displayedClips.filter((clip) => selectedClipIds.has(clip.id));
     if (selectedClips.length === 0) return;
 
-    const rows: ClipExportRow[] = selectedClips.map((clip) => ({
-      id: clip.id,
-      label: clip.label,
-      range: clip.range,
-      status: "pending",
-    }));
+    // The export run itself (backend calls, per-row status, motion smoothing)
+    // is shared with Character Search: clipExportRun.ts.
+    const jobs: ClipExportJob[] = selectedClips.map((clip) => {
+      const row = { id: clip.id, label: clip.label, range: clip.range };
+      return clip.isUnified && clip.segments
+        ? { row, kind: "merged", segments: clip.segments }
+        : { row, kind: "single", source: clip.path, start: clip.sourceStart, end: clip.sourceEnd, fps: clip.fps };
+    });
 
     setError(null);
     setIsExtracting(true);
     exportProgressActiveRef.current = true;
     setExportMinimized(false);
-    setExportSession({
-      mode: "single",
-      rows,
-      activeIndex: 0,
-      activePercent: 0,
-      activeFps: null,
-      activeSpeed: null,
-      activeMessage: null,
-      phase: "running",
-      outputDir: outDir,
-    });
+    setExportSession(startClipExportSession("single", jobs, outDir));
 
-    let cancelled = false;
-    let failed = false;
-    let firstError: string | null = null;
-    const exportedPaths: string[] = [];
-    const supportsRc = formatSupportsRateControl(exportFormat);
-    const rateModeArg = supportsRc ? rateMode : null;
-    const bitrateMbps = supportsRc && rateMode !== "quality"
-      ? (exportBitrate[exportFormat] ?? clipBitrateDefault(exportFormat))
-      : null;
-    const qualityValue = qualitySpec && rateMode === "quality"
-      ? exportQuality[exportFormat]
-      : null;
-
+    let outcome: ClipExportOutcome = { cancelled: false, failed: false, firstError: null };
     try {
-      for (let index = 0; index < selectedClips.length; index += 1) {
-        if (clipCancellingRef.current) {
-          cancelled = true;
-          break;
-        }
-        const clip = selectedClips[index];
-        setExportSession((current) =>
-          current
-            ? {
-                ...current,
-                activeIndex: index,
-                activePercent: 0,
-                activeFps: null,
-                activeSpeed: null,
-                activeMessage: null,
-                rows: current.rows.map((row, rowIdx) =>
-                  rowIdx === index ? { ...row, status: "active" } : row,
-                ),
-              }
-            : current,
-        );
-
-        try {
-          if (clip.isUnified && clip.segments) {
-            const raw = await invoke<string>("clip_export_merged", {
-              clips: clip.segments,
-              outputDir: outDir,
-              preset: exportFormat,
-              qualityValue,
-              rateMode: rateModeArg,
-              bitrateMbps,
-            });
-            const payload = parseBridgePayload<{ output?: string }>(raw);
-            if (payload.output) exportedPaths.push(payload.output);
-          } else {
-            const raw = await invoke<string>("clip_export", {
-              clips: [
-                {
-                  source: clip.path,
-                  start: clip.sourceStart,
-                  end: clip.sourceEnd,
-                  index,
-                  fps: clip.fps,
-                },
-              ],
-            outputDir: outDir,
-            preset: exportFormat,
-            qualityValue,
-            rateMode: rateModeArg,
-            bitrateMbps,
-          });
-            const payload = parseBridgePayload<{ output?: string; outputs?: string[] }>(raw);
-            if (payload.outputs?.length) {
-              exportedPaths.push(...payload.outputs);
-            } else if (payload.output) {
-              exportedPaths.push(payload.output);
-            }
-          }
-          setExportSession((current) =>
-            current
-              ? {
-                  ...current,
-                  activePercent: 100,
-                  rows: current.rows.map((row, rowIdx) =>
-                    rowIdx === index ? { ...row, status: "done" } : row,
-                  ),
-                }
-              : current,
-          );
-        } catch (e) {
-          if (clipCancellingRef.current) {
-            cancelled = true;
-            setExportSession((current) =>
-              current
-                ? {
-                    ...current,
-                    rows: current.rows.map((row, rowIdx) =>
-                      rowIdx === index ? { ...row, status: "cancelled" } : row,
-                    ),
-                  }
-                : current,
-            );
-            break;
-          }
-          failed = true;
-          const errorText = readBridgeError(e);
-          if (!firstError) firstError = errorText;
-          setExportSession((current) =>
-            current
-              ? {
-                  ...current,
-                  rows: current.rows.map((row, rowIdx) =>
-                    rowIdx === index
-                      ? { ...row, status: "error", errorMessage: errorText }
-                      : row,
-                  ),
-                }
-              : current,
-          );
-        }
-      }
-      if (!cancelled && !failed && smoothExport) {
-        if (exportedPaths.length !== selectedClips.length) {
-          throw new Error("The app could not identify every exported clip for motion smoothing.");
-        }
-        setExportSession((current) =>
-          current
-            ? {
-                ...current,
-                activeIndex: 0,
-                activePercent: 0,
-                activeFps: null,
-                activeSpeed: null,
-                activeMessage: "Preparing one motion-smoothing batch",
-                rows: current.rows.map((row) => ({ ...row, status: "pending" })),
-              }
-            : current,
-        );
-        await invoke<string>("interpolate_exported_clips", {
-          paths: exportedPaths,
-          factor: 2,
-          model: "rife4.25",
-          gpu: clipMode === "gpu",
-          half: clipMode === "gpu",
-          rateMode: rateModeArg ?? "quality",
-          quality: qualityValue ?? 18,
-          bitrateMbps: bitrateMbps ?? 20,
-        });
-        setExportSession((current) =>
-          current
-            ? {
-                ...current,
-                activePercent: 100,
-                rows: current.rows.map((row) => ({ ...row, status: "done" })),
-              }
-            : current,
-        );
-      }
-    } catch (e) {
-      const errorText = readBridgeError(e);
-      if (clipCancellingRef.current) {
-        cancelled = true;
-      } else {
-        failed = true;
-        firstError = errorText;
-        setExportSession((current) =>
-          current
-            ? {
-                ...current,
-                rows: current.rows.map((row, index) =>
-                  index === current.activeIndex
-                    ? { ...row, status: "error", errorMessage: errorText }
-                    : row,
-                ),
-              }
-            : current,
-        );
-      }
+      outcome = await runClipExportJobs({
+        jobs,
+        outputDir: outDir,
+        encode: exportSettings.encode(),
+        smooth: smoothExport,
+        clipMode,
+        isCancelling: () => clipCancellingRef.current,
+        update: setExportSession,
+      });
     } finally {
       // Shared conversion-progress events belong to an export only while its
       // work is actually running. Keep a completed session for the dialog, but
       // release the shared stream before publishing the terminal phase.
       exportProgressActiveRef.current = false;
-      const finalPhase = cancelled
-        ? "cancelled"
-        : failed
-          ? "error"
-          : "complete";
-      setExportSession((current) =>
-        current
-          ? {
-              ...current,
-              phase: finalPhase,
-              rows: current.rows.map((row) =>
-                row.status === "pending"
-                  ? { ...row, status: cancelled ? "cancelled" : row.status }
-                  : row,
-              ),
-            }
-          : current,
-      );
-      if (!cancelled && !failed) {
+      setExportSession((current) => finishClipExportSession(current, outcome));
+      if (!outcome.cancelled && !outcome.failed) {
         setSelectedClipIds(new Set());
       }
-      if (failed && firstError) {
-        setError(firstError);
+      if (outcome.failed && outcome.firstError) {
+        setError(outcome.firstError);
       }
       clipCancellingRef.current = false;
       setIsExtracting(false);
@@ -3156,73 +2892,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
             </div>
           </div>
 
-          <div className="clip-cols-control">
-            <div className="clip-cols-label">
-              <span>Export Format</span>
-            </div>
-            <Dropdown<ClipExportFormat>
-              value={exportFormat}
-              onChange={(next) => {
-                setExportFormat(next);
-                if (next !== "h264-nvenc" && next !== "h264-cpu") {
-                  setSmoothExport(false);
-                }
-              }}
-              options={dropdownOptions}
-              className="clip-export-format-dropdown"
-            />
-            {selectedExportOption?.reason && <small className="stream-warning">{selectedExportOption.reason}</small>}
-            {supportsRateControl && (
-              <ClipRateControl
-                mode={rateMode}
-                bitrateMbps={exportBitrate[exportFormat] ?? clipBitrateDefault(exportFormat)}
-                disabled={isExtracting}
-                onModeChange={setRateMode}
-                onBitrateChange={(bitrateMbps) => {
-                  setExportBitrate((current) => ({
-                    ...current,
-                    [exportFormat]: bitrateMbps,
-                  }));
-                }}
-              />
-            )}
-            {qualitySpec && rateMode === "quality" && (
-              <VideoOutputControl
-                spec={qualitySpec}
-                value={exportQuality[exportFormat] ?? qualitySpec.defaultValue}
-                disabled={isExtracting}
-                onChange={(value) => {
-                  const clamped = clampNumber(value, qualitySpec.min, qualitySpec.max);
-                  setExportQuality((current) => ({ ...current, [exportFormat]: clamped }));
-                }}
-              />
-            )}
-            <label className={`clip-smoothing-toggle ${smoothExport ? "is-active" : ""}`}>
-              <span className="clip-smoothing-check">
-                <input
-                  type="checkbox"
-                  checked={smoothExport}
-                  disabled={isExtracting}
-                  onChange={(event) => {
-                    const checked = event.currentTarget.checked;
-                    setSmoothExport(checked);
-                    if (checked && exportFormat !== "h264-nvenc" && exportFormat !== "h264-cpu") {
-                      setExportFormat(
-                        clipMode === "gpu" && gpuStatus?.hasH264Nvenc
-                          ? "h264-nvenc"
-                          : "h264-cpu",
-                      );
-                    }
-                  }}
-                />
-                <Zap size={13} strokeWidth={2.4} />
-              </span>
-              <span>
-                <strong>Smooth motion · 2× FPS</strong>
-                <small>Uses H.264, then runs one RIFE batch after every clip exports.</small>
-              </span>
-            </label>
-          </div>
+          <ClipExportSettings settings={exportSettings} disabled={isExtracting} />
 
           {!mergeMode && (
             <>
@@ -3267,7 +2937,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
               title={
                 mergeOrder.length < 2
                   ? "Select at least 2 clips to merge"
-                  : "Merge the selected clips into one — preview it by clicking the card, export it with Export"
+                  : "Merge the selected clips into one. Preview it by clicking the card, export it with Export"
               }
             >
               <Film size={17} strokeWidth={2.1} />
@@ -3374,18 +3044,18 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
                     mergeLockedSource != null &&
                     !mergePositions.has(clip.id) &&
                     clipSourceKey(clip) !== mergeLockedSource;
-                  /* STEP D — GRACEFUL POSTER signal. For a featherweight tile with
+                  /* STEP D - GRACEFUL POSTER signal. For a featherweight tile with
                    * no resolved playbackSrc, distinguish a build that is GENUINELY
                    * expected (spinner) from a source that simply has no playable
-                   * form yet (static poster — no indefinite spinner).
+                   * form yet (static poster - no indefinite spinner).
                    *
                    * A source is PENDING iff EITHER:
                    *  - its PlaybackPlan probe hasn't returned yet (still in flight /
                    *    not recorded), OR
                    *  - the plan resolved as PROXY mode and the proxy is genuinely
                    *    expected: no proxy path yet AND the build has not FAILED.
-                   *    (The build being actively running / queued — proxyInFlightRef
-                   *    or a live proxy-progress tick — also keeps it pending, but a
+                   *    (The build being actively running / queued - proxyInFlightRef
+                   *    or a live proxy-progress tick - also keeps it pending, but a
                    *    FAILED build, which drops its progress entry and is recorded
                    *    in failedProxySources state/ref, no longer counts.)
                    *
@@ -3491,7 +3161,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
         {/* Selected-clip markers on the scrollbar: one tick per row that holds a
             selection, positioned where that row sits in the full list. Clicking a
             tick jumps that clip into view. The container is pointer-transparent so
-            it never steals a scrollbar-thumb grab — only the ticks are clickable. */}
+            it never steals a scrollbar-thumb grab - only the ticks are clickable. */}
         {hasClips && selectionMarkers.length > 0 && (
           <div className="clip-scroll-markers" role="group" aria-label="Selected clip markers">
             {selectionMarkers.map((marker) => (
@@ -3649,7 +3319,7 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
 // hang in native C++ without raising, so the backend routes those files to a
 // software decode -> TransNetV2 (still "gpu" mode) path instead of touching
 // nelux/NVDEC. This set is now used only to log a "software decode will be
-// used" heads-up before extraction — it no longer blocks the GPU path or pops
+// used" heads-up before extraction - it no longer blocks the GPU path or pops
 // the convert modal. Keep in sync with GPU_DECODABLE_CODECS / cuvid_decoder()
 // in backend/clip_cli.py.
 const GPU_SUPPORTED_CODECS = new Set(["h264", "hevc", "av1"]);
@@ -3717,38 +3387,6 @@ function mapClipBatchProgress(progress: ClipProgress, context: ClipBatchProgress
   };
 }
 
-// Short, stable per-episode tag for multi-episode runs. The full source
-// filename is REDUNDANT noise on a tile (it's identical for every clip of
-// the same episode); a compact tag is all the user needs to tell which
-// episode a clip came from. CONSERVATIVE on purpose: a wrong tag is worse
-// than no tag, so resolution/codec/year digits must NEVER be read as an
-// episode number — anything ambiguous falls back to the full stem (today's
-// behavior), so multi-episode never loses distinction.
-function episodeTag(sourcePath: string): string {
-  const stem = fileStem(sourcePath);
-  // PRIMARY: SxxExx (S01E01, s1e1, S1E01) -> normalized "S01E01" (2-digit,
-  // uppercase, zero-padded). Optional whitespace between season and episode.
-  const se = stem.match(/\bS(\d{1,2})\s*E(\d{1,3})\b/i);
-  if (se) {
-    return `S${se[1].padStart(2, "0")}E${se[2].padStart(2, "0")}`;
-  }
-  // SECONDARY: explicit "Episode N" / "Ep N" / "Ep07" word token -> "E07".
-  const ep = stem.match(/\b(?:episode|ep)\s*[._-]?\s*(\d{1,3})\b/i);
-  if (ep) {
-    return `E${ep[1].padStart(2, "0")}`;
-  }
-  // SECONDARY: well-anchored fansub dash-episode " - 07 " / " - 07(" /
-  // " - 07[" / end-of-stem " - 07". Requires the space-hyphen-space prefix so
-  // bare numbers (1080, 720, x265, 2019, CRC hashes) can't match.
-  const dash = stem.match(/\s-\s(\d{1,3})(?=\s|\(|\[|$)/);
-  if (dash) {
-    return `E${dash[1].padStart(2, "0")}`;
-  }
-  // FALLBACK: nothing recognizable -> full stem (worst case shows the long
-  // name, i.e. today's behavior; better than a wrong/empty tag).
-  return stem;
-}
-
 function combineClipResults(results: ClipExtractionResult[], mode: "cpu" | "gpu"): ClipExtractionResult {
   const scenes: ClipScene[] = [];
   let sceneOffset = 0;
@@ -3784,267 +3422,10 @@ function combineClipResults(results: ClipExtractionResult[], mode: "cpu" | "gpu"
   };
 }
 
-type ClipExportOption = {
-  value: ClipExportFormat;
-  label: string;
-  disabled: boolean;
-  // Shown as a warning under the dropdown when the option is selected
-  // (typically the "why is this disabled" message).
-  reason?: string;
-  // Always-on dropdown description line for the option.
-  description?: string;
-};
-
-// Containers whose contents are already legal in an mp4, so smart cut can copy
-// them straight back into one. Mirrors is_mp4_family() in clips.rs.
-const MP4_FAMILY_EXTENSIONS = ["mp4", "m4v", "mov"];
-
-function isMp4FamilySource(sourcePath: string): boolean {
-  const ext = sourcePath.split(/[\\/]/).pop()?.split(".").pop()?.toLowerCase() ?? "";
-  return MP4_FAMILY_EXTENSIONS.includes(ext);
-}
-
-// Mirrors preset_extension_for() in src-tauri/src/clips.rs. Used for UI labels
-// so the displayed filename matches the file the backend writes. Smart cut is
-// the one preset that varies by source: it keeps an mp4 source in mp4 and falls
-// back to mkv for everything else. The rule reads the source's NAME, never its
-// contents, precisely so the label can be worked out here without a probe.
-export function clipPresetExtension(
-  format: ClipExportFormat,
-  sourcePaths: string[] = [],
-): string {
-  switch (format) {
-    case "prores-lt":
-    case "prores-hq":
-    case "gpu-intra":
-      return "mov";
-    case "h264-cpu":
-    case "h264-10bit-cpu":
-    case "hevc-cpu":
-    case "h264-nvenc":
-    case "h264-10bit-nvenc":
-    case "av1-nvenc":
-      return "mp4";
-    case "smart-cut":
-      return sourcePaths.length > 0 && sourcePaths.every(isMp4FamilySource) ? "mp4" : "mkv";
-    case "lossless-cut":
-      return "mkv";
-    default:
-      return "mov";
-  }
-}
-
-export function clipQualitySpec(format: ClipExportFormat): VideoControlSpec | null {
-  switch (format) {
-    case "gpu-intra":
-      return {
-        label: "Constant quality",
-        valueLabel: "QP",
-        help: "Lower values keep more detail and create larger files.",
-        min: 10,
-        max: 28,
-        step: 1,
-        defaultValue: 16,
-        suffix: "",
-      };
-    case "h264-nvenc":
-      return {
-        label: "Constant quality",
-        valueLabel: "CQ",
-        help: "Lower values keep more detail and create larger files.",
-        min: 14,
-        max: 28,
-        step: 1,
-        defaultValue: 18,
-        suffix: "",
-      };
-    case "h264-10bit-nvenc":
-      return {
-        label: "10-bit quality",
-        valueLabel: "QP",
-        help: "0 keeps maximum detail with no bitrate cap. Higher values create smaller files.",
-        min: 0,
-        max: 28,
-        step: 1,
-        defaultValue: 18,
-        suffix: "",
-      };
-    case "av1-nvenc":
-      return {
-        label: "Constant quality",
-        valueLabel: "CQ",
-        help: "Lower values keep more detail and create larger files.",
-        min: 18,
-        max: 34,
-        step: 1,
-        defaultValue: 24,
-        suffix: "",
-      };
-    case "h264-cpu":
-      return {
-        label: "Constant rate factor",
-        valueLabel: "CRF",
-        help: "Lower values keep more detail and create larger files.",
-        min: 14,
-        max: 28,
-        step: 1,
-        defaultValue: 18,
-        suffix: "",
-      };
-    case "h264-10bit-cpu":
-      return {
-        label: "10-bit quality",
-        valueLabel: "CRF",
-        help: "0 keeps maximum detail with no bitrate cap. Higher values create smaller files.",
-        min: 0,
-        max: 28,
-        step: 1,
-        defaultValue: 18,
-        suffix: "",
-      };
-    case "hevc-cpu":
-      return {
-        label: "Constant rate factor",
-        valueLabel: "CRF",
-        help: "Lower values keep more detail and create larger files.",
-        min: 14,
-        max: 28,
-        step: 1,
-        defaultValue: 18,
-        suffix: "",
-      };
-    case "prores-lt":
-    case "prores-hq":
-    case "lossless-cut":
-    case "smart-cut":
-    default:
-      return null;
-  }
-}
-
-export function formatSupportsRateControl(format: ClipExportFormat): boolean {
-  switch (format) {
-    case "prores-lt":
-    case "prores-hq":
-    case "lossless-cut":
-    case "smart-cut":
-      return false;
-    default:
-      return true;
-  }
-}
-
-export function clipBitrateDefault(format: ClipExportFormat): number {
-  switch (format) {
-    case "gpu-intra":
-      return 60;
-    case "hevc-cpu":
-      return 12;
-    case "av1-nvenc":
-      return 8;
-    default:
-      return 20;
-  }
-}
-
-export function clipExportOptions(mode: "cpu" | "gpu", gpuStatus: VideoGpuStatus | null): ClipExportOption[] {
-  const cpuModeReason = "GPU export presets are hidden in CPU clip mode. Switch clip extraction to GPU mode to use NVENC presets.";
-  const gpuIntraReady = Boolean(gpuStatus?.hasHevcNvenc);
-  const statusMessage = gpuStatus?.message ?? "Checking GPU export support...";
-  const h264NvencReady = Boolean(gpuStatus?.hasH264Nvenc);
-  const av1NvencReady = Boolean(gpuStatus?.hasAv1Nvenc);
-  const gpuMode = mode === "gpu";
-
-  return [
-    {
-      value: "lossless-cut",
-      label: "Lossless cut (no re-encode)",
-      disabled: false,
-      description: "Bit-exact stream copy of the original, fastest. Snaps to the nearest keyframe (not frame-accurate). Saved as MKV.",
-    },
-    {
-      value: "smart-cut",
-      label: "Smart cut (frame-accurate, no quality loss)",
-      disabled: false,
-      description: "Re-encodes only the first and last few frames so the clip starts and ends on the exact frames, and copies the rest untouched like Lossless cut. H.264/HEVC sources only. Keeps the source's format: MP4 in, MP4 out; everything else saves as MKV.",
-    },
-    {
-      value: "prores-lt",
-      label: "ProRes LT MOV",
-      disabled: false,
-      description: "Editing-friendly 10-bit intermediate, larger files. Re-encoded from the original.",
-    },
-    {
-      value: "prores-hq",
-      label: "ProRes HQ MOV",
-      disabled: false,
-      description: "Highest-quality 10-bit intermediate for NLEs, largest files. Re-encoded from the original.",
-    },
-    {
-      value: "h264-cpu",
-      label: "H.264 CPU MP4",
-      disabled: false,
-      description: "Widely compatible delivery codec (libx264). Lower CRF = higher quality.",
-    },
-    {
-      value: "h264-10bit-cpu",
-      label: "H.264 10-bit CPU MP4",
-      disabled: false,
-      description: "High 10 H.264 via CPU. Quality reaches 0 with no bitrate cap.",
-    },
-    {
-      value: "hevc-cpu",
-      label: "HEVC CPU MP4",
-      disabled: false,
-      description: "Smaller files than H.264 at equal quality (libx265). Lower CRF = higher quality.",
-    },
-    {
-      value: "gpu-intra",
-      label: "GPU Intra MOV",
-      disabled: !gpuMode || !gpuIntraReady,
-      reason: !gpuMode ? cpuModeReason : gpuIntraReady ? undefined : statusMessage,
-      description: "All-intra HEVC 10-bit via NVENC, edit-friendly and fast on RTX.",
-    },
-    {
-      value: "h264-nvenc",
-      label: "H.264 NVENC MP4",
-      disabled: !gpuMode || !h264NvencReady,
-      reason: !gpuMode ? cpuModeReason : h264NvencReady ? undefined : "Bundled FFmpeg does not expose h264_nvenc on this machine.",
-      description: "Fast GPU H.264 delivery encode. Lower CQ = higher quality.",
-    },
-    {
-      value: "h264-10bit-nvenc",
-      label: "H.264 10-bit NVENC MP4",
-      disabled: !gpuMode || !h264NvencReady,
-      reason: !gpuMode ? cpuModeReason : h264NvencReady ? undefined : "Bundled FFmpeg does not expose h264_nvenc on this machine.",
-      description: "High 10 H.264 on supported RTX GPUs; automatically retries on CPU if needed.",
-    },
-    {
-      value: "av1-nvenc",
-      label: "AV1 NVENC MP4",
-      disabled: !gpuMode || !av1NvencReady,
-      reason: !gpuMode ? cpuModeReason : av1NvencReady ? undefined : "Bundled FFmpeg does not expose av1_nvenc on this machine.",
-      description: "Fast GPU AV1 delivery encode, smallest files. Lower CQ = higher quality.",
-    },
-  ];
-}
-
-function previewClipRange(start: number, end: number, fps: number, index: number): { start: number; end: number } {
-  const duration = Math.max(0, end - start);
-  if (duration <= 0.2) return { start, end };
-
-  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 24;
-  const startFramePad = Math.min(0.16, Math.max(0.08, 3 / safeFps));
-  const endFramePad = Math.min(0.22, Math.max(0.12, 5 / safeFps));
-  const maxTotalPad = Math.max(0, duration - 0.2);
-  const startPad = index === 0 || start <= 0 ? 0 : Math.min(startFramePad, maxTotalPad / 2);
-  const endPad = Math.min(endFramePad, maxTotalPad - startPad);
-
-  return {
-    start: start + startPad,
-    end: end - endPad,
-  };
-}
+// The export format helpers (clipPresetExtension, clipQualitySpec,
+// formatSupportsRateControl, clipBitrateDefault, clipExportOptions) live in
+// clipExportFormats.ts, shared with Character Search, and are re-exported at
+// the top of this file.
 
 
 

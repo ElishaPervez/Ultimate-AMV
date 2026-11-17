@@ -139,7 +139,17 @@ pub(crate) async fn audio_setup(
         return Err("Setup mode must be cpu or gpu".to_string());
     }
     stop_clip_processes_for_dependency_setup(&window).await;
-    ensure_fast_installer(&app, &window).await;
+    // Character Search's jobs run from the same Python parts: stopped now,
+    // and not started again until setup ends (released below, either way).
+    let hold_app = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || crate::charsearch_cmds::hold_for_dependency_setup(&hold_app)).await;
+    let result = run_audio_setup(&app, window, mode).await;
+    crate::charsearch_cmds::release_after_dependency_setup(&app);
+    result
+}
+
+async fn run_audio_setup(app: &tauri::AppHandle, window: tauri::Window, mode: String) -> Result<String, String> {
+    ensure_fast_installer(app, &window).await;
     log_info(
         "audio.setup.invoke.start",
         "Starting audio dependency setup command",

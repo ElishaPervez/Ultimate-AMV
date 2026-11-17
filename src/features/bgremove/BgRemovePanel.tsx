@@ -3,6 +3,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Cpu, Film, Sparkles, Upload, Video, Eye, RefreshCw, Sliders, Columns, AlertTriangle, CheckCircle2, ChevronDown, Image } from "lucide-react";
+import { AI_ENGINE_CHANGED_EVENT } from "../../lib/aiEngineEvents";
 import { setDiscordJob } from "../../lib/discord";
 import { logFrontend, safeLogValue } from "../../lib/log";
 import { fileName, normalizeSelectedPaths } from "../../lib/paths";
@@ -52,7 +53,13 @@ function getBusyOwner() {
 const fileRouters: Partial<Record<IsolateMode, (path: string) => void>> = {};
 
 // Both tab instances mount at app start; share one hardware-status fetch.
+// A settled answer (the card is used, or there is no usable NVIDIA card) is
+// kept for the session. An answer where a supported card could not be used
+// is not: it is asked again on the next visit and after an engine repair.
 let statusPromise: Promise<string> | null = null;
+function forgetBgRemoveStatus() {
+  statusPromise = null;
+}
 function fetchBgRemoveStatus(): Promise<string> {
   if (!statusPromise) {
     statusPromise = invoke<string>("bgremove_status").catch((error) => {
@@ -142,15 +149,35 @@ export function BgRemovePanel({
     void generatePreview();
   }, [selectedFile, model, forceCpu, status, otherTabBusy, isPreviewing, processing]);
 
-  // The status CLI imports torch and probes CUDA — too heavy to spawn for
+  // The status CLI imports torch and probes CUDA - too heavy to spawn for
   // two permanently-mounted instances at app start, so defer the fetch to
-  // the first time this tab is shown.
-  const statusFetchedRef = React.useRef(false);
+  // the first time this tab is shown. It runs again on a later visit only
+  // when the last answer was not settled (a supported card was missed, or
+  // the check itself failed).
+  const statusSettledRef = React.useRef(false);
+  const statusLoadingRef = React.useRef(false);
+  const activeRef = React.useRef(active);
+  activeRef.current = active;
+  // True while CPU Mode was chosen by the check, not by the user: a later
+  // check that finds the card gives the GPU back.
+  const autoCpuRef = React.useRef(false);
+  // The error text a failed check put on the page, cleared once a check works.
+  const statusErrorRef = React.useRef<string | null>(null);
   React.useEffect(() => {
-    if (!active || statusFetchedRef.current) return;
-    statusFetchedRef.current = true;
+    if (!active || statusSettledRef.current || statusLoadingRef.current) return;
     void refreshStatus();
   }, [active]);
+
+  // After a repair or engine switch, ask again instead of keeping the old answer.
+  React.useEffect(() => {
+    const onEngineChanged = () => {
+      forgetBgRemoveStatus();
+      statusSettledRef.current = false;
+      if (activeRef.current && !statusLoadingRef.current) void refreshStatus();
+    };
+    window.addEventListener(AI_ENGINE_CHANGED_EVENT, onEngineChanged);
+    return () => window.removeEventListener(AI_ENGINE_CHANGED_EVENT, onEngineChanged);
+  }, []);
 
   React.useEffect(() => {
     setDiscordJob("Isolating background", processing);
@@ -184,16 +211,34 @@ export function BgRemovePanel({
   }, [mode]);
 
   async function refreshStatus() {
+    statusLoadingRef.current = true;
     try {
       const raw = await fetchBgRemoveStatus();
       const nextStatus = parseBridgePayload<BgRemoveStatus>(raw);
       setStatus(nextStatus);
-      // Auto-set force CPU if GPU is not available
+      const recheck = Boolean(nextStatus?.hardware?.gpuRecheck);
+      statusSettledRef.current = !recheck;
+      if (recheck) forgetBgRemoveStatus();
+      const failedCheck = statusErrorRef.current;
+      if (failedCheck) {
+        statusErrorRef.current = null;
+        setErrorMessage((current) => (current === failedCheck ? null : current));
+      }
       if (nextStatus && nextStatus.hardware && !nextStatus.hardware.hasCuda) {
+        // Auto-set force CPU if GPU is not available
         setForceCpu(true);
+        autoCpuRef.current = true;
+      } else if (autoCpuRef.current) {
+        // The card is usable now (after a repair, or the earlier check was
+        // unlucky): undo the CPU Mode the check had chosen.
+        setForceCpu(false);
+        autoCpuRef.current = false;
       }
     } catch (error) {
-      setErrorMessage(readBridgeError(error));
+      const message = readBridgeError(error);
+      statusErrorRef.current = message;
+      statusSettledRef.current = false;
+      setErrorMessage(message);
       // Keep the panel usable when the probe fails: assume no CUDA so the
       // run actions unlock in (safe) CPU mode instead of staying gated.
       setStatus({
@@ -203,6 +248,9 @@ export function BgRemovePanel({
         models: {},
       });
       setForceCpu(true);
+      autoCpuRef.current = true;
+    } finally {
+      statusLoadingRef.current = false;
     }
   }
 
@@ -691,7 +739,7 @@ export function BgRemovePanel({
                 <span>
                   {status.hardware && status.hardware.hasCuda
                     ? "NVIDIA CUDA GPU acceleration enabled"
-                    : "NVIDIA CUDA GPU not detected. Running in slow CPU mode."}
+                    : status.hardware?.gpuNote || "NVIDIA CUDA GPU not detected. Running in slow CPU mode."}
                 </span>
               </div>
             )}
@@ -792,14 +840,21 @@ export function BgRemovePanel({
                   type="button"
                   className={!forceCpu ? "is-active" : ""}
                   disabled={!status || !!(status.hardware && !status.hardware.hasCuda)}
-                  onClick={() => setForceCpu(false)}
+                  onClick={() => {
+                    autoCpuRef.current = false;
+                    setForceCpu(false);
+                  }}
                 >
                   GPU (CUDA)
                 </button>
                 <button
                   type="button"
                   className={forceCpu ? "is-active" : ""}
-                  onClick={() => setForceCpu(true)}
+                  onClick={() => {
+                    // The user's own choice: a later check keeps it.
+                    autoCpuRef.current = false;
+                    setForceCpu(true);
+                  }}
                 >
                   CPU Mode
                 </button>
@@ -807,7 +862,7 @@ export function BgRemovePanel({
             </div>
           </div>
 
-          {/* Tips Card — fills the gap between the settings and the action
+          {/* Tips Card - fills the gap between the settings and the action
               buttons; collapsed by default so the Video tab (which carries the
               extra Export Format + preview controls) still fits one page */}
           <div
@@ -913,7 +968,7 @@ export function BgRemovePanel({
             )}
             {otherTabBusy && (
               <p className="dim-text" style={{ fontSize: "12px", margin: 0 }}>
-                The {isImageTab ? "Video" : "Image"} Isolate tab is processing — one isolation job runs at a time.
+                The {isImageTab ? "Video" : "Image"} Isolate tab is processing. One isolation job runs at a time.
               </p>
             )}
             {(resultMessage || errorMessage) && !processing && (
@@ -937,7 +992,7 @@ export function BgRemovePanel({
             ) : (
               <>
                 {/* The image tab auto-previews on select and on model/hardware
-                    change, so it gets no manual preview button — error retry
+                    change, so it gets no manual preview button - error retry
                     lives on the preview-error banner instead. */}
                 {!isImageTab && (
                   <button
@@ -986,7 +1041,7 @@ export function BgRemovePanel({
 }
 
 // Scrub through the source video and re-run the single-frame AI preview at
-// the chosen frame. Regeneration happens on release, not while dragging —
+// the chosen frame. Regeneration happens on release, not while dragging -
 // every regen is a full model pass on that frame.
 function FrameScrubber({
   frame,

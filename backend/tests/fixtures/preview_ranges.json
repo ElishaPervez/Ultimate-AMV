@@ -1,0 +1,14 @@
+{
+  "about": "Scene preview padding cases. Read by backend/tests/test_charsearch_scenes.py (Python, amv_charsearch.scenes.preview_range) and src/lib/sceneRange.test.ts (previewClipRange). Both must give these numbers, so character search scans and Scene Splitter previews use the same scene times.",
+  "cases": [
+    { "start": 10, "end": 15, "fps": 24, "index": 5, "expected": [10.125, 14.791667] },
+    { "start": 0, "end": 3, "fps": 24, "index": 0, "expected": [0, 2.791667] },
+    { "start": 5, "end": 5.15, "fps": 24, "index": 4, "expected": [5, 5.15] },
+    { "start": 5, "end": 5.3, "fps": 24, "index": 4, "expected": [5.05, 5.25] },
+    { "start": 100, "end": 102, "fps": 60, "index": 3, "expected": [100.08, 101.88] },
+    { "start": 1, "end": 2, "fps": 0, "index": 1, "expected": [1.125, 1.791667] },
+    { "start": 20, "end": 25, "fps": 12, "index": 2, "expected": [20.16, 24.78] },
+    { "start": 0, "end": 4, "fps": 24, "index": 7, "expected": [0, 3.791667] },
+    { "start": 61.394667, "end": 64.689625, "fps": 23.976023976, "index": 31, "expected": [61.519792, 64.481083] }
+  ]
+}

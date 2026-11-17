@@ -27,6 +27,34 @@ class TestBgRemoveCli(unittest.TestCase):
         self.assertIn("anime", args["models"])
 
     @patch("bgremove_cli.emit")
+    @patch("bgremove_cli.get_dependency_info")
+    @patch("bgremove_cli.get_hw_info")
+    def test_status_gpu_flag_follows_the_real_onnx_provider(self, mock_hw, mock_deps, mock_emit):
+        """PyTorch seeing the card is not enough: the flag must say whether an
+        ONNX session really got the GPU (a wrong CUDA build runs on the CPU)."""
+        mock_deps.return_value = {"onnxruntime": True}
+        for onnx_device, expected in (("gpu", True), ("cpu", False)):
+            mock_hw.return_value = {"device": "RTX", "device_short": "CUDA", "onnx_device": onnx_device}
+            status()
+            self.assertIs(mock_emit.call_args[0][0]["hardware"]["hasCuda"], expected)
+
+    @patch("bgremove_cli.emit")
+    @patch("bgremove_cli.get_dependency_info")
+    @patch("bgremove_cli.get_hw_info")
+    def test_status_asks_the_page_to_check_again_only_when_a_supported_card_was_missed(self, mock_hw, mock_deps, mock_emit):
+        mock_deps.return_value = {"onnxruntime": True}
+        cases = (
+            ({"onnx_device": "gpu"}, False),
+            ({"onnx_device": "cpu", "onnx_cpu_reason": "The graphics card files need a repair."}, True),
+            ({"onnx_device": "cpu", "onnx_cpu_reason": "Too old.", "card_too_old": True}, False),
+            ({"onnx_device": "cpu"}, False),  # no NVIDIA card at all
+        )
+        for hardware, expected in cases:
+            mock_hw.return_value = {"device": "x", **hardware}
+            status()
+            self.assertIs(mock_emit.call_args[0][0]["hardware"]["gpuRecheck"], expected)
+
+    @patch("bgremove_cli.emit")
     @patch("bgremove_cli.remove_background_video")
     @patch("bgremove_cli.ensure_feature_dependencies")
     def test_process_success(self, mock_ensure_deps, mock_remove_bg, mock_emit):

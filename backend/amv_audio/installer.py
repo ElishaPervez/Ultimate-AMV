@@ -18,12 +18,20 @@ redirect where the app's packages come from.
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from .runtime_versions import NUMBA_PACKAGE, NUMPY_PACKAGE, TORCH_PACKAGES
+from .runtime_versions import (
+    NUMBA_PACKAGE,
+    NUMPY_PACKAGE,
+    ONNXRUNTIME_GPU_CUDA_MAJOR,
+    ONNXRUNTIME_GPU_PACKAGE,
+    ONNXRUNTIME_GPU_VERSION,
+    TORCH_PACKAGES,
+)
 
 _UV_EXE = "uv.exe" if os.name == "nt" else "uv"
 
@@ -140,11 +148,18 @@ def runtime_constraints_file():
     against. It does not force a CUDA build to be replaced by a CPU one,
     because "==2.11.0" is satisfied by "2.11.0+cu128".
 
+    The GPU ONNX runtime is pinned to one exact wheel (URL plus SHA-256; see
+    runtime_versions). Every way it gets installed goes through here, even
+    when it only arrives as a dependency of audio-separator[gpu] or
+    rembg[gpu], so none of them can pull the newest CUDA 13 build that runs
+    on the processor. A constraint only applies to packages an install
+    actually wants, so CPU installs (plain onnxruntime) never fetch it.
+
     Deterministic name so repeated runs overwrite one file instead of leaving
     a trail of them.
     """
     path = Path(tempfile.gettempdir()) / "ultimate-amv-runtime-pin.txt"
-    pins = [*TORCH_PACKAGES, NUMPY_PACKAGE, NUMBA_PACKAGE]
+    pins = [*TORCH_PACKAGES, NUMPY_PACKAGE, NUMBA_PACKAGE, ONNXRUNTIME_GPU_PACKAGE]
     path.write_text("\n".join(pins) + "\n", encoding="utf-8")
     return path
 
@@ -334,6 +349,71 @@ def is_installed(package):
     install that would repair it never runs.
     """
     return recorded_version(package) is not None
+
+
+_CUDA_VERSION_LINE = re.compile(r"""^cuda_version\s*=\s*['"]([^'"]*)['"]""", re.MULTILINE)
+
+
+def gpu_runtime_build():
+    """Which GPU ONNX runtime is installed: {"version", "cuda"}, or None.
+
+    "cuda" is the CUDA version the build was compiled for, read from the
+    small text file every onnxruntime package carries
+    (onnxruntime/capi/build_and_package_info.py). It is read as text, not
+    imported: importing onnxruntime would load its libraries into this
+    process, and Windows then refuses to let the reinstall replace them.
+
+    The CUDA version is the only reliable way to tell the builds apart:
+    PyPI's 1.29.0 and the feed's 1.29.0 have the same version number, and the
+    CUDA 13 build lists its GPU provider as available even though it cannot
+    load it. A file that is missing or says nothing gives cuda=None, which
+    callers treat as the wrong build (a CPU build that overwrote the files
+    looks exactly like that).
+    """
+    version = recorded_version("onnxruntime-gpu")
+    if version is None:
+        return None
+    cuda = None
+    try:
+        from importlib.metadata import distribution
+
+        info = Path(distribution("onnxruntime-gpu").locate_file("onnxruntime/capi/build_and_package_info.py"))
+        match = _CUDA_VERSION_LINE.search(info.read_text(encoding="utf-8", errors="replace"))
+        if match and match.group(1).strip():
+            cuda = match.group(1).strip()
+    except Exception:
+        cuda = None
+    return {"version": version, "cuda": cuda}
+
+
+def is_locked_gpu_runtime(build):
+    """True only for the exact pinned build: the pinned version AND CUDA 12."""
+    if not build:
+        return False
+    cuda_major = (build.get("cuda") or "").split(".")[0]
+    return build.get("version") == ONNXRUNTIME_GPU_VERSION and cuda_major == ONNXRUNTIME_GPU_CUDA_MAJOR
+
+
+def gpu_runtime_acceptable(build):
+    """Whether an installed GPU runtime may stay as it is.
+
+    The pinned CUDA 12 build always may. On a card older than GTX 16 / RTX 20
+    any installed build may: those cards run the ONNX features on the
+    processor whatever the build (cuda_card.py), so replacing it would only
+    cost them a 333 MB download.
+    """
+    if is_locked_gpu_runtime(build):
+        return True
+    from .cuda_card import card_too_old, compute_capability
+
+    return build is not None and card_too_old(compute_capability())
+
+
+def describe_gpu_runtime(build):
+    """Short text for the setup screen, e.g. "1.31.1, CUDA 13.0"."""
+    if not build:
+        return "not installed"
+    return f"{build.get('version')}, CUDA {build.get('cuda') or 'unknown'}"
 
 
 def prune_cache():

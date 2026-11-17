@@ -65,9 +65,20 @@ def status():
         
     deps["rembg_installed"] = rembg_installed
     
-    # Map hasCuda and has_onnxruntime for frontend type compatibility
-    from amv_audio.hardware import verify_cuda_torch
-    hw["hasCuda"] = verify_cuda_torch()
+    # Map hasCuda and has_onnxruntime for frontend type compatibility.
+    # hasCuda means the ONNX runtime BG Remover runs on can really use the
+    # card (a test session got the CUDA provider), not just that PyTorch sees
+    # it: a runtime built for the wrong CUDA version runs on the processor
+    # while PyTorch still reports the card.
+    hw["hasCuda"] = hw.get("onnx_device") == "gpu"
+    # Why an NVIDIA card is not used, in plain words for the page: the
+    # runtime needs the repair, or the card is older than GTX 16 / RTX 20.
+    # None when there is no NVIDIA card (the page's own "not detected" text).
+    hw["gpuNote"] = None if hw["hasCuda"] else hw.get("onnx_cpu_reason")
+    # A supported card that could not be used this time (wrong runtime, or
+    # the card was busy): the page asks again later instead of keeping this
+    # answer. An old card or no NVIDIA card is a settled answer.
+    hw["gpuRecheck"] = bool(hw["gpuNote"]) and not hw.get("card_too_old")
     deps["has_onnxruntime"] = deps.get("onnxruntime", False)
     
     emit({

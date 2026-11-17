@@ -163,7 +163,13 @@ def _collect_gpu_plan():
     pydub = _check_package("pydub")
     missing_audio_runtime = _missing_audio_runtime_modules()
     ort_cpu = _check_package("onnxruntime")
-    ort_gpu = _check_package("onnxruntime-gpu")
+    # "Installed" is not enough for the GPU runtime: the unpinned upgrade put
+    # a CUDA 13 build on GPU users' machines, which lists the GPU as available
+    # and then runs every model on the processor. Only the exact pinned CUDA 12
+    # build counts; anything else is replaced.
+    ort_gpu_build = installer.gpu_runtime_build()
+    ort_gpu = installer.gpu_runtime_acceptable(ort_gpu_build)
+    ort_gpu_wrong_build = ort_gpu_build is not None and not ort_gpu
     nelux_installed = _check_package("nelux")
     global _LAST_NELUX_IMPORT_ERROR
     _LAST_NELUX_IMPORT_ERROR = None
@@ -185,7 +191,13 @@ def _collect_gpu_plan():
     rows.append({"component": "Current Mode", "status": "NOT INSTALLED" if installed_mode == "missing" else installed_mode.upper()})
     rows.append({"component": "Target Mode", "status": "GPU (CUDA 12.8 / cu128)"})
     rows.append({"component": "PyTorch", "status": torch_version or "Missing"})
-    rows.append({"component": "GPU Runtime", "status": "Installed" if ort_gpu else "Needs install"})
+    if ort_gpu:
+        gpu_runtime_status = f"Installed ({installer.describe_gpu_runtime(ort_gpu_build)})"
+    elif ort_gpu_wrong_build:
+        gpu_runtime_status = f"Wrong build ({installer.describe_gpu_runtime(ort_gpu_build)}), will replace"
+    else:
+        gpu_runtime_status = "Needs install"
+    rows.append({"component": "GPU Runtime", "status": gpu_runtime_status})
     rows.append({"component": "Nelux", "status": "Installed" if nelux else (nelux_failure_status if nelux_broken_binaries else "Needs install")})
     rows.append({"component": "audio-separator", "status": "Installed" if audio_separator else "Needs install"})
     rows.append({"component": "Audio runtime deps", "status": "Installed" if not missing_audio_runtime else f"Missing {len(missing_audio_runtime)}"})
@@ -205,6 +217,10 @@ def _collect_gpu_plan():
     # upgrade permission -- to recover one file. It gets its own targeted step
     # below. The stack install still runs when the stack itself is missing,
     # and in that case it brings the runtime along with it.
+    #
+    # A wrong build always gets the targeted step, even when the stack install
+    # runs too: the stack install only upgrades, and pip would keep a wrong
+    # build whose version number happens to match the pin.
     install_audio_separator = (
         not audio_separator
         or not typing_extensions
@@ -212,7 +228,7 @@ def _collect_gpu_plan():
         or not nelux
         or bool(missing_audio_runtime)
     )
-    install_gpu_runtime = not ort_gpu and not install_audio_separator
+    install_gpu_runtime = ort_gpu_wrong_build or (not ort_gpu and not install_audio_separator)
 
     if not gpu_name:
         issues.append("No NVIDIA GPU found")
@@ -220,7 +236,12 @@ def _collect_gpu_plan():
         issues.append("Install PyTorch with CUDA 12.8")
     if install_audio_separator:
         issues.append("Install audio-separator[gpu], typing_extensions, and pydub")
-    if install_gpu_runtime:
+    if ort_gpu_wrong_build:
+        issues.append(
+            "Replace the GPU ONNX Runtime with the CUDA 12 build "
+            f"(installed: {installer.describe_gpu_runtime(ort_gpu_build)}, which runs on the processor)"
+        )
+    elif install_gpu_runtime:
         issues.append("Install GPU ONNX Runtime")
     if not numeric_runtime:
         issues.append("Repair the NumPy/Numba audio runtime")

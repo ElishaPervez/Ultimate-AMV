@@ -1,0 +1,361 @@
+import type { CharClipLine, CharJunkReason } from "../../types/charsearch";
+import {
+  characterScore,
+  deviceLabel,
+  foundLabel,
+  formatDuration,
+  isNoFace,
+  mergeLines,
+  newSearchRun,
+  pictureProblems,
+  reduceSearchLine,
+  referenceName,
+  resultKey,
+  sceneVerdict,
+  searchNameFor,
+  visibleResults,
+  type CastMember,
+  type SceneResult,
+} from "./charSearchResults";
+
+function line(overrides: Partial<CharClipLine> = {}): CharClipLine {
+  return {
+    type: "clip",
+    searchId: "s1",
+    episodeId: "ep-a",
+    clipId: "0",
+    sceneIndex: 0,
+    start: 10.125,
+    end: 14.79,
+    sourceStart: 10,
+    sourceEnd: 15,
+    score: 0.8,
+    status: "scored",
+    still: "C:\\still.jpg",
+    cached: false,
+    ...overrides,
+  };
+}
+
+function results(lines: CharClipLine[]): Map<string, SceneResult> {
+  return mergeLines(new Map(), lines);
+}
+
+describe("mergeLines", () => {
+  it("keeps one result per scene, the newest line winning", () => {
+    const first = results([line({ score: 0.4 })]);
+    const second = mergeLines(first, [line({ score: 0.9, cached: true })]);
+    expect(second.size).toBe(1);
+    expect(second.get(resultKey(line()))?.score).toBe(0.9);
+    expect(first.get(resultKey(line()))?.score).toBe(0.4); // the earlier map is untouched
+  });
+
+  it("returns the same map when nothing arrived", () => {
+    const map = results([line()]);
+    expect(mergeLines(map, [])).toBe(map);
+  });
+});
+
+describe("visibleResults", () => {
+  const order = ["ep-a", "ep-b"];
+  const all = results([
+    line({ episodeId: "ep-b", clipId: "1", start: 5, score: 0.7 }),
+    line({ episodeId: "ep-a", clipId: "2", start: 40, score: 0.6 }),
+    line({ episodeId: "ep-a", clipId: "1", start: 20, score: 0.95 }),
+    line({ episodeId: "ep-a", clipId: "3", start: 60, score: 0.3 }),
+    line({ episodeId: "ep-a", clipId: "4", start: 70, score: 0, status: "no-character" }),
+    line({ episodeId: "gone", clipId: "1", start: 1, score: 0.99 }),
+  ]);
+
+  it("shows scenes at or over the strictness, in episode then time order", () => {
+    const shown = visibleResults(all.values(), { threshold: 0.5, episodeOrder: order, excluded: new Set() });
+    expect(shown.map((r) => r.key)).toEqual(["ep-a:1", "ep-a:2", "ep-b:1"]);
+  });
+
+  it("moving the slider only filters, with no new search", () => {
+    const loose = visibleResults(all.values(), { threshold: 0.2, episodeOrder: order, excluded: new Set() });
+    const strict = visibleResults(all.values(), { threshold: 0.9, episodeOrder: order, excluded: new Set() });
+    expect(loose).toHaveLength(4);
+    expect(strict.map((r) => r.key)).toEqual(["ep-a:1"]);
+  });
+
+  it("never shows a scene where no character was found, even at the loosest setting", () => {
+    const shown = visibleResults(all.values(), { threshold: 0, episodeOrder: order, excluded: new Set() });
+    expect(shown.some((r) => r.status === "no-character")).toBe(false);
+  });
+
+  it("leaves out unticked episodes and episodes no longer on the page", () => {
+    const shown = visibleResults(all.values(), { threshold: 0.5, episodeOrder: order, excluded: new Set(["ep-a"]) });
+    expect(shown.map((r) => r.key)).toEqual(["ep-b:1"]);
+  });
+});
+
+describe("reduceSearchLine", () => {
+  it("tracks progress per episode and the device the job reports", () => {
+    let run = newSearchRun("s1", 0);
+    run = reduceSearchLine(run, { type: "started", searchId: "s1", episodeCount: 2 });
+    run = reduceSearchLine(run, { type: "progress", searchId: "s1", episodeId: "ep-a", done: 10, total: 377, devices: { matcher: "gpu" } });
+    expect(run.episodes["ep-a"]).toEqual({ done: 10, total: 377 });
+    expect(run.device).toBe("gpu");
+    run = reduceSearchLine(run, { type: "done", searchId: "s1", elapsedSeconds: 5.2, devices: { matcher: "cpu", detector: "cpu" } });
+    expect(run.running).toBe(false);
+    expect(run.elapsedSeconds).toBe(5.2);
+    expect(run.device).toBe("cpu");
+  });
+
+  it("shows the first-run model download, then clears it", () => {
+    let run = reduceSearchLine(newSearchRun("s1"), { type: "progress", searchId: "s1", stage: "models", percent: 45.5 });
+    expect(run.preparingPercent).toBe(45.5);
+    run = reduceSearchLine(run, { type: "progress", searchId: "s1", stage: "models", percent: 100 });
+    expect(run.preparingPercent).toBeNull();
+  });
+
+  it("keeps a refused picture's message and which picture it was", () => {
+    const run = reduceSearchLine(newSearchRun("s1"), {
+      type: "search-error",
+      searchId: "s1",
+      code: "no-character-in-reference",
+      reference: "C:\\pics\\wall.png",
+      message: "No character found in this image.",
+    });
+    expect(run.running).toBe(false);
+    expect(run.errorCode).toBe("no-character-in-reference");
+    expect(run.errorReference).toBe("C:\\pics\\wall.png");
+  });
+
+  it("ignores lines of another search", () => {
+    const run = newSearchRun("s1");
+    expect(reduceSearchLine(run, { type: "done", searchId: "s2" })).toBe(run);
+  });
+
+  it("keeps the pictures a running search left out, and keeps running", () => {
+    const run = reduceSearchLine(newSearchRun("s1"), {
+      type: "reference-note", searchId: "s1",
+      refused: [{ character: 1, characterId: "x", picture: 0, path: "C:\\b.png" }, { bad: true }],
+      skipped: [{ character: 1, characterId: "x" }],
+    });
+    expect(run.running).toBe(true);
+    expect(run.refused).toEqual([{ character: 1, characterId: "x", picture: 0, path: "C:\\b.png" }]);
+    expect(run.skipped).toEqual([{ character: 1, characterId: "x" }]);
+  });
+});
+
+describe("pictureProblems", () => {
+  const cards = [
+    { id: "k", name: "Kaguya", references: ["C:\\k1.png", "C:\\k2.png", "C:\\k3.png"] },
+    { id: "x", name: "", references: ["C:\\x1.png"] },
+  ];
+  const refused = (character: number, picture: number, path: string) => ({ character, characterId: character ? "x" : "k", picture, path });
+
+  it("names each left-out picture by card and picture number, and the skipped Exclude card", () => {
+    const run = { ...newSearchRun("s1"), refused: [refused(0, 1, "C:\\k2.png"), refused(1, 0, "C:\\x1.png")], skipped: [{ character: 1, characterId: "x" }] };
+    const problems = pictureProblems(run, cards);
+    expect([...problems.marked]).toEqual(["C:\\k2.png", "C:\\x1.png"]);
+    expect(problems.problem).toBeNull();
+    expect(problems.warning).toBe(
+      "No character found in Kaguya, picture 2; Character 2, picture 1. The search ran without them. Character 2 had no usable picture, so it was left out.");
+  });
+
+  it("says the search did not run when an Include card has no usable picture", () => {
+    const run = {
+      ...newSearchRun("s1"), running: false, error: "x", errorCode: "no-character-in-reference",
+      refused: [refused(0, 0, "C:\\k1.png"), refused(0, 1, "C:\\k2.png"), refused(0, 2, "C:\\k3.png")], blocked: [0],
+    };
+    const problems = pictureProblems(run, cards);
+    expect(problems.marked.size).toBe(3);
+    expect(problems.problem).toBe(
+      "No character found in any of the 3 pictures on Kaguya, so the search did not run. Use a clear still of the character, taken from the anime itself.");
+  });
+
+  it("forgets a picture once it is removed from its card", () => {
+    const run = { ...newSearchRun("s1"), refused: [refused(0, 1, "C:\\gone.png")] };
+    expect(pictureProblems(run, cards)).toEqual({ marked: new Set(), problem: null, warning: null });
+    expect(pictureProblems(null, cards).warning).toBeNull();
+  });
+});
+
+describe("labels", () => {
+  it("says which device really ran", () => {
+    expect(deviceLabel("gpu")).toBe("on graphics card");
+    expect(deviceLabel("cpu")).toBe("on processor");
+    expect(deviceLabel(null)).toBeNull();
+  });
+
+  it("names a search after the picked picture, not a pasted one", () => {
+    expect(referenceName("C:\\data\\references\\Kaguya 2-ref-1794687328942-0.jpg")).toBe("Kaguya 2");
+    expect(referenceName("C:\\data\\references\\pasted-1794687328942-0.png")).toBeNull();
+  });
+
+  it("formats durations in plain words", () => {
+    expect(formatDuration(5.24)).toBe("5.2 s");
+    expect(formatDuration(100.4)).toBe("1 min 40 s");
+    expect(formatDuration(null)).toBe("");
+  });
+});
+
+describe("several characters", () => {
+  const kaguya: CastMember = { name: "Kaguya", role: "include" };
+  const miyuki: CastMember = { name: "Miyuki", role: "include" };
+  const scores = (...values: number[]) => values.map((score) => ({ score }));
+
+  it("shows a scene only when every included character appears in it", () => {
+    const both = line({ clipId: "1", characters: scores(0.72, 0.61) });
+    const onlyKaguya = line({ clipId: "2", characters: scores(0.9, 0) });
+    const onlyMiyuki = line({ clipId: "3", characters: scores(0, 0.8) });
+    const shown = visibleResults(results([both, onlyKaguya, onlyMiyuki]).values(), {
+      threshold: 0.5, episodeOrder: ["ep-a"], excluded: new Set(), cast: [kaguya, miyuki],
+    });
+    expect(shown.map((r) => r.clipId)).toEqual(["1"]);
+    const verdict = sceneVerdict(shown[0], [kaguya, miyuki], 0.5);
+    expect(foundLabel(verdict.found)).toBe("Kaguya 0.72 · Miyuki 0.61");
+    // The strictness applies to each character: at 0.65 Miyuki no longer counts.
+    expect(sceneVerdict(shown[0], [kaguya, miyuki], 0.65).match).toBe(false);
+  });
+
+  it("counts each character from its own person, so one face never stands in for two", () => {
+    // The scan gave the only face in the scene to Kaguya; Miyuki got nobody.
+    const oneFace = line({ characters: [{ score: 0.88, frame: 1, cutout: 0 }, { score: 0 }] });
+    expect(sceneVerdict(oneFace as SceneResult, [kaguya, miyuki], 0.5).match).toBe(false);
+    expect(sceneVerdict(oneFace as SceneResult, [kaguya], 0.5).match).toBe(true);
+  });
+
+  it("drops a scene where an excluded character appears, even with the included ones there", () => {
+    const excludeMiyuki: CastMember[] = [kaguya, { name: "Miyuki", role: "exclude" }];
+    const together = line({ clipId: "1", characters: scores(0.9, 0.7) });
+    const alone = line({ clipId: "2", characters: scores(0.9, 0.3) });
+    const shown = visibleResults(results([together, alone]).values(), {
+      threshold: 0.5, episodeOrder: ["ep-a"], excluded: new Set(), cast: excludeMiyuki,
+    });
+    expect(shown.map((r) => r.clipId)).toEqual(["2"]);
+    expect(foundLabel(sceneVerdict(shown[0], excludeMiyuki, 0.5).found)).toBe("Kaguya 0.90");
+    // Stricter, the weak Miyuki sighting no longer counts against the scene.
+    expect(sceneVerdict(together as SceneResult, excludeMiyuki, 0.75).match).toBe(true);
+  });
+
+  it("never shows a scene with no character, or anything when no character is included", () => {
+    const empty = line({ status: "no-character", score: 0, characters: scores(0) });
+    expect(sceneVerdict(empty as SceneResult, [kaguya], 0.05).match).toBe(false);
+    const scene = line({ characters: scores(0.9) });
+    expect(sceneVerdict(scene as SceneResult, [{ name: "Miyuki", role: "exclude" }], 0.5).match).toBe(false);
+  });
+
+  it("reads a one-character line saved before characters existed from its scene score", () => {
+    const old = line({ score: 0.8 });
+    expect(characterScore(old as SceneResult, 0, 1)).toBe(0.8);
+    expect(characterScore(old as SceneResult, 1, 2)).toBeNull();
+    expect(sceneVerdict(old as SceneResult, [kaguya], 0.5).match).toBe(true);
+  });
+
+  it("names a new search after its characters", () => {
+    const card = (name: string, role: "include" | "exclude", picture: string) => ({ name, role, references: [picture] });
+    expect(searchNameFor([card("Character 1", "include", "C:\\r\\Kaguya 2-ref-1-0.jpg")])).toBe("Kaguya 2");
+    expect(searchNameFor([card("Character 1", "include", "C:\\r\\pasted-1-2.png")])).toBe("");
+    expect(searchNameFor([
+      card("Kaguya", "include", "C:\\r\\pasted-1-2.png"),
+      card("Character 2", "include", "C:\\r\\miyuki 2-ref-3-4.jpg"),
+      card("Hayasaka", "exclude", "C:\\r\\pasted-5-6.png"),
+    ])).toBe("Kaguya + miyuki 2 without Hayasaka");
+  });
+});
+
+describe("only these characters", () => {
+  const head = (character: number, score: number, junk: CharJunkReason[] = []) => ({
+    frame: 0, cutout: 0, box: [0, 0, 10, 10], cropBox: null, size: [100, 100], confidence: 0.9, character, score, junk,
+  });
+  const cast: CastMember[] = [
+    { name: "Kaguya", role: "include" },
+    { name: "Hayasaka", role: "exclude" },
+  ];
+  const scene = (heads: unknown[]) =>
+    line({ characters: [{ score: 0.8 }, { score: 0.1 }], detail: { heads } });
+
+  it("keeps a scene only when every counted head is an included character", () => {
+    const solo = scene([head(0, 0.8)]);
+    const stranger = scene([head(0, 0.8), head(1, 0.2)]);
+    const junkStranger = scene([head(0, 0.8), head(1, 0.2, ["small"])]);
+    const old = line({ clipId: "9", characters: [{ score: 0.8 }, { score: 0.1 }] });
+    const all = results([
+      { ...solo, clipId: "1" }, { ...stranger, clipId: "2" }, { ...junkStranger, clipId: "3" }, old,
+    ]);
+    const options = { threshold: 0.5, episodeOrder: ["ep-a"], excluded: new Set<string>(), cast };
+    expect(visibleResults(all.values(), options)).toHaveLength(4);
+    const only = visibleResults(all.values(), { ...options, only: true }).map((r) => r.clipId);
+    expect(only.sort()).toEqual(["1", "3", "9"]);
+  });
+
+  it("ignores heads with no face visible for Only, but not for Include", () => {
+    const back = { ...head(1, 0.2), face: false, faceScore: 0.05 };
+    const face = { ...head(1, 0.2), face: true, faceScore: 0.8 };
+    const unchecked = head(1, 0.2); // the episode's face check has not run yet
+    const all = results([
+      { ...scene([head(0, 0.8), back]), clipId: "1" },
+      { ...scene([head(0, 0.8), face]), clipId: "2" },
+      { ...scene([head(0, 0.8), unchecked]), clipId: "3" },
+      // The included character seen only from behind still matches her card.
+      { ...scene([{ ...head(0, 0.8), face: false }]), clipId: "4" },
+    ]);
+    const options = { threshold: 0.5, episodeOrder: ["ep-a"], excluded: new Set<string>(), cast };
+    expect(visibleResults(all.values(), options)).toHaveLength(4);
+    expect(visibleResults(all.values(), { ...options, only: true }).map((r) => r.clipId)).toEqual(["1", "4"]);
+    expect(isNoFace(back)).toBe(true);
+    expect(isNoFace({ ...back, junk: ["small"] })).toBe(false); // junk wins: hidden, not labelled
+    expect(isNoFace(unchecked)).toBe(false);
+  });
+});
+
+describe("face must be visible", () => {
+  const head = (character: number, score: number, face?: boolean) => ({
+    frame: 0, cutout: 0, box: [0, 0, 10, 10], cropBox: null, size: [100, 100], confidence: 0.9,
+    character, score, junk: [] as CharJunkReason[], ...(face === undefined ? {} : { face }),
+  });
+  const base = { threshold: 0.5, episodeOrder: ["ep-a"], excluded: new Set<string>() };
+  const shownWith = (all: Map<string, SceneResult>, cast: CastMember[], extra: object = {}) =>
+    visibleResults(all.values(), { ...base, cast, faceVisible: true, ...extra }).map((r) => r.clipId).sort();
+
+  it("drops scenes where the card is matched only by the back of a head", () => {
+    const cast: CastMember[] = [{ name: "Kaguya", role: "include" }];
+    const scene = (clipId: string, heads: unknown[]) =>
+      line({ clipId, characters: [{ score: 0.8 }], detail: { heads } });
+    const all = results([
+      scene("1", [head(0, 0.8, true)]),
+      scene("2", [head(0, 0.8, false)]),
+      // A face shown, but too weak to count at the strictness: only the back of the head clears it.
+      scene("3", [head(0, 0.8, false), head(0, 0.3, true)]),
+      scene("4", [head(0, 0.8, false), head(0, 0.6, true)]),
+      scene("5", [head(0, 0.8)]), // face check not run yet: kept as before
+      line({ clipId: "6", characters: [{ score: 0.8 }] }), // no head list: kept
+    ]);
+    expect(visibleResults(all.values(), { ...base, cast })).toHaveLength(6);
+    expect(shownWith(all, cast)).toEqual(["1", "4", "5", "6"]);
+  });
+
+  it("needs a face for every Include card and leaves Exclude as it was", () => {
+    const cast: CastMember[] = [
+      { name: "Kaguya", role: "include" },
+      { name: "Miyuki", role: "include" },
+      { name: "Hayasaka", role: "exclude" },
+    ];
+    const scene = (clipId: string, heads: unknown[], exclude = 0.1) =>
+      line({ clipId, characters: [{ score: 0.8 }, { score: 0.7 }, { score: exclude }], detail: { heads } });
+    const all = results([
+      scene("1", [head(0, 0.8, true), head(1, 0.7, true)]),
+      scene("2", [head(0, 0.8, true), head(1, 0.7, false)]),
+      // The excluded character seen from behind still keeps the scene out.
+      scene("3", [head(0, 0.8, true), head(1, 0.7, true), head(2, 0.9, false)], 0.9),
+    ]);
+    expect(shownWith(all, cast)).toEqual(["1"]);
+    expect(shownWith(all, cast, { faceVisible: false })).toEqual(["1", "2"]);
+  });
+
+  it("works together with Only these characters", () => {
+    const cast: CastMember[] = [{ name: "Kaguya", role: "include" }];
+    const scene = (clipId: string, heads: unknown[]) =>
+      line({ clipId, characters: [{ score: 0.8 }], detail: { heads } });
+    const all = results([
+      scene("1", [head(0, 0.8, true)]),
+      scene("2", [head(0, 0.8, true), head(0, 0.2, true)]), // someone else, recognised as nobody
+      scene("3", [head(0, 0.8, false)]),
+    ]);
+    expect(shownWith(all, cast, { only: true })).toEqual(["1"]);
+  });
+});

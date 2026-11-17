@@ -1,0 +1,1528 @@
+/* ============================================================
+   CHARACTER SEARCH
+   ============================================================
+   Built from the app's existing pieces: the panel shell, pane look and
+   buttons of Dead Frame Remover / Frame Interpolation, Scene Splitter's
+   tiles, grid row and scene player. Everything prefixed `.charsearch-*`
+   is this page's own geometry; colours come from the shared tokens.
+
+   The page FITS the window: only the side list, the found-scene grid
+   and the preview facts scroll. The page is its own inline-size
+   container so the columns react to the width it really has (the app
+   sidebar collapsing is a ~180px swing).
+   ============================================================ */
+
+.charsearch-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px clamp(18px, 2.6vw, 40px) 18px;
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: charsearch;
+}
+
+/* ---- Header: page name and the scan queue's status ------------- */
+
+.charsearch-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 11px;
+}
+
+.charsearch-hero h2 {
+  margin: 0;
+  max-width: none;
+  font-size: 19px;
+  line-height: 1.2;
+  letter-spacing: -0.012em;
+}
+
+.charsearch-scan-status {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: #aab5be;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-scan-status > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.charsearch-scan-status svg {
+  flex: 0 0 auto;
+  color: rgb(var(--theme-accent-rgb));
+}
+
+.charsearch-panel .conversion-pick-btn {
+  grid-column: auto;
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 760;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.charsearch-error {
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* After Remove: delete or keep the episode's saved scan. */
+.charsearch-removed-scan {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  color: #c9d5dc;
+  font-size: 12px;
+}
+
+.charsearch-removed-scan span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* ---- Layout ------------------------------------------------ */
+
+.charsearch-layout {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(220px, 250px) minmax(0, 1.5fr) minmax(280px, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 14px;
+}
+
+.charsearch-side,
+.charsearch-results,
+.charsearch-preview {
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Shared pane look (same as the queue and encoding panes). */
+.charsearch-strictness,
+.charsearch-side-list,
+.charsearch-export,
+.charsearch-card,
+.charsearch-preview-facts,
+.charsearch-dev {
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  border-radius: 12px;
+  background: rgba(8, 13, 18, 0.42);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+}
+
+/* ---- Second column ----------------------------------------- */
+
+.charsearch-side {
+  grid-column: 1;
+  grid-row: 1 / 3;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-auto-rows: auto;
+  gap: 10px;
+}
+
+.charsearch-strictness,
+.charsearch-export {
+  display: grid;
+  gap: 8px;
+  padding: 12px 13px;
+}
+
+.charsearch-strictness-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.charsearch-strictness-head strong {
+  color: #eef5fa;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-strictness-ends {
+  display: flex;
+  justify-content: space-between;
+  margin-top: -3px;
+  color: #7f8f99;
+  font-size: 10.5px;
+}
+
+.charsearch-strictness p {
+  margin: 0;
+  color: #a5b5bf;
+  font-size: 11.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-only {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.charsearch-only-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.charsearch-only-text span {
+  color: #dce6ec;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.charsearch-only-text small {
+  color: #7f8f99;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.charsearch-only .settings-toggle-switch {
+  flex: 0 0 auto;
+}
+
+.charsearch-tabs button {
+  min-height: 32px;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-side-list {
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.charsearch-side-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.charsearch-side-toolbar .conversion-pick-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.charsearch-episode-list,
+.charsearch-search-list {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.charsearch-empty-list.interpolate-empty {
+  width: calc(100% - 16px);
+  min-height: 0;
+  margin: 8px;
+  padding: 18px 12px;
+}
+
+.charsearch-list-empty {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 22px 14px;
+  color: #a5b5bf;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.charsearch-list-empty svg {
+  color: rgb(var(--theme-accent-rgb) / 0.8);
+}
+
+/* Episode rows */
+.charsearch-episode {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-auto-flow: column;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 6px 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  transition: border-color 160ms ease, background 160ms ease, opacity 160ms ease;
+}
+
+.charsearch-episode:has(.charsearch-episode-tick) {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.charsearch-episode + .charsearch-episode {
+  margin-top: 3px;
+}
+
+.charsearch-episode:hover,
+.charsearch-episode.is-detecting,
+.charsearch-episode.is-preparing,
+.charsearch-episode.is-scanning {
+  border-color: rgb(var(--theme-accent-rgb) / 0.18);
+  background: rgb(var(--theme-accent-rgb) / 0.055);
+}
+
+.charsearch-episode.is-excluded {
+  opacity: 0.55;
+}
+
+.charsearch-episode.is-browsing {
+  border-color: rgb(var(--theme-accent-rgb) / 0.32);
+  background: rgb(var(--theme-accent-rgb) / 0.08);
+}
+
+.charsearch-episode-heads.is-active {
+  color: rgb(var(--theme-accent-rgb));
+}
+
+.charsearch-episode-tick {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: rgb(var(--theme-accent-rgb));
+  cursor: pointer;
+}
+
+.charsearch-episode-copy {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.charsearch-episode-copy strong {
+  min-width: 0;
+  overflow: hidden;
+  color: #e8f1f6;
+  font-size: 12px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.charsearch-episode-tag {
+  margin-right: 6px;
+  color: rgb(var(--theme-accent-rgb));
+  font-weight: 820;
+}
+
+/* Up to two lines, so "377 scenes, scanned in 1 min 40 s on graphics card"
+   and an error sentence read in full in the narrow column. */
+.charsearch-episode-status {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  color: #93a3ad;
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-episode-status svg {
+  margin-right: 5px;
+  vertical-align: -2px;
+}
+
+.charsearch-episode.is-ready .charsearch-episode-status svg {
+  color: var(--green);
+}
+
+.charsearch-episode.is-error .charsearch-episode-status {
+  color: #f4a3b4;
+}
+
+/* Searchable, but its face check failed: a softer warning than a failed scan. */
+.charsearch-episode.is-faces-failed .charsearch-episode-status {
+  color: var(--amber);
+}
+
+.charsearch-episode-progress.audio-progress-track {
+  height: 2px;
+  margin-top: 2px;
+  border-radius: 2px;
+}
+
+.charsearch-episode-progress .audio-progress-fill {
+  background: rgb(var(--theme-accent-rgb));
+}
+
+/* Saved search rows */
+.charsearch-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  transition: border-color 160ms ease, background 160ms ease;
+}
+
+.charsearch-search + .charsearch-search {
+  margin-top: 3px;
+}
+
+.charsearch-search:hover {
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.charsearch-search.is-active {
+  border-color: rgb(var(--theme-accent-rgb) / 0.32);
+  background: rgb(var(--theme-accent-rgb) / 0.08);
+}
+
+.charsearch-search-open {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 6px;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.charsearch-search-thumb {
+  width: 38px;
+  height: 38px;
+  overflow: hidden;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.charsearch-search-thumb img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.charsearch-search-copy {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.charsearch-search-copy strong,
+.charsearch-search-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.charsearch-search-copy strong {
+  color: #eef5fa;
+  font-size: 12.5px;
+}
+
+.charsearch-search-copy span {
+  color: #93a3ad;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The last run failed: the search is kept so its cards can be fixed. */
+.charsearch-search-copy .charsearch-search-failed {
+  color: var(--amber);
+}
+
+.charsearch-search-failed svg {
+  margin-right: 4px;
+  vertical-align: -2px;
+}
+
+.charsearch-export .conversion-run-btn {
+  width: 100%;
+}
+
+/* Scene Splitter's export options float above the Format row, over the
+   lists, so opening them never pushes the Export button out of the window.
+   The panel draws the frame, so the options' own frame is dropped. */
+.charsearch-export-options {
+  position: relative;
+}
+
+/* As wide as Scene Splitter's sidebar (its controls are laid out for that
+   width), so it reaches a little over the grid. */
+.charsearch-export-popover {
+  position: absolute;
+  left: 0;
+  width: max(100%, 320px);
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  background: #0d1016;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+}
+
+.charsearch-export-popover .clip-cols-control {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+/* The one-line row that opens the export options: the chosen format in the
+   same frame as the format dropdown it opens. */
+.charsearch-export-format {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.charsearch-export-format:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+  border-color: var(--accent-border);
+}
+
+.charsearch-export-format:focus-visible {
+  outline: none;
+  border-color: var(--accent-border-strong);
+}
+
+.charsearch-export-format span {
+  color: #7f8f99;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.charsearch-export-format strong {
+  overflow: hidden;
+  color: #dce6ec;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.charsearch-export-format svg {
+  color: #93a3ad;
+}
+
+.charsearch-export-note {
+  color: var(--amber);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+/* Search and Export: the shared run button hard-codes dark text and a light
+   blue hover, which disappear on a red or dark theme. These follow Scene
+   Splitter's main buttons instead: the theme's readable text colour on the
+   accent, and a plain grey button with light text while unavailable. */
+.charsearch-search-btn,
+.charsearch-export .conversion-run-btn {
+  color: var(--theme-accent-contrast);
+}
+
+.charsearch-search-btn:hover:not(:disabled),
+.charsearch-export .conversion-run-btn:hover:not(:disabled) {
+  background: var(--accent-gradient);
+  filter: brightness(1.15);
+}
+
+.charsearch-search-btn:disabled,
+.charsearch-export .conversion-run-btn:disabled {
+  opacity: 1;
+  color: rgba(238, 243, 248, 0.42);
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+/* DEV TOOLS: development builds only. */
+.charsearch-dev {
+  display: grid;
+  gap: 7px;
+  padding: 8px 10px;
+  color: #93a3ad;
+  font-size: 11px;
+}
+
+.charsearch-dev summary {
+  cursor: pointer;
+}
+
+.charsearch-dev label {
+  display: grid;
+  gap: 3px;
+}
+
+.charsearch-dev input {
+  min-width: 0;
+  padding: 5px 7px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  color: #e8f1f6;
+  background: rgba(0, 0, 0, 0.3);
+  font-size: 11px;
+}
+
+/* ---- Found scenes ------------------------------------------ */
+
+.charsearch-results {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 6px 0 12px;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  border-radius: 12px;
+  background: rgba(8, 13, 18, 0.42);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+}
+
+.charsearch-results-bar {
+  padding-right: 6px;
+}
+
+.charsearch-results-bar {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.charsearch-results-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+
+.charsearch-results-title strong,
+.charsearch-results-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.charsearch-results-title strong {
+  color: #eef5fa;
+  font-size: 14px;
+}
+
+.charsearch-results-title span {
+  color: #93a3ad;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-select-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.charsearch-live-note {
+  margin: 0;
+  color: #93a3ad;
+  font-size: 11.5px;
+}
+
+.charsearch-grid-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.charsearch-grid-stage .clip-preview-grid-scroller {
+  inset: 0;
+  padding-right: 8px;
+}
+
+.charsearch-grid-stage .clip-preview-grid-row {
+  gap: 10px;
+  padding-bottom: 10px;
+}
+
+/* The scene playing in the preview gets a quiet outline, distinct from the
+   accent ring that marks a selected scene. */
+.charsearch-tile.is-previewing .clip-preview-tile {
+  border-color: rgba(238, 245, 250, 0.7);
+}
+
+.charsearch-grid-empty {
+  position: absolute;
+  inset: 0 6px 10px 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  border: 1px dashed rgba(255, 255, 255, 0.09);
+  border-radius: 12px;
+  color: #93a3ad;
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.charsearch-grid-empty span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 360px;
+  line-height: 1.5;
+}
+
+/* ---- Head gallery (an episode's heads, in the found-scenes column) ---- */
+
+.charsearch-gallery-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-right: 6px;
+}
+
+.charsearch-gallery-sort {
+  flex: 0 0 auto;
+}
+
+.charsearch-gallery-selection {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  min-height: 30px;
+}
+
+.charsearch-gallery-selection > span {
+  color: #dce6ec;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-gallery-selection > span.is-over {
+  color: var(--amber);
+}
+
+.charsearch-addto {
+  position: relative;
+}
+
+.charsearch-addto-menu {
+  right: 0;
+  top: 100%;
+  z-index: 20;
+}
+
+.charsearch-addto-menu button {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.charsearch-addto-room {
+  color: #7f8f99;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-headrow {
+  display: grid;
+  grid-template-columns: repeat(var(--head-cols, 5), minmax(0, 1fr));
+  gap: 8px;
+  padding: 0 8px 8px 0;
+}
+
+.charsearch-headtile {
+  position: relative;
+  aspect-ratio: 1;
+  min-width: 0;
+}
+
+.charsearch-headtile-face {
+  position: absolute;
+  inset: 0;
+  display: block;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: #050809;
+  cursor: pointer;
+  transition: border-color 140ms ease;
+}
+
+.charsearch-headtile-face:hover {
+  border-color: rgb(var(--theme-accent-rgb) / 0.56);
+}
+
+.charsearch-headtile-face:focus-visible {
+  outline: 2px solid rgb(var(--theme-accent-rgb));
+  outline-offset: 2px;
+}
+
+.charsearch-headtile-face canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 180ms ease-out;
+}
+
+.charsearch-headtile-face canvas.is-ready {
+  opacity: 1;
+}
+
+.charsearch-headtile.is-hidden canvas.is-ready {
+  opacity: 0.55;
+}
+
+.charsearch-headtile.is-selected .charsearch-headtile-face {
+  border-color: rgb(var(--theme-accent-rgb) / 0.56);
+  box-shadow: inset 0 0 0 2px var(--accent-border-strong);
+}
+
+/* The head shown on the right: a quiet outline, as for the previewed scene. */
+.charsearch-headtile.is-focused:not(.is-selected) .charsearch-headtile-face {
+  border-color: rgba(238, 245, 250, 0.7);
+}
+
+.charsearch-headtile-missing {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #5f6d76;
+  font-size: 10.5px;
+}
+
+.charsearch-headtile-reason,
+.charsearch-headtile-score {
+  position: absolute;
+  bottom: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 1.5;
+  white-space: nowrap;
+  background: rgba(8, 13, 18, 0.82);
+}
+
+.charsearch-headtile-reason {
+  left: 4px;
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #c6d2d9;
+}
+
+.charsearch-headtile-reason.is-noface {
+  color: #eef5fa;
+  background: rgb(var(--theme-accent-rgb) / 0.55);
+}
+
+.charsearch-headtile-score {
+  right: 4px;
+  color: #dce6ec;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The corner circle, smaller than on scene tiles; shown on hover and when selected. */
+.charsearch-headtile-select.clip-corner-select {
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  opacity: 0;
+}
+
+.charsearch-headtile:hover .charsearch-headtile-select,
+.charsearch-headtile-select:focus-visible,
+.charsearch-headtile-select.is-selected {
+  opacity: 1;
+}
+
+.charsearch-headpreview-still {
+  flex: 0 0 auto;
+}
+
+.charsearch-head-box.is-static {
+  pointer-events: none;
+  border-width: 2px;
+}
+
+.charsearch-headpreview-note {
+  margin: 0;
+  color: #a5b5bf;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.charsearch-headpreview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+/* ---- Big preview ------------------------------------------- */
+
+.charsearch-preview {
+  grid-column: 3;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.charsearch-preview .scene-viewer-stage {
+  flex: 0 0 auto;
+}
+
+.charsearch-preview-empty {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 8px;
+  color: #7f8f99;
+  font-size: 12.5px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.charsearch-preview-facts {
+  display: grid;
+  gap: 6px;
+  padding: 13px 14px;
+}
+
+/* ---- Heads in the previewed scene ----------------------------- */
+
+.charsearch-heads {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0 2px;
+}
+
+.charsearch-heads-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.charsearch-heads-hidden {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #a5b5bf;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.charsearch-heads-stills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.charsearch-heads-still {
+  position: relative;
+  margin: 0;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.charsearch-heads-still img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+
+.charsearch-head-box {
+  position: absolute;
+  padding: 0;
+  border: 1.5px solid rgb(var(--theme-accent-rgb) / 0.85);
+  border-radius: 3px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.charsearch-head-box:hover,
+.charsearch-head-box.is-open {
+  border-color: #eef5fa;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.charsearch-head-box.is-junk {
+  border: 1px dashed rgba(255, 255, 255, 0.35);
+  cursor: default;
+}
+
+.charsearch-head-reason {
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  padding: 0 3px;
+  border-radius: 2px;
+  color: #c6d2d9;
+  font-size: 9px;
+  line-height: 1.4;
+  white-space: nowrap;
+  background: rgba(8, 13, 18, 0.8);
+}
+
+/* No face visible (back of head): shown and clickable, dashed in the accent
+   so it reads apart from both counted heads (solid) and hidden junk (grey). */
+.charsearch-head-box.is-noface {
+  border-style: dashed;
+  border-color: rgb(var(--theme-accent-rgb) / 0.7);
+}
+
+.charsearch-head-reason.is-noface {
+  color: #eef5fa;
+  background: rgb(var(--theme-accent-rgb) / 0.55);
+}
+
+.charsearch-head-menu-warning {
+  padding: 0 8px 6px;
+  color: var(--amber);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.charsearch-head-menu {
+  position: absolute;
+  z-index: 5;
+  display: grid;
+  min-width: 150px;
+  max-width: 230px;
+  margin-top: 4px;
+  padding: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  background: #0d141a;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+}
+
+.charsearch-head-menu-title,
+.charsearch-head-menu-empty {
+  padding: 4px 8px 5px;
+  color: #7f8f99;
+  font-size: 10.5px;
+}
+
+.charsearch-head-menu button {
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 5px;
+  color: #dce6ec;
+  font-size: 12px;
+  text-align: left;
+  background: transparent;
+  cursor: pointer;
+}
+
+.charsearch-head-menu button:hover:not(:disabled) {
+  background: rgb(var(--theme-accent-rgb) / 0.16);
+}
+
+.charsearch-head-menu button:disabled {
+  color: #5f6d76;
+  cursor: default;
+}
+
+.charsearch-heads-note {
+  margin: 2px 0;
+  color: #7f8f99;
+  font-size: 11px;
+}
+
+.charsearch-preview-facts h3 {
+  margin: 0;
+  color: #eef5fa;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-preview-file {
+  margin: 0;
+  overflow: hidden;
+  color: #93a3ad;
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.charsearch-preview-facts dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 6px 0 0;
+}
+
+.charsearch-preview-facts dt {
+  color: rgba(147, 161, 173, 0.82);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.charsearch-preview-facts dd {
+  margin: 3px 0 0;
+  color: #e8f1f6;
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-fact-note {
+  color: #93a3ad;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* ---- Character cards --------------------------------------- */
+
+.charsearch-refs {
+  grid-column: 2 / 4;
+  grid-row: 2;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.charsearch-cards {
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.charsearch-card {
+  flex: 0 0 272px;
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px 10px 12px;
+  cursor: pointer;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.charsearch-card:hover:not(.is-target) {
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+/* The paste target: a solid accent edge and a faint accent wash. */
+.charsearch-card.is-target {
+  border-color: rgb(var(--theme-accent-rgb) / 0.75);
+  background: rgb(var(--theme-accent-rgb) / 0.055);
+  box-shadow: inset 0 0 0 1px rgb(var(--theme-accent-rgb) / 0.35);
+}
+
+.charsearch-card-head {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.charsearch-card-name {
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 3px 6px;
+  margin-left: -6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: #eef5fa;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 750;
+  text-overflow: ellipsis;
+}
+
+.charsearch-card-name:hover {
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.charsearch-card-name:focus {
+  outline: none;
+  border-color: rgb(var(--theme-accent-rgb) / 0.6);
+  background: rgba(0, 0, 0, 0.3);
+}
+
+.charsearch-card-remove {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: #93a3ad;
+  background: transparent;
+  cursor: pointer;
+}
+
+.charsearch-card-remove:hover {
+  color: #eef5fa;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.charsearch-card-foot {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Include / Exclude: the app's segment control, flat colours. */
+.charsearch-role {
+  flex: 0 0 auto;
+  display: inline-grid;
+  grid-template-columns: repeat(2, auto);
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.charsearch-role button {
+  min-height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 5px;
+  color: #a5b5bf;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 760;
+  cursor: pointer;
+}
+
+.charsearch-role button:hover:not(.is-active) {
+  color: #eef5fa;
+}
+
+.charsearch-card.is-include .charsearch-role button.is-active {
+  color: #eef5fa;
+  background: rgb(var(--theme-accent-rgb) / 0.24);
+}
+
+.charsearch-card.is-exclude .charsearch-role button.is-active {
+  color: #ffe4ea;
+  background: rgb(251 113 133 / 0.26);
+}
+
+.charsearch-card.is-exclude .charsearch-ref img {
+  filter: saturate(0.55);
+}
+
+.charsearch-card-hint {
+  min-width: 0;
+  overflow: hidden;
+  color: #7f8f99;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.charsearch-card.is-target .charsearch-card-hint {
+  color: #dbe6ee;
+}
+
+.charsearch-card-hint kbd,
+.charsearch-card-add kbd {
+  padding: 1px 5px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  color: #c6d2dc;
+  background: rgba(255, 255, 255, 0.05);
+  font: inherit;
+  font-size: 10.5px;
+}
+
+.charsearch-card-add {
+  flex: 0 0 132px;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 6px;
+  padding: 10px;
+  border: 1px dashed rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  color: #a5b5bf;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 750;
+  cursor: pointer;
+  transition: border-color 160ms ease, color 160ms ease;
+}
+
+.charsearch-card-add:hover {
+  border-color: rgb(var(--theme-accent-rgb) / 0.5);
+  color: #eef5fa;
+}
+
+.charsearch-card-add small {
+  color: #7f8f99;
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.charsearch-refs-row {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  /* A card holds up to 10 pictures: past four they scroll sideways in the card. */
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.charsearch-ref,
+.charsearch-ref-add {
+  position: relative;
+  flex: 0 0 auto;
+  width: 56px;
+  height: 56px;
+  margin: 0;
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+.charsearch-ref-pending {
+  display: grid;
+  place-items: center;
+  color: #a5b5bf;
+}
+
+.charsearch-ref {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.charsearch-ref.is-refused {
+  border-color: var(--rose);
+}
+
+/* Left out of the search: dimmed, so the pictures that count stand out. */
+.charsearch-ref.is-refused img {
+  opacity: 0.45;
+}
+
+.charsearch-ref img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.charsearch-ref-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+  color: #eef5fa;
+  background: rgba(15, 20, 24, 0.82);
+  cursor: pointer;
+}
+
+.charsearch-ref-remove:hover {
+  border-color: rgba(255, 255, 255, 0.4);
+  background: rgba(15, 20, 24, 0.95);
+}
+
+.charsearch-ref-add {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 3px;
+  padding: 0;
+  border: 1px dashed rgba(255, 255, 255, 0.16);
+  color: #a5b5bf;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 160ms ease, color 160ms ease;
+}
+
+.charsearch-ref-add:hover:not(:disabled) {
+  border-color: rgb(var(--theme-accent-rgb) / 0.5);
+  color: #eef5fa;
+}
+
+.charsearch-ref-add:disabled {
+  cursor: not-allowed;
+}
+
+.charsearch-refs-action {
+  width: 200px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+/* Who is in the previewed scene, one row per character. */
+.charsearch-preview-cast {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.charsearch-preview-cast li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 72px;
+  align-items: baseline;
+  gap: 10px;
+  color: #93a3ad;
+  font-size: 12.5px;
+}
+
+.charsearch-cast-name {
+  overflow: hidden;
+  color: #c6d2dc;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.charsearch-cast-role {
+  color: #7f8f99;
+  font-size: 11px;
+}
+
+.charsearch-cast-score {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-preview-cast li.is-include.is-present .charsearch-cast-score {
+  color: #eef5fa;
+  font-weight: 750;
+}
+
+.charsearch-preview-cast li.is-exclude.is-present .charsearch-cast-score {
+  color: #f4a3b4;
+  font-weight: 750;
+}
+
+.charsearch-refs-note,
+.charsearch-refs-warning,
+.charsearch-refs-problem {
+  min-width: 0;
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.charsearch-refs-note {
+  color: #93a3ad;
+}
+
+.charsearch-refs-problem {
+  color: #f4a3b4;
+}
+
+/* The head gallery could not be read: the reason, then Retry. */
+.charsearch-gallery-error {
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* The search ran, without the marked pictures. */
+.charsearch-refs-warning {
+  color: var(--amber);
+}
+
+.charsearch-search-btn {
+  flex: 0 0 auto;
+  min-height: 34px;
+}
+
+/* ---- Narrow windows ---------------------------------------- */
+/* Below ~1100px of page width the preview drops under the grid so the
+   three tile columns keep a usable size. */
+@container charsearch (max-width: 1100px) {
+  .charsearch-layout {
+    grid-template-columns: minmax(200px, 220px) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto auto;
+  }
+
+  .charsearch-side {
+    grid-row: 1 / 4;
+  }
+
+  .charsearch-preview {
+    grid-column: 2;
+    grid-row: 2;
+    flex-direction: row;
+    max-height: 210px;
+  }
+
+  .charsearch-preview .scene-viewer-stage {
+    width: auto;
+    height: 100%;
+  }
+
+  .charsearch-refs {
+    grid-column: 2;
+    grid-row: 3;
+  }
+}

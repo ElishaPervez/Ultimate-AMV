@@ -9,6 +9,8 @@ export type AudioStatus = {
     fp16_capable: boolean;
     provider: string;
     vram?: string | null;
+    /** Where the ONNX features (Character Search, BG Remover, Kim Vocal 2) really run. */
+    onnx_device?: "gpu" | "cpu";
   };
   dependencies: {
     audio_separator: boolean;
@@ -20,6 +22,8 @@ export type AudioStatus = {
     onnxruntime_version?: string | null;
     runtime_ready: boolean;
     ready: boolean;
+    /** The graphics card runtime is the wrong build (or missing) and the repair would replace it. */
+    gpu_runtime_repair?: boolean;
   };
   model_name: string;
 };

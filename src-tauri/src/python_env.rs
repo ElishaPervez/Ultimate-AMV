@@ -92,9 +92,24 @@ pub(crate) fn find_tool(root: &Path, name: &str) -> PathBuf {
     tools_dir_path(root).join(format!("{name}.exe"))
 }
 
+/// One id per app launch (process id plus start time). Sidecars use it to
+/// remember something until the app restarts: a failed graphics card runtime
+/// download is not retried by every job of the same session.
+pub(crate) fn app_session_id() -> &'static str {
+    static SESSION: OnceLock<String> = OnceLock::new();
+    SESSION.get_or_init(|| {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        format!("{}-{started}", std::process::id())
+    })
+}
+
 pub(crate) fn python_sidecar_env() -> Vec<(&'static str, std::ffi::OsString)> {
     let mut env: Vec<(&'static str, std::ffi::OsString)> =
         vec![("ULTIMATE_AMV_STATE_DIR", crate::app_state_dir().into_os_string())];
+    env.push(("ULTIMATE_AMV_APP_SESSION", app_session_id().into()));
     if let Some(dir) = TOOLS_DIR_OVERRIDE.get() {
         env.push(("ULTIMATE_AMV_TOOLS_DIR", dir.clone().into_os_string()));
     }
@@ -437,6 +452,16 @@ pub(crate) fn run_deadframe_cli(args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_sidecar_gets_the_same_app_session_id() {
+        let session = |env: Vec<(&'static str, std::ffi::OsString)>| {
+            env.into_iter().find(|(key, _)| *key == "ULTIMATE_AMV_APP_SESSION").map(|(_, value)| value)
+        };
+        let first = session(python_sidecar_env()).expect("session id passed to sidecars");
+        assert!(!first.is_empty());
+        assert_eq!(session(python_sidecar_env()), Some(first));
+    }
 
     #[test]
     fn setup_error_payloads_reach_the_user_as_a_sentence() {

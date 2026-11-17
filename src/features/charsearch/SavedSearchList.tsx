@@ -1,0 +1,79 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { AlertTriangle, Search, Trash2 } from "lucide-react";
+import type { CharSavedSearch } from "../../types/charsearch";
+
+/** Saved searches, newest first. Opening one replays its saved scores. A
+ * search whose last run failed shows why, so its cards can be fixed. */
+export function SavedSearchList({
+  searches,
+  shownSearchId,
+  shownMatches,
+  onOpen,
+  onDelete,
+}: {
+  searches: CharSavedSearch[];
+  shownSearchId: string | null;
+  shownMatches: number | null;
+  onOpen: (searchId: string) => void;
+  onDelete: (searchId: string) => void;
+}) {
+  if (searches.length === 0) {
+    return (
+      <div className="charsearch-list-empty">
+        <Search size={20} aria-hidden="true" />
+        <span>Searches you run are kept here. Paste a picture of a character below to start one.</span>
+      </div>
+    );
+  }
+  return (
+    <div className="charsearch-search-list" role="list">
+      {searches.map((search) => {
+        const shown = search.id === shownSearchId;
+        const thumb = search.characters[0]?.references[0];
+        const pictures = search.characters[0]?.references.length ?? 0;
+        const what = search.characters.length > 1
+          ? `${search.characters.length} characters`
+          : `${pictures} picture${pictures === 1 ? "" : "s"}`;
+        return (
+          <div key={search.id} role="listitem" className={`charsearch-search${shown ? " is-active" : ""}`}>
+            <button
+              type="button"
+              className="charsearch-search-open"
+              aria-pressed={shown}
+              onClick={() => onOpen(search.id)}
+            >
+              <span className="charsearch-search-thumb">
+                {thumb && <img src={convertFileSrc(thumb)} alt="" />}
+              </span>
+              <span className="charsearch-search-copy">
+                <strong>{search.name}</strong>
+                {search.error ? (
+                  <span className="charsearch-search-failed" title={search.error}>
+                    <AlertTriangle size={12} aria-hidden="true" />
+                    Did not run: {search.error}
+                  </span>
+                ) : (
+                  <span>
+                    {shown && shownMatches != null
+                      ? `${shownMatches} scene${shownMatches === 1 ? "" : "s"} shown`
+                      : what}
+                    {search.excludedEpisodes.length > 0 ? ", some episodes left out" : ""}
+                  </span>
+                )}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="interpolate-remove"
+              aria-label={`Delete the search ${search.name}`}
+              title="Delete search"
+              onClick={() => onDelete(search.id)}
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}

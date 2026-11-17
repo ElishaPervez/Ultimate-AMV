@@ -1,7 +1,15 @@
 import React from "react";
 import { AlertTriangle, CheckCircle2, Cpu, Loader2, Trash2, Zap } from "lucide-react";
+import { formatBytes } from "../../lib/format";
 import type { AppConfig } from "../../types/app";
 import type { AudioSetupProgress, AudioStatus } from "../../types/audio";
+
+/** The repair button's name. The backend's repair message names it too
+ * (REPAIR_BUTTON in backend/amv_audio/hardware.py): keep them the same. */
+const REPAIR_BUTTON = "Repair graphics card engine";
+
+/** What Clear cache would free now (`app_cache_size`). */
+export type CacheSize = { bytes: number; characterSearchBytes: number };
 
 interface EngineSettingsProps {
   status: AudioStatus | null;
@@ -13,10 +21,12 @@ interface EngineSettingsProps {
   setupNotice: string | null;
   error: string | null;
   setupLogRef: React.RefObject<HTMLPreElement | null>;
-  switchMode: (mode: "cpu" | "gpu") => void;
+  /** repair: the GPU button is the graphics card repair (same setup run, repair wording). */
+  switchMode: (mode: "cpu" | "gpu", repair?: boolean) => void;
   clearingCache: boolean;
   cacheNotice: string | null;
   cacheError: string | null;
+  cacheSize?: CacheSize | null;
   clearCache: () => void;
 }
 
@@ -34,6 +44,7 @@ export function EngineSettings({
   clearingCache,
   cacheNotice,
   cacheError,
+  cacheSize = null,
   clearCache,
 }: EngineSettingsProps) {
   const rawMode = backendConfig?.setup_type ?? "cpu";
@@ -47,7 +58,12 @@ export function EngineSettings({
       ? "cpu"
       : null;
   const currentMode = installedMode ?? rawMode;
-  const gpuAllSet = installedMode === "gpu" && depsReady && hasGpu;
+  // GPU engine installed, but its graphics card runtime is the wrong build:
+  // Character Search, BG Remover and vocal separation run on the processor
+  // until it is replaced. The GPU button becomes the repair (the same setup
+  // run as the startup screen's repair).
+  const gpuNeedsRepair = installedMode === "gpu" && hasGpu && status?.dependencies.gpu_runtime_repair === true;
+  const gpuAllSet = installedMode === "gpu" && depsReady && hasGpu && !gpuNeedsRepair;
   const cpuAllSet = installedMode === "cpu" && depsReady;
 
   return (
@@ -78,7 +94,9 @@ export function EngineSettings({
           </div>
 
           <div className="deps-badge">
-            {depsReady && installedMode ? (
+            {gpuNeedsRepair ? (
+              <span className="deps-badge-missing">Needs repair</span>
+            ) : depsReady && installedMode ? (
               <span className="deps-badge-ready">{installedMode.toUpperCase()} READY</span>
             ) : (
               <span className="deps-badge-missing">Not installed</span>
@@ -113,18 +131,19 @@ export function EngineSettings({
           <button
             type="button"
             className={`install-btn spring-motion ${currentMode === "gpu" ? "is-primary accent-glow" : "is-secondary"}`}
-            onClick={() => switchMode("gpu")}
+            onClick={() => (gpuNeedsRepair ? switchMode("gpu", true) : switchMode("gpu"))}
             disabled={settingsChecking || gpuAllSet || setupRunning !== null || gpuSetupBlocked}
             title={
               settingsChecking ? "Checking graphics card..." :
-                gpuAllSet ? "GPU mode is ready" :
-                  gpuSetupBlocked ? "Compatible graphics card not found" :
-                    "Switch to GPU mode (Faster)"
+                gpuNeedsRepair ? "Download the correct graphics card files (333 MB) so these features use the graphics card again" :
+                  gpuAllSet ? "GPU mode is ready" :
+                    gpuSetupBlocked ? "Compatible graphics card not found" :
+                      "Switch to GPU mode (Faster)"
             }
           >
             <Zap size={16} strokeWidth={2.3} />
-            <span>{settingsChecking ? "Checking GPU" : gpuAllSet ? "GPU ready" : "Switch to GPU"}</span>
-            <small>{settingsChecking ? "Please wait" : gpuAllSet ? "Already set up" : hasGpu ? "NVIDIA GPU : faster" : "Compatible graphics card not found"}</small>
+            <span>{settingsChecking ? "Checking GPU" : gpuNeedsRepair ? REPAIR_BUTTON : gpuAllSet ? "GPU ready" : "Switch to GPU"}</span>
+            <small>{settingsChecking ? "Please wait" : gpuNeedsRepair ? "333 MB download, no restart" : gpuAllSet ? "Already set up" : hasGpu ? "NVIDIA GPU : faster" : "Compatible graphics card not found"}</small>
           </button>
 
           <button
@@ -146,7 +165,7 @@ export function EngineSettings({
             <span>
               {setupProgress?.phase === "verify"
                 ? "Verifying GPU/CPU engine..."
-                : `Installing ${setupRunning === "gpu" ? "GPU" : "CPU"} engine${setupProgress && setupProgress.total > 0 ? ` : step ${setupProgress.step}/${setupProgress.total}` : ""}`}
+                : `${setupRunning === "gpu" && gpuNeedsRepair ? "Repairing graphics card" : `Installing ${setupRunning === "gpu" ? "GPU" : "CPU"}`} engine${setupProgress && setupProgress.total > 0 ? ` : step ${setupProgress.step}/${setupProgress.total}` : ""}`}
             </span>
           </div>
         )}
@@ -174,9 +193,18 @@ export function EngineSettings({
         <div className="settings-group-header">Storage</div>
         <div className="setting-row">
           <div className="setting-info">
-            <span className="setting-label">Saved video previews</span>
+            <span className="setting-label">Saved video previews and scans</span>
             <span className="setting-desc">
-              Saved video loops used when showing previews. Safe to clear &mdash; they will be created again when needed.
+              Saved video loops used when showing previews, and Character Search&apos;s saved episode scans. Safe to
+              clear: previews are made again when needed, and Character Search scans its episodes again when you
+              press Resume on that page.
+              {cacheSize && cacheSize.bytes > 0 && (
+                <>
+                  {" "}Using {formatBytes(cacheSize.bytes)} now
+                  {cacheSize.characterSearchBytes > 0 ? `, of which Character Search scans ${formatBytes(cacheSize.characterSearchBytes)}` : ""}.
+                </>
+              )}
+              {cacheSize && cacheSize.bytes <= 0 && " Nothing saved right now."}
             </span>
           </div>
           <button

@@ -1,0 +1,1029 @@
+import React from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import { FilePlus2, Loader2, Pause, Play, Plus, Trash2, Upload, X } from "lucide-react";
+import { formatBytes } from "../../lib/format";
+import { logFrontend, safeLogValue } from "../../lib/log";
+import { normalizeSelectedPaths } from "../../lib/paths";
+import { useFileDrop } from "../../lib/useFileDrop";
+import { isSupportedVideoPath, VIDEO_EXTENSIONS } from "../../lib/videoPaths";
+import { applySelectionClick, toggleOne, type GridSelection, type SelectionModifiers } from "../../lib/gridSelection";
+import { readBridgeError } from "../../utils/bridge";
+import { episodeTag } from "../../lib/episode";
+import type { CharCharacter, CharHead, CharRole, HeadGalleryData } from "../../types/charsearch";
+import {
+  deviceLabel,
+  elapsedSeconds,
+  foundLabel,
+  formatDuration,
+  formatElapsed,
+  stepLabel,
+  pictureProblems,
+  sceneVerdict,
+  searchNameFor,
+  visibleResults,
+  type CastMember,
+  type SceneResult,
+} from "./charSearchResults";
+import { CharacterCards, MAX_CHARACTERS, MAX_PICTURES } from "./CharacterCards";
+import { EpisodeList } from "./EpisodeList";
+import { HeadGallery } from "./HeadGallery";
+import { galleryTiles, headId, hiddenCount, similarTiles, type GallerySort } from "./galleryTiles";
+import { HeadPreviewPane } from "./HeadPreviewPane";
+import { headPng } from "./headThumbs";
+import { ResultsGrid } from "./ResultsGrid";
+import { SavedSearchList } from "./SavedSearchList";
+import { SceneExport } from "./SceneExport";
+import { ScenePreviewPane } from "./ScenePreviewPane";
+import { useCharSearchState } from "./useCharSearchState";
+
+const PICTURE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "bmp"];
+const STRICTNESS_KEY = "charsearch.strictness";
+const DEFAULT_STRICTNESS = 0.5; // CCIP's published cutoff
+const EMPTY_SELECTION: GridSelection = { selected: new Set(), anchor: null };
+
+function readStrictness(): number {
+  try {
+    const value = Number(window.localStorage.getItem(STRICTNESS_KEY));
+    return Number.isFinite(value) && value > 0 && value < 1 ? value : DEFAULT_STRICTNESS;
+  } catch {
+    return DEFAULT_STRICTNESS;
+  }
+}
+
+/** The page's own limit for reading an episode's heads. The desktop shell
+ * already stops a stuck gallery job after 2 minutes with a message; this
+ * covers the case where even that answer never arrives, so the spinner
+ * always ends in a message with Retry. */
+const GALLERY_PAGE_LIMIT_MS = 150_000;
+const GALLERY_TIMEOUT_MESSAGE = "Reading the heads did not finish in time. Press Retry to try again.";
+
+const ONLY_KEY = "charsearch.onlyThese";
+const FACE_KEY = "charsearch.faceVisible";
+const GALLERY_SORT_KEY = "charsearch.gallerySort";
+
+function readGallerySort(): GallerySort {
+  try {
+    return window.localStorage.getItem(GALLERY_SORT_KEY) === "look" ? "look" : "scene";
+  } catch {
+    return "scene";
+  }
+}
+
+function readFlag(key: string): boolean {
+  try {
+    return window.localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeFlag(key: string, value: boolean) {
+  try {
+    window.localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    // Not remembered; the switch still works for this session.
+  }
+}
+
+function isPicturePath(path: string): boolean {
+  const ext = path.split(".").pop()?.toLowerCase() ?? "";
+  return PICTURE_EXTENSIONS.includes(ext);
+}
+
+function sameList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+/** Same characters with the same pictures, card by card (names and roles may differ). */
+function samePictures(a: CharCharacter[], b: CharCharacter[]): boolean {
+  return a.length === b.length && a.every((card, index) => sameList(card.references, b[index].references));
+}
+
+function sameDetails(a: CharCharacter[], b: CharCharacter[]): boolean {
+  return a.length === b.length && a.every((card, index) => card.name === b[index].name && card.role === b[index].role);
+}
+
+let cardCounter = 0;
+function newCardId(): string {
+  cardCounter += 1;
+  return `char-${Date.now()}-${cardCounter}`;
+}
+
+/** "Character N" with the smallest N no card uses yet. */
+function nextCardName(cards: CharCharacter[]): string {
+  const used = new Set(cards.map((card) => card.name.trim()));
+  let number = 1;
+  while (used.has(`Character ${number}`)) number += 1;
+  return `Character ${number}`;
+}
+
+function cardLabel(card: CharCharacter): string {
+  return card.name.trim() || "This character";
+}
+
+/**
+ * Character Search: find every scene where a character appears, across the
+ * episodes added to this page. Episodes scan in the background one at a time;
+ * a search compares the pasted pictures against the saved scans, so results
+ * arrive in seconds for scanned episodes and live for the one still scanning.
+ */
+export function CharacterSearchPanel({
+  active,
+  galleryLimitMs = GALLERY_PAGE_LIMIT_MS,
+}: {
+  active: boolean;
+  /** Tests only: a shorter page-side limit for reading the heads. */
+  galleryLimitMs?: number;
+}) {
+  const { snapshot, shownSearchId, results, run, error, actions } = useCharSearchState();
+  const [tab, setTab] = React.useState<"searches" | "episodes">("episodes");
+  const [threshold, setThreshold] = React.useState(readStrictness);
+  const [only, setOnly] = React.useState(() => readFlag(ONLY_KEY));
+  const changeOnly = React.useCallback((value: boolean) => {
+    setOnly(value);
+    writeFlag(ONLY_KEY, value);
+  }, []);
+  const [faceVisible, setFaceVisible] = React.useState(() => readFlag(FACE_KEY));
+  const changeFaceVisible = React.useCallback((value: boolean) => {
+    setFaceVisible(value);
+    writeFlag(FACE_KEY, value);
+  }, []);
+  // The character cards along the bottom (the search being edited).
+  const [cards, setCards] = React.useState<CharCharacter[]>([]);
+  const [targetId, setTargetId] = React.useState<string | null>(null);
+  const [draftSearchId, setDraftSearchId] = React.useState<string | null>(null);
+  const [selection, setSelection] = React.useState<GridSelection>(EMPTY_SELECTION);
+  const [previewKey, setPreviewKey] = React.useState<string | null>(null);
+  const [pastingInto, setPastingInto] = React.useState<string | null>(null);
+
+  const episodes = React.useMemo(() => snapshot?.episodes ?? [], [snapshot]);
+  const searches = snapshot?.searches ?? [];
+  const shownSearch = searches.find((search) => search.id === shownSearchId) ?? null;
+  const episodePaths = React.useMemo(() => new Map(episodes.map((e) => [e.id, e.path])), [episodes]);
+  const episodeOrder = React.useMemo(() => episodes.map((e) => e.id), [episodes]);
+  const excluded = React.useMemo(() => new Set(shownSearch?.excludedEpisodes ?? []), [shownSearch]);
+
+  // The paste target: the clicked card, or the first card.
+  const pasteTarget = cards.some((card) => card.id === targetId) ? targetId : cards[0]?.id ?? null;
+  const cardsRef = React.useRef(cards);
+  cardsRef.current = cards;
+  const pasteTargetRef = React.useRef(pasteTarget);
+  pasteTargetRef.current = pasteTarget;
+
+  // While the cards hold the shown search's pictures, their names and
+  // Include / Exclude settings apply to the results at once (no new job:
+  // every scene line already has each character's score).
+  const draftMatchesShown = Boolean(
+    shownSearch && draftSearchId === shownSearch.id && samePictures(cards, shownSearch.characters),
+  );
+  const castSource = shownSearch ? (draftMatchesShown ? cards : shownSearch.characters) : null;
+  const castKey = castSource ? castSource.map((card) => `${card.role}:${card.name}`).join("|") : "";
+  const cast = React.useMemo<CastMember[] | undefined>(
+    () => castSource?.map((card) => ({ name: card.name.trim() || "Character", role: card.role })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [castKey],
+  );
+
+  const shown = React.useMemo(
+    () => visibleResults(results.values(), { threshold, episodeOrder, excluded, cast, only, faceVisible }),
+    [results, threshold, episodeOrder, excluded, cast, only, faceVisible],
+  );
+  const foundLabels = React.useMemo(() => {
+    const labels = new Map<string, string>();
+    if (!cast) return labels;
+    for (const result of shown) labels.set(result.key, foundLabel(sceneVerdict(result, cast, threshold).found));
+    return labels;
+  }, [shown, cast, threshold]);
+  const scoredCount = React.useMemo(() => {
+    let count = 0;
+    for (const result of results.values()) {
+      if (result.status !== "error" && episodePaths.has(result.episodeId) && !excluded.has(result.episodeId)) count += 1;
+    }
+    return count;
+  }, [results, episodePaths, excluded]);
+  const shownIds = React.useMemo(() => shown.map((result) => result.key), [shown]);
+  const previewResult: SceneResult | null = previewKey ? results.get(previewKey) ?? null : null;
+
+  // A different search starts with nothing selected or previewed.
+  React.useEffect(() => {
+    setSelection(EMPTY_SELECTION);
+    setPreviewKey(null);
+  }, [shownSearchId]);
+
+  // The first visit with episodes but no searches lands on the list that matters.
+  const tabChosen = React.useRef(false);
+  React.useEffect(() => {
+    if (!snapshot || tabChosen.current) return;
+    tabChosen.current = true;
+    setTab(snapshot.searches.length > 0 ? "searches" : "episodes");
+  }, [snapshot]);
+
+  function changeThreshold(value: number) {
+    setThreshold(value);
+    try {
+      window.localStorage.setItem(STRICTNESS_KEY, String(value));
+    } catch {
+      // Not saved; the slider still works for this session.
+    }
+  }
+
+  // -- episodes ---------------------------------------------------------------
+
+  async function pickEpisodes() {
+    const picked = await open({
+      multiple: true,
+      filters: [{ name: "Episodes", extensions: VIDEO_EXTENSIONS.map((ext) => ext.replace(/^\./, "")) }],
+    });
+    await actions.addEpisodes(normalizeSelectedPaths(picked));
+  }
+
+  // -- character cards --------------------------------------------------------
+
+  /** Whether a card can take another picture; says why not when it cannot. */
+  const hasRoom = React.useCallback((cardId: string | null) => {
+    const card = cardId ? cardsRef.current.find((item) => item.id === cardId) : undefined;
+    if (!card) return cardsRef.current.length < MAX_CHARACTERS;
+    if (card.references.length < MAX_PICTURES) return true;
+    actions.showError(`${cardLabel(card)} already has ${MAX_PICTURES} pictures. Remove one first, or click another character.`);
+    return false;
+  }, [actions]);
+
+  /** Add pictures to one card. With no card (none yet, or it was removed)
+   * the pictures start a new Include card, which becomes the paste target. */
+  const addPicturesTo = React.useCallback((cardId: string | null, paths: string[]) => {
+    if (paths.length === 0) return;
+    const exists = Boolean(cardId && cardsRef.current.some((card) => card.id === cardId));
+    if (!exists) {
+      if (cardsRef.current.length >= MAX_CHARACTERS) return;
+      const fresh: CharCharacter = {
+        id: newCardId(),
+        name: nextCardName(cardsRef.current),
+        role: "include",
+        references: [...new Set(paths)].slice(0, MAX_PICTURES),
+      };
+      cardsRef.current = [...cardsRef.current, fresh];
+      setCards(cardsRef.current);
+      setTargetId(fresh.id);
+      return;
+    }
+    setCards((current) => current.map((card) => {
+      if (card.id !== cardId) return card;
+      const added = paths.filter((path) => !card.references.includes(path));
+      return { ...card, references: [...card.references, ...added].slice(0, MAX_PICTURES) };
+    }));
+  }, []);
+
+  /** A head picked from a scan (the gallery, or "Add to <card>" in the scene
+   * preview): its cut-out (the same padded crop the search compares) is saved
+   * as the card's picture, together with where the head came from, so the
+   * search uses the head the scan already found instead of looking for a
+   * head inside the cut-out again. Pressing Search applies it. */
+  async function saveHeadPicture(still: string, head: { frame: number; cutout: number; cropBox: number[] }): Promise<string> {
+    const data = Array.from(await headPng(still, head.cropBox));
+    return invoke<string>("charsearch_save_head_reference", {
+      data,
+      head: { still, frame: head.frame, cutout: head.cutout, cropBox: head.cropBox.map((value) => Math.round(value)) },
+    });
+  }
+
+  async function addHeadToCard(cardId: string, still: string, head: CharHead) {
+    if (!head.cropBox || !hasRoom(cardId)) return;
+    setPastingInto(cardId);
+    try {
+      const path = await saveHeadPicture(still, { frame: head.frame, cutout: head.cutout, cropBox: head.cropBox });
+      addPicturesTo(cardId, [path]);
+      setTargetId(cardId);
+    } catch (cause) {
+      logFrontend("warn", "frontend.charsearch.addHead.error", "Could not add a head to a card", { error: safeLogValue(cause) });
+      actions.showError(cause instanceof Error ? cause.message : readBridgeError(cause));
+    } finally {
+      setPastingInto(null);
+    }
+  }
+
+  // -- head gallery -----------------------------------------------------------
+
+  const [galleryEpisodeId, setGalleryEpisodeId] = React.useState<string | null>(null);
+  const [gallery, setGallery] = React.useState<HeadGalleryData | null>(null);
+  const [galleryLoading, setGalleryLoading] = React.useState(false);
+  const [galleryError, setGalleryError] = React.useState<string | null>(null);
+  const [gallerySort, setGallerySort] = React.useState<GallerySort>(readGallerySort);
+  const [showHiddenHeads, setShowHiddenHeads] = React.useState(false);
+  const [similarTo, setSimilarTo] = React.useState<number | null>(null);
+  const [headSelection, setHeadSelection] = React.useState<GridSelection>(EMPTY_SELECTION);
+  const [headFocus, setHeadFocus] = React.useState<number | null>(null);
+  const galleryRequest = React.useRef(0);
+
+  const loadGallery = React.useCallback(async (episodeId: string) => {
+    const request = ++galleryRequest.current;
+    setGalleryLoading(true);
+    setGalleryError(null);
+    let timer: number | undefined;
+    try {
+      const limit = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => reject(new Error(GALLERY_TIMEOUT_MESSAGE)), galleryLimitMs);
+      });
+      const data = await Promise.race([invoke<HeadGalleryData>("charsearch_gallery", { episodeId }), limit]);
+      if (request === galleryRequest.current) setGallery(data);
+    } catch (cause) {
+      if (request !== galleryRequest.current) return;
+      logFrontend("warn", "frontend.charsearch.gallery.error", "Could not read the heads", { error: safeLogValue(cause) });
+      setGallery(null);
+      setGalleryError(cause instanceof Error && cause.message === GALLERY_TIMEOUT_MESSAGE ? cause.message : readBridgeError(cause));
+    } finally {
+      window.clearTimeout(timer);
+      if (request === galleryRequest.current) setGalleryLoading(false);
+    }
+  }, [galleryLimitMs]);
+
+  function openGallery(episodeId: string) {
+    setGalleryEpisodeId(episodeId);
+    setHeadSelection(EMPTY_SELECTION);
+    setHeadFocus(null);
+    setSimilarTo(null);
+    if (gallery?.episodeId !== episodeId) setGallery(null);
+    void loadGallery(episodeId);
+  }
+
+  function closeGallery() {
+    galleryRequest.current += 1;
+    setGalleryEpisodeId(null);
+    setGalleryLoading(false);
+    setGalleryError(null);
+    setSimilarTo(null);
+    setHeadFocus(null);
+  }
+
+  function changeGallerySort(sort: GallerySort) {
+    setGallerySort(sort);
+    try {
+      window.localStorage.setItem(GALLERY_SORT_KEY, sort);
+    } catch {
+      // Not remembered; the order still changes for this session.
+    }
+  }
+
+  // The gallery's episode was removed: back to the found scenes.
+  const galleryEpisode = episodes.find((episode) => episode.id === galleryEpisodeId) ?? null;
+  React.useEffect(() => {
+    if (galleryEpisodeId && !galleryEpisode) closeGallery();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [galleryEpisodeId, galleryEpisode]);
+
+  // The face check finished while the gallery was open: read it again so
+  // backs of heads move under "Show hidden".
+  React.useEffect(() => {
+    if (galleryEpisode?.facesDone && gallery && gallery.episodeId === galleryEpisode.id && !gallery.facesDone && !galleryLoading) {
+      void loadGallery(galleryEpisode.id);
+    }
+  }, [galleryEpisode, gallery, galleryLoading, loadGallery]);
+
+  const galleryData = gallery && gallery.episodeId === galleryEpisodeId ? gallery : null;
+  const headTiles = React.useMemo(() => {
+    if (!galleryData) return [];
+    return similarTo != null
+      ? similarTiles(galleryData, similarTo, showHiddenHeads)
+      : galleryTiles(galleryData, gallerySort, showHiddenHeads);
+  }, [galleryData, similarTo, gallerySort, showHiddenHeads]);
+  const headIds = React.useMemo(() => headTiles.map((tile) => headId(tile.index)), [headTiles]);
+  const hiddenHeads = React.useMemo(() => (galleryData ? hiddenCount(galleryData) : 0), [galleryData]);
+
+  const headSelectionRef = React.useRef(headSelection);
+  headSelectionRef.current = headSelection;
+  const onHeadClick = React.useCallback((index: number, modifiers: SelectionModifiers) => {
+    const next = applySelectionClick(headSelectionRef.current, headIds, headId(index), modifiers);
+    if (next) setHeadSelection(next);
+    else setHeadFocus(index);
+  }, [headIds]);
+  const onHeadToggle = React.useCallback((index: number) => {
+    setHeadSelection((current) => toggleOne(current, headId(index)));
+  }, []);
+
+  /** The selected heads become pictures: on a new Include card (cardId null)
+   * or one more set of pictures on an existing card. Each is cut and saved
+   * exactly like "Add to card" in the scene preview; Search applies them. */
+  async function addSelectedHeads(cardId: string | null) {
+    if (!galleryData) return;
+    const indices = [...headSelection.selected].map(Number).filter((index) => galleryData.heads[index]).sort((a, b) => a - b);
+    if (indices.length === 0) return;
+    const card = cardId ? cardsRef.current.find((item) => item.id === cardId) : undefined;
+    if (cardId && !card) return;
+    if (!card && cardsRef.current.length >= MAX_CHARACTERS) {
+      actions.showError(`A search holds ${MAX_CHARACTERS} characters. Remove one first, or add these heads to an existing card.`);
+      return;
+    }
+    const room = card ? MAX_PICTURES - card.references.length : MAX_PICTURES;
+    if (indices.length > room) {
+      actions.showError(card
+        ? `${cardLabel(card)} has room for ${room} more picture${room === 1 ? "" : "s"}. Select fewer heads, or remove pictures from the card first.`
+        : `A card holds ${MAX_PICTURES} pictures. Select ${MAX_PICTURES} heads or fewer.`);
+      return;
+    }
+    setPastingInto(cardId ?? "new");
+    try {
+      const paths: string[] = [];
+      for (const index of indices) {
+        const head = galleryData.heads[index];
+        const crop = head.cropBox ?? head.box;
+        const still = galleryData.stills[head.still];
+        if (!crop || !still) continue;
+        paths.push(await saveHeadPicture(still, { frame: head.frame, cutout: head.cutout, cropBox: crop }));
+      }
+      addPicturesTo(cardId, paths);
+      if (cardId) setTargetId(cardId);
+      setHeadSelection(EMPTY_SELECTION);
+    } catch (cause) {
+      logFrontend("warn", "frontend.charsearch.addHeads.error", "Could not add heads to a card", { error: safeLogValue(cause) });
+      actions.showError(cause instanceof Error ? cause.message : readBridgeError(cause));
+    } finally {
+      setPastingInto(null);
+    }
+  }
+
+  async function importPictures(cardId: string | null, paths: string[]) {
+    const copies: string[] = [];
+    for (const path of paths.slice(0, MAX_PICTURES)) {
+      try {
+        copies.push(await invoke<string>("charsearch_import_reference", { path }));
+      } catch (cause) {
+        actions.showError(readBridgeError(cause));
+      }
+    }
+    addPicturesTo(cardId, copies);
+  }
+
+  async function pickPictures(cardId: string) {
+    setTargetId(cardId);
+    const picked = await open({
+      multiple: true,
+      filters: [{ name: "Pictures", extensions: PICTURE_EXTENSIONS }],
+    });
+    await importPictures(cardId, normalizeSelectedPaths(picked));
+  }
+
+  function addCard() {
+    if (cardsRef.current.length >= MAX_CHARACTERS) return;
+    const fresh: CharCharacter = { id: newCardId(), name: nextCardName(cardsRef.current), role: "include", references: [] };
+    cardsRef.current = [...cardsRef.current, fresh];
+    setCards(cardsRef.current);
+    setTargetId(fresh.id);
+  }
+
+  function updateCard(cardId: string, change: Partial<CharCharacter>) {
+    setCards((current) => current.map((card) => (card.id === cardId ? { ...card, ...change } : card)));
+  }
+
+  function removeCard(cardId: string) {
+    setCards((current) => current.filter((card) => card.id !== cardId));
+  }
+
+  // Ctrl+V anywhere on the page adds a copied picture to the selected card
+  // only (or starts a new Include card when there is none).
+  React.useEffect(() => {
+    if (!active) return undefined;
+    const onPaste = (event: ClipboardEvent) => {
+      const items = Array.from(event.clipboardData?.items ?? []);
+      const item = items.find((entry) => entry.type.startsWith("image/"));
+      const file = item?.getAsFile();
+      if (!file) return;
+      // Typing in a field: copied text still pastes as text there.
+      const target = event.target as HTMLElement | null;
+      const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable;
+      if (typing && items.some((entry) => entry.type === "text/plain")) return;
+      event.preventDefault();
+      const cardId = pasteTargetRef.current;
+      if (!hasRoom(cardId)) return;
+      setPastingInto(cardId ?? "new");
+      void (async () => {
+        try {
+          const data = Array.from(new Uint8Array(await file.arrayBuffer()));
+          const extension = file.type.split("/")[1] || "png";
+          const path = await invoke<string>("charsearch_save_pasted_reference", { data, extension });
+          addPicturesTo(cardId, [path]);
+        } catch (cause) {
+          logFrontend("warn", "frontend.charsearch.paste.error", "Could not paste a picture", { error: safeLogValue(cause) });
+          actions.showError(readBridgeError(cause));
+        } finally {
+          setPastingInto(null);
+        }
+      })();
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [active, addPicturesTo, hasRoom, actions]);
+
+  const dropZone = useFileDrop({
+    accept: (path) => isSupportedVideoPath(path) || isPicturePath(path),
+    onDrop: (paths) => {
+      const pictures = paths.filter(isPicturePath);
+      const videos = paths.filter((path) => !isPicturePath(path));
+      if (videos.length) void actions.addEpisodes(videos);
+      if (pictures.length && hasRoom(pasteTargetRef.current)) void importPictures(pasteTargetRef.current, pictures);
+    },
+  });
+
+  // -- searches ---------------------------------------------------------------
+
+  // Renames and Include / Exclude changes of the shown search are kept.
+  React.useEffect(() => {
+    if (!shownSearch || !draftMatchesShown || sameDetails(cards, shownSearch.characters)) return undefined;
+    if (cards.some((card) => !card.name.trim())) return undefined; // a name being retyped
+    const timer = window.setTimeout(() => void actions.updateCharacters(shownSearch.id, cards), 400);
+    return () => window.clearTimeout(timer);
+  }, [cards, shownSearch, draftMatchesShown, actions]);
+
+  const emptyCard = cards.find((card) => card.references.length === 0) ?? null;
+  const hasInclude = cards.some((card) => card.role === "include");
+  const canSearch = cards.length > 0 && !emptyCard && hasInclude;
+  let cardsNote: string | null = null;
+  if (cards.length === 0) {
+    cardsNote = episodes.some((episode) => episode.ready)
+      ? "Paste a clear still of the character, or pick heads from an episode with the face button in Episodes."
+      : "Use a clear still of the character taken from the anime itself.";
+  }
+  else if (emptyCard) cardsNote = `${cardLabel(emptyCard)} has no picture yet.`;
+  else if (!hasInclude) cardsNote = "Set at least one character to Include.";
+
+  // A failed search being fixed: Search runs that same entry again (the
+  // shell takes the new cards), instead of adding a second copy.
+  const fixingFailed = Boolean(shownSearch?.error && draftSearchId === shownSearch.id);
+
+  async function runSearch() {
+    if (!canSearch) return;
+    const state = await actions.startSearch(cards, searchNameFor(cards), draftMatchesShown || fixingFailed ? draftSearchId : null);
+    if (state?.activeSearchId) {
+      setDraftSearchId(state.activeSearchId);
+      setTab("searches");
+      // The found scenes take the middle column again.
+      closeGallery();
+    }
+  }
+
+  async function openSearch(searchId: string) {
+    const search = searches.find((item) => item.id === searchId);
+    if (search) {
+      setCards(search.characters.map((card) => ({ ...card, references: [...card.references] })));
+      setTargetId(search.characters[0]?.id ?? null);
+      setDraftSearchId(search.id);
+    }
+    closeGallery();
+    await actions.openSearch(searchId);
+  }
+
+  async function startNewSearch() {
+    setCards([]);
+    setTargetId(null);
+    setDraftSearchId(null);
+    await actions.newSearch();
+  }
+
+  // -- grid -------------------------------------------------------------------
+
+  const selectionRef = React.useRef(selection);
+  selectionRef.current = selection;
+  const onTileClick = React.useCallback((result: SceneResult, modifiers: SelectionModifiers) => {
+    const next = applySelectionClick(selectionRef.current, shownIds, result.key, modifiers);
+    if (next) setSelection(next);
+    else setPreviewKey(result.key);
+  }, [shownIds]);
+
+  const onToggle = React.useCallback((result: SceneResult) => {
+    setSelection((current) => toggleOne(current, result.key));
+  }, []);
+
+  const selectedShown = shownIds.filter((key) => selection.selected.has(key)).length;
+  const clearSelection = React.useCallback(() => setSelection(EMPTY_SELECTION), []);
+
+  // -- status -----------------------------------------------------------------
+
+  const busyEpisode = episodes.find((e) => e.status === "detecting" || e.status === "preparing" || e.status === "scanning" || e.status === "faces") ?? null;
+  const unscanned = episodes.filter((e) => !e.ready);
+  // Scanned episodes still waiting for their one-time face check.
+  const unchecked = episodes.filter((e) => e.ready && e.facesDone === false && !e.facesError);
+  // Scanned episodes the shown results cover whose faces are not checked yet
+  // (waiting, running or failed): "Face must be visible" cannot judge them.
+  const facesPending = episodes.filter((e) => e.ready && !e.facesDone && !excluded.has(e.id)).length;
+  const queuePosition = busyEpisode ? episodes.filter((e) => e.ready).length + 1 : 0;
+  const scanDevice = deviceLabel(busyEpisode?.device ?? null);
+
+  // A clock for the elapsed time, ticking only while something runs.
+  const [now, setNow] = React.useState(() => Date.now());
+  const ticking = Boolean(busyEpisode);
+  React.useEffect(() => {
+    if (!ticking) return undefined;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [ticking]);
+
+  let scanLine: string;
+  if (episodes.length === 0) scanLine = "No episodes yet";
+  else if (snapshot?.setupRunning) scanLine = "Waiting while the app installs or repairs its parts";
+  else if (busyEpisode) {
+    // "Recognising characters in E09 (episode 2 of 3), 56%, 1 min 05 s, on processor"
+    const faces = busyEpisode.status === "faces";
+    const scanned = episodes.filter((e) => e.ready);
+    const position = faces ? scanned.filter((e) => e.facesDone).length + 1 : queuePosition;
+    const count = faces ? scanned.length : episodes.length;
+    const percent = busyEpisode.percent == null ? "" : `, ${Math.floor(busyEpisode.percent)}%`;
+    const elapsed = elapsedSeconds(busyEpisode, now);
+    const linker = busyEpisode.status === "preparing" || (faces && busyEpisode.message) ? "for" : "in";
+    const resumed = busyEpisode.resumed ? "Resuming: " : "";
+    scanLine = `${resumed}${stepLabel(busyEpisode)} ${linker} ${episodeTag(busyEpisode.path)} (episode ${position} of ${count})${percent}${elapsed != null ? `, ${formatElapsed(elapsed)}` : ""}${scanDevice ? `, ${scanDevice}` : ""}`;
+  } else if (snapshot?.paused && unscanned.length > 0) scanLine = `Scanning paused, ${unscanned.length} not scanned yet`;
+  else if (snapshot?.paused && unchecked.length > 0) scanLine = `Paused, faces not checked yet in ${unchecked.length} episode${unchecked.length === 1 ? "" : "s"}`;
+  else if (unscanned.some((e) => e.status === "error")) scanLine = `${episodes.filter((e) => e.ready).length} of ${episodes.length} episodes ready, some could not be scanned`;
+  else scanLine = `${episodes.length} episode${episodes.length === 1 ? "" : "s"} ready to search`;
+
+  const searchEpisodes = run ? Object.values(run.episodes) : [];
+  const checked = searchEpisodes.reduce((sum, e) => sum + e.done, 0);
+  const total = searchEpisodes.reduce((sum, e) => sum + e.total, 0);
+  const runDevice = deviceLabel(run?.device ?? null);
+  let searchLine: string | null = null;
+  if (shownSearch && run) {
+    if (run.running) {
+      searchLine = run.preparingPercent != null
+        ? `Getting the character finder ready (first use only), ${Math.floor(run.preparingPercent)}%`
+        : total > 0 ? `Searching, ${checked} of ${total} scenes checked` : "Starting the search";
+    } else if (run.error) {
+      searchLine = null;
+    } else if (run.noReadyEpisodes) {
+      searchLine = "No episode is scanned yet. Matches appear here as episodes finish scanning.";
+    } else if (run.elapsedSeconds != null) {
+      // The search's own time; scenes scored live by a running scan are
+      // counted with the rest but did not take part in that time.
+      searchLine = `${scoredCount} scenes checked. The search took ${formatDuration(run.elapsedSeconds)}${runDevice ? ` ${runDevice}` : ""}.`;
+    }
+  }
+  const liveNote = shownSearch && busyEpisode && !excluded.has(busyEpisode.id)
+    ? `${episodeTag(busyEpisode.path)} is still scanning; its matches appear as it goes.`
+    : null;
+  const pictures = React.useMemo(() => pictureProblems(run, cards), [run, cards]);
+  const searchError = run?.error && run.errorCode !== "no-character-in-reference" ? run.error : null;
+
+  return (
+    <section
+      ref={dropZone.ref}
+      className={`conversion-panel charsearch-panel drop-zone${dropZone.hover ? " is-drop-target" : ""}`}
+    >
+      <div className="drop-zone-overlay">
+        <Upload size={32} strokeWidth={1.8} />
+        <span>Drop episodes to scan, or a picture of the character</span>
+        <small>Episodes: MP4 · MKV · MOV · WEBM. Pictures: PNG · JPG · WEBP</small>
+      </div>
+
+      <header className="conversion-hero charsearch-hero">
+        <h2>Character search</h2>
+        <div className="charsearch-scan-status" role="status" aria-live="polite">
+          {busyEpisode && <Loader2 size={14} className="audio-spin" aria-hidden="true" />}
+          <span>{scanLine}</span>
+          {(unscanned.some((e) => e.status !== "error") || unchecked.length > 0) && (
+            <button
+              type="button"
+              className="conversion-pick-btn charsearch-pause"
+              onClick={() => void actions.setPaused(!snapshot?.paused)}
+            >
+              {snapshot?.paused ? <Play size={14} /> : <Pause size={14} />}
+              {snapshot?.paused ? "Resume" : "Pause"}
+            </button>
+          )}
+        </div>
+      </header>
+
+      {snapshot?.removedScan && (
+        <div className="charsearch-removed-scan" role="status">
+          <span>
+            {snapshot.removedScan.name} was removed. Its saved scan still uses {formatBytes(snapshot.removedScan.bytes) || "a little space"};
+            kept, adding the episode back needs no new scan.
+          </span>
+          <button type="button" className="conversion-pick-btn" onClick={() => void actions.deleteScan(snapshot.removedScan!.fingerprint)}>
+            <Trash2 size={14} /> Delete saved scan
+          </button>
+          <button type="button" className="conversion-pick-btn" onClick={() => void actions.keepScan()}>
+            Keep
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div className="interpolate-result is-error charsearch-error" role="alert">
+          <span>{error}</span>
+          <button type="button" className="interpolate-remove" aria-label="Dismiss" onClick={actions.clearError}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      <div className="charsearch-layout">
+        <aside className="charsearch-side" aria-label="Searches and episodes">
+          <section className="charsearch-strictness" aria-label="Strictness">
+            <div className="charsearch-strictness-head">
+              <span className="conversion-field-label">Strictness</span>
+              <strong>{threshold.toFixed(2)}</strong>
+            </div>
+            <input
+              type="range"
+              className="video-output-slider"
+              min={0.05}
+              max={0.95}
+              step={0.01}
+              value={threshold}
+              style={{ "--fill": `${((threshold - 0.05) / 0.9) * 100}%` } as React.CSSProperties}
+              aria-label="Strictness"
+              onChange={(event) => changeThreshold(Number(event.currentTarget.value))}
+            />
+            <div className="charsearch-strictness-ends" aria-hidden="true">
+              <span>Loose</span>
+              <span>Strict</span>
+            </div>
+            <p>
+              {shownSearch
+                ? `${shown.length} of ${scoredCount} scanned scenes match`
+                : "Higher shows fewer scenes, with fewer mistakes."}
+            </p>
+            <div className="charsearch-only">
+              <div className="charsearch-only-text">
+                <span>Only these characters</span>
+                <small>Best effort: hides scenes where anyone else is recognised. Tiny, unclear and cut-off heads, and heads with no face visible, are not counted.</small>
+              </div>
+              <button
+                type="button"
+                className="settings-toggle-switch spring-motion"
+                role="switch"
+                aria-checked={only}
+                aria-label="Only these characters"
+                data-on={only ? "true" : "false"}
+                onClick={() => changeOnly(!only)}
+              >
+                <span className="settings-toggle-track" aria-hidden="true">
+                  <span className="settings-toggle-track-on">ON</span>
+                  <span className="settings-toggle-track-off">OFF</span>
+                  <span className="settings-toggle-knob" />
+                </span>
+              </button>
+            </div>
+            <div className="charsearch-only">
+              <div className="charsearch-only-text">
+                <span>Face must be visible</span>
+                <small>
+                  Best effort: hides scenes where a character is matched only by the back of the head. Some very close or side-on shots get hidden too.
+                  {facesPending > 0 &&
+                    ` Faces are not checked yet in ${facesPending} episode${facesPending === 1 ? "" : "s"}; ${facesPending === 1 ? "its" : "their"} scenes stay in.`}
+                </small>
+              </div>
+              <button
+                type="button"
+                className="settings-toggle-switch spring-motion"
+                role="switch"
+                aria-checked={faceVisible}
+                aria-label="Face must be visible"
+                data-on={faceVisible ? "true" : "false"}
+                onClick={() => changeFaceVisible(!faceVisible)}
+              >
+                <span className="settings-toggle-track" aria-hidden="true">
+                  <span className="settings-toggle-track-on">ON</span>
+                  <span className="settings-toggle-track-off">OFF</span>
+                  <span className="settings-toggle-knob" />
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <div className="conversion-segment charsearch-tabs" role="tablist" aria-label="Show">
+            <button type="button" role="tab" aria-selected={tab === "searches"} className={tab === "searches" ? "is-active" : ""} onClick={() => setTab("searches")}>
+              Searches
+            </button>
+            <button type="button" role="tab" aria-selected={tab === "episodes"} className={tab === "episodes" ? "is-active" : ""} onClick={() => setTab("episodes")}>
+              Episodes {episodes.length > 0 ? `${episodes.filter((e) => e.ready).length}/${episodes.length}` : ""}
+            </button>
+          </div>
+
+          <div className="charsearch-side-list">
+            <div className="charsearch-side-toolbar">
+              {tab === "searches" ? (
+                <button type="button" className="conversion-pick-btn" onClick={() => void startNewSearch()}>
+                  <Plus size={14} /> New search
+                </button>
+              ) : (
+                <button type="button" className="conversion-pick-btn" onClick={() => void pickEpisodes()}>
+                  <FilePlus2 size={14} /> Add episodes
+                </button>
+              )}
+            </div>
+            {tab === "searches" ? (
+              <SavedSearchList
+                searches={searches}
+                shownSearchId={shownSearchId}
+                shownMatches={shownSearch ? shown.length : null}
+                onOpen={(id) => void openSearch(id)}
+                onDelete={(id) => void actions.deleteSearch(id)}
+              />
+            ) : (
+              <EpisodeList
+                episodes={episodes}
+                paused={Boolean(snapshot?.paused)}
+                searchOpen={Boolean(shownSearch)}
+                excluded={excluded}
+                onAdd={() => void pickEpisodes()}
+                onRemove={(id) => void actions.removeEpisode(id)}
+                onRetry={(id) => void actions.retryEpisode(id)}
+                galleryEpisodeId={galleryEpisodeId}
+                now={now}
+                onBrowseHeads={(id) => (id === galleryEpisodeId ? closeGallery() : openGallery(id))}
+                onToggleIncluded={(id, included) => shownSearch && void actions.setIncluded(shownSearch.id, id, included)}
+              />
+            )}
+          </div>
+
+          <SceneExport
+            shown={shown}
+            selected={selection.selected}
+            episodePaths={episodePaths}
+            onExported={clearSelection}
+            onError={actions.showError}
+          />
+
+          {import.meta.env.DEV && snapshot && (
+            <DevSettings
+              gpuRuntime={snapshot.dev?.gpuRuntime ?? ""}
+              modelsRoot={snapshot.dev?.modelsRoot ?? ""}
+              jobDevice={snapshot.jobDevice}
+              onSave={(gpu, models) => void actions.setDev(gpu || null, models || null)}
+            />
+          )}
+        </aside>
+
+        {galleryEpisode ? (
+          <HeadGallery
+            episodeTag={episodeTag(galleryEpisode.path)}
+            data={galleryData}
+            loading={galleryLoading}
+            error={galleryError}
+            tiles={headTiles}
+            sort={gallerySort}
+            showHidden={showHiddenHeads}
+            hiddenTotal={hiddenHeads}
+            similarTo={similarTo}
+            selected={headSelection.selected}
+            focusIndex={headFocus}
+            cards={cards}
+            busy={pastingInto !== null}
+            onSort={changeGallerySort}
+            onShowHidden={setShowHiddenHeads}
+            onBackFromSimilar={() => setSimilarTo(null)}
+            onClose={closeGallery}
+            onRetry={() => void loadGallery(galleryEpisode.id)}
+            onTileClick={onHeadClick}
+            onToggle={onHeadToggle}
+            onClearSelection={() => setHeadSelection(EMPTY_SELECTION)}
+            onNewCard={() => void addSelectedHeads(null)}
+            onAddTo={(cardId) => void addSelectedHeads(cardId)}
+          />
+        ) : (
+        <main className="charsearch-results" aria-label="Found scenes">
+          <div className="charsearch-results-bar">
+            <div className="charsearch-results-title">
+              <strong>{shownSearch ? shownSearch.name : "No search open"}</strong>
+              <span>{searchLine ?? (shownSearch ? "" : "Paste a picture of a character below, then press Search.")}</span>
+            </div>
+            {run?.running && (
+              <button type="button" className="conversion-pick-btn" onClick={() => void actions.cancelSearch()}>
+                <X size={14} /> Cancel
+              </button>
+            )}
+            {shown.length > 0 && (
+              <div className="charsearch-select-actions">
+                <button type="button" className="conversion-pick-btn" onClick={() => setSelection({ selected: new Set(shownIds), anchor: null })}>
+                  Select all
+                </button>
+                <button type="button" className="conversion-pick-btn" disabled={selectedShown === 0} onClick={() => setSelection(EMPTY_SELECTION)}>
+                  Clear
+                </button>
+              </div>
+            )}
+          </div>
+          {liveNote && <p className="charsearch-live-note">{liveNote}</p>}
+          {searchError && <div className="interpolate-result is-error">{searchError}</div>}
+          <div className="charsearch-grid-stage">
+            {shown.length > 0 ? (
+              <ResultsGrid
+                results={shown}
+                labels={foundLabels}
+                episodePaths={episodePaths}
+                selected={selection.selected}
+                previewKey={previewKey}
+                onTileClick={onTileClick}
+                onToggle={onToggle}
+              />
+            ) : (
+              <div className="charsearch-grid-empty">
+                {!shownSearch ? (
+                  <span>Found scenes appear here, three to a row.</span>
+                ) : run?.running ? (
+                  <span><Loader2 size={16} className="audio-spin" aria-hidden="true" /> Looking for matches</span>
+                ) : scoredCount > 0 && cast && !cast.some((member) => member.role === "include") ? (
+                  <span>Set at least one character to Include to see scenes.</span>
+                ) : scoredCount > 0 && cast && cast.length > 1 ? (
+                  <span>No scene has every included character{cast.some((member) => member.role === "exclude") ? " without the excluded ones" : ""} at this strictness. Move the slider toward Loose to see closer calls.</span>
+                ) : scoredCount > 0 ? (
+                  <span>No scene passes this strictness. Move the slider toward Loose to see closer calls.</span>
+                ) : (
+                  <span>No scenes checked yet.</span>
+                )}
+              </div>
+            )}
+          </div>
+        </main>
+        )}
+
+        {galleryEpisode ? (
+          <HeadPreviewPane
+            head={galleryData && headFocus != null ? galleryData.heads[headFocus] ?? null : null}
+            still={galleryData && headFocus != null ? galleryData.stills[galleryData.heads[headFocus]?.still ?? -1] ?? null : null}
+            episodeTag={episodeTag(galleryEpisode.path)}
+            selected={headFocus != null && headSelection.selected.has(headId(headFocus))}
+            similarOpen={headFocus != null && similarTo === headFocus}
+            onFindSimilar={() => setSimilarTo(headFocus)}
+            onToggleSelect={() => headFocus != null && onHeadToggle(headFocus)}
+          />
+        ) : (
+          <ScenePreviewPane
+            result={previewResult}
+            episodePath={previewResult ? episodePaths.get(previewResult.episodeId) ?? null : null}
+            cast={cast ?? null}
+            threshold={threshold}
+            active={active}
+            cards={cards}
+            adding={pastingInto}
+            onAddHead={(cardId, still, head) => void addHeadToCard(cardId, still, head)}
+          />
+        )}
+
+        <CharacterCards
+          cards={cards}
+          targetId={pasteTarget}
+          pastingInto={pastingInto}
+          refusedPictures={pictures.marked}
+          problem={pictures.problem}
+          warning={pictures.warning}
+          note={cardsNote}
+          canSearch={canSearch}
+          searching={pastingInto !== null || Boolean(run?.running && draftMatchesShown)}
+          searchLabel={draftMatchesShown ? "Search again" : "Search"}
+          onTarget={setTargetId}
+          onRename={(id, name) => updateCard(id, { name })}
+          onNameDone={(id) => {
+            const card = cards.find((item) => item.id === id);
+            if (card && !card.name.trim()) updateCard(id, { name: nextCardName(cards.filter((item) => item.id !== id)) });
+          }}
+          onRole={(id, role: CharRole) => updateCard(id, { role })}
+          onRemoveCard={removeCard}
+          onRemovePicture={(id, index) => {
+            const card = cards.find((item) => item.id === id);
+            if (card) updateCard(id, { references: card.references.filter((_, n) => n !== index) });
+          }}
+          onPick={(id) => void pickPictures(id)}
+          onAddCard={addCard}
+          onSearch={() => void runSearch()}
+        />
+      </div>
+    </section>
+  );
+}
+
+/* DEV TOOLS: development builds only (import.meta.env.DEV). Points character
+ * search at the CUDA 13 runtime folder so it can use the graphics card, and
+ * optionally at an empty models folder to show the first-run download. */
+function DevSettings({
+  gpuRuntime,
+  modelsRoot,
+  jobDevice,
+  onSave,
+}: {
+  gpuRuntime: string;
+  modelsRoot: string;
+  jobDevice: string;
+  onSave: (gpuRuntime: string, modelsRoot: string) => void;
+}) {
+  const [gpu, setGpu] = React.useState(gpuRuntime);
+  const [models, setModels] = React.useState(modelsRoot);
+  React.useEffect(() => setGpu(gpuRuntime), [gpuRuntime]);
+  React.useEffect(() => setModels(modelsRoot), [modelsRoot]);
+  return (
+    <details className="charsearch-dev">
+      <summary>Dev: jobs ask for {jobDevice === "gpu" ? "the graphics card" : "the processor"}</summary>
+      <label>
+        GPU runtime folder
+        <input value={gpu} onChange={(event) => setGpu(event.currentTarget.value)} placeholder="CUDA 13 runtime folder" />
+      </label>
+      <label>
+        Models folder
+        <input value={models} onChange={(event) => setModels(event.currentTarget.value)} placeholder="Default: the app's tools folder" />
+      </label>
+      <button type="button" className="conversion-pick-btn" onClick={() => onSave(gpu.trim(), models.trim())}>
+        Save
+      </button>
+    </details>
+  );
+}

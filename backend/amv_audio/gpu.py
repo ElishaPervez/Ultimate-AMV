@@ -5,10 +5,15 @@ from .runtime_versions import (
     NELUX_PACKAGE,
     NUMBA_PACKAGE,
     NUMPY_PACKAGE,
+    ONNXRUNTIME_GPU_PACKAGE,
     TORCH_PACKAGES,
 )
 AUDIO_RUNTIME_PACKAGES = [
     "audioop-lts",
+    # audio-separator imports audioread at load time but never declared it:
+    # it used to arrive through librosa, and librosa 1.0 dropped it. Without
+    # it vocal separation cannot start at all, on CPU or GPU.
+    "audioread",
     "beartype>=0.18.5,<0.19.0",
     "diffq-fixed",
     "einops",
@@ -107,10 +112,16 @@ def get_gpu_runtime_install_cmd():
     ~5.7s of resolving 70 packages before anything happens, and hands out
     blanket upgrade permission across all of them. Asking for the one package
     resolves 5 and lands the identical file.
+
+    Also the step that replaces a wrong build (the CUDA 13 one that runs on
+    the processor). It names the exact pinned wheel, and forces the
+    reinstall: PyPI's CUDA 13 build can carry the same version number, and
+    pip would otherwise call that "already satisfied" and keep it.
     """
     return install_cmd(
-        ["onnxruntime-gpu"],
+        [ONNXRUNTIME_GPU_PACKAGE],
         upgrade_packages=["onnxruntime-gpu"],
+        reinstall_packages=["onnxruntime-gpu"],
         constraints=runtime_constraints_file(),
     )
 
@@ -232,7 +243,7 @@ def get_cpu_switch_cmds(
         )
     if install_audio_separator:
         # CPU mode: install audio-separator and scenedetect. Constrained for
-        # the same reason as the GPU path — see get_gpu_switch_cmds. CPU mode
+        # the same reason as the GPU path - see get_gpu_switch_cmds. CPU mode
         # has no CUDA to lose, but the pinned PyTorch version still has to
         # survive so both modes stay on one tested pair.
         cmds.append(

@@ -118,7 +118,7 @@ describe('EngineSettings', () => {
 
   it('GPU button is enabled when NVIDIA GPU is available and CPU mode installed', () => {
     // nvidiaStatus has gpu_type=nvidia; torch_version=+cu121 so installedMode=gpu
-    // gpuAllSet = true when installed=gpu && ready && hasGpu — so button is disabled
+    // gpuAllSet = true when installed=gpu && ready && hasGpu, so button is disabled
     // This test checks the gpuSetupBlocked=false path (GPU present but not yet setup)
     const statusWithGpuButCpu: AudioStatus = {
       ...cpuStatus,
@@ -173,6 +173,56 @@ describe('EngineSettings', () => {
     }
     renderEngine({ status: noTorchStatus })
     expect(screen.getByText('Not installed')).toBeInTheDocument()
+  })
+
+  describe('graphics card repair', () => {
+    const wrongBuild: AudioStatus = {
+      ...nvidiaStatus,
+      hardware: { ...nvidiaStatus.hardware, provider: 'The graphics card files need a repair.', onnx_device: 'cpu' },
+      dependencies: { ...nvidiaStatus.dependencies, gpu_runtime_repair: true },
+    }
+
+    it('offers a usable repair button instead of a greyed-out "GPU ready" on the wrong build', () => {
+      renderEngine({ status: wrongBuild })
+      const repair = screen.getByRole('button', { name: /Repair graphics card engine/i })
+      expect(repair).not.toBeDisabled()
+      expect(repair).toHaveTextContent('333 MB download, no restart')
+      expect(screen.queryByRole('button', { name: /GPU ready/i })).not.toBeInTheDocument()
+      expect(screen.getByText('Needs repair')).toBeInTheDocument()
+      expect(screen.queryByText('GPU READY')).not.toBeInTheDocument()
+    })
+
+    it('pressing it runs the GPU setup as a repair', async () => {
+      const user = userEvent.setup()
+      const { switchMode } = renderEngine({ status: wrongBuild })
+      await user.click(screen.getByRole('button', { name: /Repair graphics card engine/i }))
+      expect(switchMode).toHaveBeenCalledWith('gpu', true)
+    })
+
+    it('says it is repairing while the setup runs', () => {
+      renderEngine({ status: wrongBuild, setupRunning: 'gpu' })
+      expect(screen.getByText(/Repairing graphics card engine/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /Repair graphics card engine/i })).toBeDisabled()
+    })
+
+    it('is not offered when the right build is installed', () => {
+      renderEngine({ status: { ...wrongBuild, dependencies: { ...wrongBuild.dependencies, gpu_runtime_repair: false } } })
+      expect(screen.queryByRole('button', { name: /Repair graphics card engine/i })).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /GPU ready/i })).toBeDisabled()
+    })
+
+    it('is not offered to a CPU engine user, whose GPU button stays a plain switch', async () => {
+      const user = userEvent.setup()
+      const cpuOnNvidia: AudioStatus = {
+        ...cpuStatus,
+        hardware: { ...cpuStatus.hardware, gpu_type: 'nvidia' },
+        dependencies: { ...cpuStatus.dependencies, gpu_runtime_repair: true },
+      }
+      const { switchMode } = renderEngine({ status: cpuOnNvidia })
+      expect(screen.queryByRole('button', { name: /Repair graphics card engine/i })).not.toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: /Switch to GPU/i }))
+      expect(switchMode).toHaveBeenCalledWith('gpu')
+    })
   })
 
   it('both GPU and CPU buttons disabled during setup run', () => {

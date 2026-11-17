@@ -41,6 +41,12 @@ DEFAULT_CONFIG = {
     "clip_preview_speed": 1.0,
     "tsukyio_api_key": "",
     "enable_project_sync": False,
+    # Character search: matcher name (a module in amv_charsearch/matchers)
+    # and which detector cuts characters out ("person" whole body or "head").
+    # Nothing reads these yet: the page always runs CCIP on heads
+    # (amv_charsearch/jobs.py), so the defaults say the same.
+    "character_search_matcher": "ccip",
+    "character_search_detector": "head",
 }
 
 
