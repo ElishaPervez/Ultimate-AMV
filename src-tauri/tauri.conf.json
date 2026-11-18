@@ -48,6 +48,7 @@
       "../python": "python",
       "../backend": "backend",
       "../tools.json": "tools.json",
+      "../THIRD_PARTY.md": "THIRD_PARTY.md",
       "icons/project-file.ico": "icons/project-file.ico"
     },
     "windows": {

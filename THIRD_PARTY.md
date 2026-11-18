@@ -2,12 +2,19 @@
 
 ## Practical-RIFE
 
-Ultimate AMV's frame interpolation network definitions are derived from
-[hzwer/Practical-RIFE](https://github.com/hzwer/Practical-RIFE) and use its
-pretrained RIFE 4.25 and RIFE 4.6 weights. The source snapshot used for the
-current network implementation is commit
-`17d8c7a1005b37f4c97bfee04e316aaec7fdc536`. The upstream project and its
-distributed model packages state that they use the MIT License.
+Ultimate AMV's frame interpolation code is derived from
+[hzwer/Practical-RIFE](https://github.com/hzwer/Practical-RIFE) and uses its
+pretrained RIFE 4.25 and RIFE 4.6 weights.
+
+- The network definitions (`backend/amv_interpolate/arch.py`) are derived from
+  the model code files inside hzwer's RIFE 4.25 and RIFE 4.6 model packages,
+  the same packages the app downloads for their weights.
+- The back-warp layer (`backend/amv_interpolate/warp.py`) is derived from the
+  Practical-RIFE repository at commit
+  `17d8c7a1005b37f4c97bfee04e316aaec7fdc536`.
+
+The upstream project and its distributed model packages state that they use
+the MIT License.
 
 MIT License
 
