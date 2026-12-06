@@ -27,6 +27,7 @@ Whatever is requested, callers report the provider a session ACTUALLY got
 
 import os
 import sys
+import threading
 from pathlib import Path
 
 RUNTIME_ENV = "ULTIMATE_AMV_CHARSEARCH_GPU_RUNTIME"
@@ -46,14 +47,162 @@ PRELOAD_PATTERNS = ("cudart64_*.dll", "cublasLt64_*.dll", "cublas64_*.dll", "nvr
 #   With it off, GPU scores match the processor's to about 0.000001.
 # - HEURISTIC algorithm choice: as fast as EXHAUSTIVE here, without a slow
 #   search for every new batch shape.
+# - kSameAsRequested (measured 2026-11-18): each session's memory pool grows
+#   by what a call needs instead of doubling. The head finder alone went from
+#   2.2 GB to 1.7 GB at 16 stills a call, at the same speed.
 CUDA_OPTIONS = {
     "cudnn_conv_algo_search": "HEURISTIC",
     "use_tf32": "0",
+    "arena_extend_strategy": "kSameAsRequested",
 }
 
 GPU_SESSION_THREADS = 2  # processor threads per GPU session (the few steps the GPU provider leaves to the CPU)
 
-_state = {"prepared": None}
+# Model calls on the graphics card take turns. Measured 2026-11-18 on an RTX
+# 5060 Ti over one episode's stills: the head finder and CCIP running at the
+# same time on two threads took 79 s and 80 s of model time (65 and 56 ms per
+# picture); taking turns, 16 s and 21 s (13 and 14 ms per picture), and the
+# whole step went from 94 s to 41 s with identical results.
+RUN_LOCK = threading.Lock()
+
+_state = {"prepared": None, "room": None, "job": "scan"}
+_room_lock = threading.Lock()
+
+# -- room on the card ---------------------------------------------------------
+# Windows never refuses graphics memory that does not fit: it quietly moves
+# the overflow into system memory, and the models then run several times
+# slower while the whole desktop stutters. So before a job puts its first
+# model on the card, the card's free memory is read once (NVIDIA's management
+# library, which sees every program's use of the card), and the job takes the
+# graphics card route only when its models fit with a margin. Otherwise every
+# model of that job runs on the processor and the log says why.
+#
+# What each job's models hold on the card at most, plus room for the picture
+# decoders when stills are decoded on the card (frames.py). Measured
+# 2026-12-05 on an RTX 5060 Ti as the process's dedicated graphics memory in
+# full runs of a 25 minute 1080p episode: scan 1338 MB (head finder and CCIP),
+# face check 902 MB. A search runs at most those two scan models.
+JOB_NEEDS_MB = {"scan": 1400, "search": 1400, "faces": 950}
+# One ffmpeg reader decoding on the card (CUDA context plus picture buffers):
+# 296 MB on 1080p 10-bit HEVC, 225 MB on 1080p H.264. Larger pictures take
+# more and have not been measured.
+DECODER_MB = 300
+MARGIN_MB = 300         # left free for the desktop and the other programs
+# Per-session caps: a model whose memory pool would grow past this fails its
+# call instead of spilling, and the existing fallback moves it to the processor.
+# Measured 2026-12-05 on an RTX 5060 Ti at the batch sizes the scan uses: the
+# smallest pool the head and face finders run under is 750 MB (9 stills a
+# call; 725 fails), CCIP's is 300 MB (2 heads a call; 275 fails). Each cap is
+# about one and a half times that: a cap set too low would quietly put the
+# model on the processor on every card. With their pool and the CUDA runtime
+# the process holds 0.90 GB for a finder alone, 0.55 GB for CCIP alone and
+# 1.34 GB for a finder and CCIP together.
+SESSION_CAP_MB = {"detector": 1150, "ccip": 500}
+
+
+def set_job(kind):
+    """Which job this process runs ("scan", "search", "faces"); decides how
+    much room the card needs. Call before the first model loads."""
+    _state["job"] = kind if kind in JOB_NEEDS_MB else "scan"
+
+
+def _nvml_handle(nvml):
+    """NVML handle of the card the CUDA runtimes call device 0 (matched by its
+    PCI address: NVML and CUDA may number cards differently), else NVML's 0."""
+    import ctypes
+
+    handle = ctypes.c_void_p()
+    try:
+        cuda = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
+        device = ctypes.c_int()
+        bus = ctypes.create_string_buffer(64)
+        if (cuda.cuInit(0) == 0 and cuda.cuDeviceGet(ctypes.byref(device), 0) == 0
+                and cuda.cuDeviceGetPCIBusId(bus, 64, device) == 0
+                and nvml.nvmlDeviceGetHandleByPciBusId_v2(bus, ctypes.byref(handle)) == 0):
+            return handle
+    except (OSError, AttributeError):
+        pass
+    if nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) == 0:
+        return handle
+    return None
+
+
+def card_memory():
+    """(free MB, total MB) of the card the runtimes use, as the whole card
+    stands (every program's use counted), or None when it cannot be read."""
+    import ctypes
+
+    class Memory(ctypes.Structure):
+        _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+    try:
+        nvml = ctypes.WinDLL("nvml.dll") if sys.platform == "win32" else ctypes.CDLL("libnvidia-ml.so.1")
+    except OSError:
+        try:
+            nvml = ctypes.WinDLL(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"))
+        except OSError:
+            return None
+    try:
+        if nvml.nvmlInit_v2() != 0:
+            return None
+        try:
+            handle = _nvml_handle(nvml)
+            memory = Memory()
+            if handle is None or nvml.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(memory)) != 0:
+                return None
+            return memory.free / 2 ** 20, memory.total / 2 ** 20
+        finally:
+            nvml.nvmlShutdown()
+    except (OSError, AttributeError):
+        return None
+
+
+def card_room(log=lambda message: None):
+    """Whether this job's models fit on the card. Read once per process,
+    before anything of this job is on the card, so a later model (or the
+    stills decoders, decoders_fit) does not count memory an earlier one took.
+    Returns {"freeMB", "totalMB", "neededMB", "models": bool}. Unknown free
+    memory (no NVIDIA management library) never blocks the card: the
+    per-session caps and the processor fallback still apply."""
+    with _room_lock:
+        if _state.get("room") is not None:
+            return _state["room"]
+        needed = JOB_NEEDS_MB.get(_state.get("job"), JOB_NEEDS_MB["scan"])
+        memory = card_memory()
+        room = {"freeMB": None, "totalMB": None, "neededMB": needed, "models": True}
+        if memory is not None:
+            free, total = memory
+            room.update(freeMB=round(free), totalMB=round(total), models=free >= needed + MARGIN_MB)
+            if not room["models"]:
+                log(f"The graphics card has {free / 1024:.1f} GB free of {total / 1024:.1f} GB and this step needs "
+                    f"about {(needed + MARGIN_MB) / 1024:.1f} GB, so it runs on the processor (slower, same results).")
+        _state["room"] = room
+        return room
+
+
+def decoders_fit(count, log=lambda message: None):
+    """Whether `count` stills decoders also fit on the card next to this
+    job's models (the same first reading of free memory as card_room)."""
+    room = card_room(log)
+    if not room["models"]:
+        return False
+    if room["freeMB"] is None:
+        return True
+    fits = room["freeMB"] >= room["neededMB"] + count * DECODER_MB + MARGIN_MB
+    if not fits and not _state.get("decoders_logged"):
+        _state["decoders_logged"] = True
+        log(f"The graphics card has {room['freeMB'] / 1024:.1f} GB free: the models run on it, and the stills "
+            "are decoded on the processor to leave them room.")
+    return fits
+
+
+def run(session, output_names, feeds):
+    """session.run, one graphics card call at a time across this process (see
+    RUN_LOCK). Processor sessions run without waiting."""
+    if session_device(session.get_providers()) == "gpu":
+        with RUN_LOCK:
+            return session.run(output_names, feeds)
+    return session.run(output_names, feeds)
 
 
 def runtime_folder():
@@ -173,14 +322,21 @@ def session_device(providers):
     return "gpu" if CUDA in (providers or []) else "cpu"
 
 
-def create_session(model_file, use_gpu, log=lambda message: None, ort=None):
+def create_session(model_file, use_gpu, log=lambda message: None, ort=None, cap_mb=None):
     """An onnxruntime session on the GPU when asked and possible, else on the
     processor. A CUDA provider that fails to load (missing or mismatched
     NVIDIA libraries) leaves only the processor provider in the session; that
     session is rebuilt with the processor's thread settings. A CUDA session
-    that raises is retried on the processor."""
+    that raises is retried on the processor. A card without room for this
+    job (card_room) gives the processor. cap_mb: the session's graphics
+    memory pool never grows past this (a call that would need more fails,
+    and the caller moves to the processor)."""
     ort = ort or import_onnxruntime(use_gpu, log)
     providers = wanted_providers(use_gpu, set(ort.get_available_providers()))
+    if providers != [CPU] and not card_room(log)["models"]:
+        providers = [CPU]
+    if providers != [CPU] and cap_mb:
+        providers = [(CUDA, dict(CUDA_OPTIONS, gpu_mem_limit=str(int(cap_mb) * 2 ** 20))), CPU]
     if use_gpu and providers == [CPU] and card_too_old() and not _state.get("old_card_logged"):
         from amv_audio.cuda_card import compute_capability, processor_reason
 

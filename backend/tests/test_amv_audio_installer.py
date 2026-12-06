@@ -279,7 +279,6 @@ def _all_switch_install_cmds():
             reinstall_torch=True,
             cleanup_cpu_runtime=True,
             install_audio_separator=True,
-            force_reinstall_nelux=True,
             repair_numeric_runtime=True,
         ),
         gpu_mod.get_cpu_switch_cmds(

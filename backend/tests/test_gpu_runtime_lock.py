@@ -164,13 +164,12 @@ def _ready_machine(monkeypatch, *, torch_mode, ort_cpu, gpu_build):
         "audio-separator": True,
         "typing_extensions": True,
         "pydub": True,
-        "nelux": True,
+        "transnetv2-pytorch": True,
         "onnxruntime": ort_cpu,
         "onnxruntime-gpu": gpu_build is not None,
     }
     monkeypatch.setattr(setup_mod, "_check_package", lambda name: packages.get(name, False))
     monkeypatch.setattr(setup_mod, "_missing_audio_runtime_modules", lambda: [])
-    monkeypatch.setattr(setup_mod, "_nelux_importable", lambda: True)
     monkeypatch.setattr(setup_mod, "_numeric_runtime_ready", lambda: True)
     monkeypatch.setattr(installer_mod, "gpu_runtime_build", lambda: gpu_build)
     # Build commands in the pip form so the test does not depend on uv

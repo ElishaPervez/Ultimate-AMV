@@ -11,7 +11,6 @@ from . import installer
 from .config import STATE_DIR
 from .logs import add_log, append_terminal_log
 from .runtime_versions import (
-    NELUX_PACKAGE,
     NUMBA_PACKAGE,
     NUMBA_VERSION,
     NUMPY_PACKAGE,
@@ -47,7 +46,6 @@ FEATURE_REQUIREMENTS = {
             ("typing_extensions", "typing_extensions"),
             ("numpy", NUMPY_PACKAGE),
             ("transnetv2_pytorch", "transnetv2-pytorch"),
-            ("nelux", NELUX_PACKAGE),
         ],
         "packages": [],
     },
@@ -117,7 +115,6 @@ KNOWN_MODULE_PACKAGES = {
     "julius": "julius",
     "librosa": "librosa",
     "ml_collections": "ml_collections",
-    "nelux": NELUX_PACKAGE,
     "numba": NUMBA_PACKAGE,
     "numpy": NUMPY_PACKAGE,
     "onnx": "onnx-weekly",

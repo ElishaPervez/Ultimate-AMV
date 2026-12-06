@@ -565,6 +565,9 @@ def run_faces(request, emit, cancel=None, detector_factory=None):
     the exit code: 0 done (or already done), 1 error, 2 cancelled. Lines:
     started, progress ("models" while the face model downloads, then
     "faces"), done | cancelled | error."""
+    from . import gpu_runtime
+
+    gpu_runtime.set_job("faces")  # one model only: it needs less room on the graphics card than a scan
     started = time.perf_counter()
     cancel = cancel or CancelToken()
     episode_id = request.get("episodeId") if isinstance(request, dict) else None

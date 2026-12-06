@@ -20,17 +20,7 @@ from .dependencies import (
     invalidate_numeric_runtime_probe,
 )
 from .logs import add_log, append_terminal_log
-from .runtime_versions import TORCH_VERSION
 from .status import build_status
-
-_LAST_NELUX_IMPORT_ERROR = None
-
-
-def _nelux_failure_status(error):
-    text = (error or "").lower()
-    if "built for pytorch" in text or "pytorch minor version" in text:
-        return "PyTorch version mismatch", f"Install Nelux compatible with PyTorch {TORCH_VERSION}"
-    return "Cannot load (repair)", "Repair Nelux native files"
 
 
 def _check_package(package):
@@ -39,55 +29,6 @@ def _check_package(package):
     # start a fresh Python process, so opening the screen took seconds. It
     # also stays correct no matter which installer put the package there.
     return installer.is_installed(package)
-
-
-def _nelux_importable():
-    global _LAST_NELUX_IMPORT_ERROR
-    _LAST_NELUX_IMPORT_ERROR = None
-    # Nelux's C extension has two non-obvious load requirements that a bare
-    # `python -c "import nelux"` subprocess would fail:
-    #   1. tools/ffmpeg-shared/ must be on the Windows DLL search path so
-    #      avcodec-62.dll / avformat-62.dll / etc. resolve. clip_cli.py
-    #      registers that path via os.add_dll_directory at module load.
-    #      Phase 2 moved this dir from a bundled tools/ to a per-user
-    #      app_local_data_dir/tools/, so the probe must consult the
-    #      ULTIMATE_AMV_TOOLS_DIR env var first (set by the Rust shell)
-    #      and fall back to the legacy path only for out-of-shell dev runs.
-    #   2. torch must be imported first : nelux 0.10+'s __init__.py raises
-    #      `ImportError: PyTorch must be imported before Nelux.` otherwise.
-    # The probe below mirrors both pre-conditions before attempting the
-    # import, so a healthy install does not trip the repair gate.
-    probe = (
-        "import os, sys\n"
-        "from pathlib import Path\n"
-        "_env = os.environ.get('ULTIMATE_AMV_TOOLS_DIR')\n"
-        "_root = Path(_env) if _env else Path(sys.executable).parent.parent / 'tools'\n"
-        "_d = _root / 'ffmpeg-shared'\n"
-        "if _d.exists():\n"
-        "    os.add_dll_directory(str(_d.resolve()))\n"
-        "import torch  # nelux requires torch to be imported first\n"
-        "import nelux\n"
-    )
-    try:
-        # Pass the parent process env explicitly so ULTIMATE_AMV_TOOLS_DIR
-        # (set by the Rust shell on the audio_cli sidecar) reaches the
-        # probe child. subprocess.run inherits env by default, but being
-        # explicit makes the dependency obvious and survives any future
-        # caller that overrides env=.
-        result = subprocess.run(
-            [sys.executable, "-I", "-c", probe],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            env=os.environ.copy(),
-        )
-        if result.returncode != 0:
-            lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
-            _LAST_NELUX_IMPORT_ERROR = lines[-1] if lines else "Nelux could not load"
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
-        _LAST_NELUX_IMPORT_ERROR = str(error)
-        return False
 
 
 def _missing_audio_runtime_modules():
@@ -170,22 +111,18 @@ def _collect_gpu_plan():
     ort_gpu_build = installer.gpu_runtime_build()
     ort_gpu = installer.gpu_runtime_acceptable(ort_gpu_build)
     ort_gpu_wrong_build = ort_gpu_build is not None and not ort_gpu
-    nelux_installed = _check_package("nelux")
-    global _LAST_NELUX_IMPORT_ERROR
-    _LAST_NELUX_IMPORT_ERROR = None
+    # The graphics card scene detection model. It arrives with the audio stack
+    # install below, which processor-mode setup does not run, so a PC that set
+    # up processor mode first does not have it yet.
+    scene_model = _check_package("transnetv2-pytorch")
     probed = _run_side_by_side(
         {
             "gpu_name": check_nvidia_gpu,
             "numeric_runtime": _numeric_runtime_ready,
-            "nelux_importable": _nelux_importable if nelux_installed else (lambda: False),
         }
     )
     gpu_name = probed["gpu_name"]
     numeric_runtime = probed["numeric_runtime"]
-    nelux_importable = nelux_installed and probed["nelux_importable"]
-    nelux = nelux_installed and nelux_importable
-    nelux_broken_binaries = nelux_installed and not nelux_importable
-    nelux_failure_status, nelux_repair_issue = _nelux_failure_status(_LAST_NELUX_IMPORT_ERROR)
 
     rows.append({"component": "Detected GPU", "status": gpu_name or "No NVIDIA GPU found"})
     rows.append({"component": "Current Mode", "status": "NOT INSTALLED" if installed_mode == "missing" else installed_mode.upper()})
@@ -198,7 +135,6 @@ def _collect_gpu_plan():
     else:
         gpu_runtime_status = "Needs install"
     rows.append({"component": "GPU Runtime", "status": gpu_runtime_status})
-    rows.append({"component": "Nelux", "status": "Installed" if nelux else (nelux_failure_status if nelux_broken_binaries else "Needs install")})
     rows.append({"component": "audio-separator", "status": "Installed" if audio_separator else "Needs install"})
     rows.append({"component": "Audio runtime deps", "status": "Installed" if not missing_audio_runtime else f"Missing {len(missing_audio_runtime)}"})
     rows.append({"component": "NumPy / Numba", "status": "Installed" if numeric_runtime else "Needs repair"})
@@ -206,7 +142,7 @@ def _collect_gpu_plan():
     rows.append({"component": "pydub", "status": "Installed" if pydub else "Needs install"})
     rows.append({"component": "CPU Runtime", "status": "Installed (will remove)" if ort_cpu else "Not installed"})
 
-    ready = bool(gpu_name) and installed_mode == "gpu" and ort_gpu and nelux and audio_separator and typing_extensions and pydub and not missing_audio_runtime and numeric_runtime and not ort_cpu
+    ready = bool(gpu_name) and installed_mode == "gpu" and ort_gpu and scene_model and audio_separator and typing_extensions and pydub and not missing_audio_runtime and numeric_runtime and not ort_cpu
     if ready:
         return {"mode": "gpu", "rows": rows, "issues": [], "installs": [], "success_mode": "gpu", "gpu_name": gpu_name}
 
@@ -225,7 +161,7 @@ def _collect_gpu_plan():
         not audio_separator
         or not typing_extensions
         or not pydub
-        or not nelux
+        or not scene_model
         or bool(missing_audio_runtime)
     )
     install_gpu_runtime = ort_gpu_wrong_build or (not ort_gpu and not install_audio_separator)
@@ -245,8 +181,6 @@ def _collect_gpu_plan():
         issues.append("Install GPU ONNX Runtime")
     if not numeric_runtime:
         issues.append("Repair the NumPy/Numba audio runtime")
-    if nelux_broken_binaries:
-        issues.append(nelux_repair_issue)
     if ort_cpu:
         issues.append("Remove CPU ONNX Runtime")
 
@@ -259,7 +193,6 @@ def _collect_gpu_plan():
             cleanup_cpu_runtime=ort_cpu,
             install_gpu_runtime=install_gpu_runtime,
             install_audio_separator=install_audio_separator,
-            force_reinstall_nelux=nelux_broken_binaries,
             repair_numeric_runtime=not numeric_runtime,
         ),
         "success_mode": None,

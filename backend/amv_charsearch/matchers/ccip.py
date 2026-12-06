@@ -56,8 +56,10 @@ STD = np.asarray((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
 FEATURE_BATCH = 8  # cutouts per feature-model call on the CPU
 # On the GPU, measured 2026-11-14 on an RTX 5060 Ti (CUDA 13 runtime folder):
 # 2 to 4 pictures per call is fastest (about 100 per second); bigger
-# batches get slower and 64 overflows 8 GB of video memory.
-GPU_FEATURE_BATCH = 4
+# batches get slower and 64 overflows 8 GB of video memory. Re-measured
+# 2026-11-18 (CUDA 12 build): 12.7 ms per picture at both 2 and 4, and 2
+# needs about 270 MB less graphics memory.
+GPU_FEATURE_BATCH = 2
 PREP_WORKERS = 4  # threads that resize and normalise pictures while the model runs
 
 # Files and published cutoffs from huggingface.co/deepghs/ccip_onnx
@@ -158,6 +160,7 @@ class CcipMatcher(Matcher):
             raise ValueError(f"CCIP reference must be one of {', '.join(REFERENCE_RULES)}.")
         self.cutoff = float(VARIANTS[self.variant]["cutoff"])
         self._session = None
+        self._model_file = None
         self._pool = None
         self.providers = []
         self.device = None  # "gpu" or "cpu": what the feature model really runs on, once loaded
@@ -182,8 +185,10 @@ class CcipMatcher(Matcher):
 
         root = self.ctx.models_dir.parent if self.ctx.models_dir else None
         path = detector_mod.ensure_model(model_spec(self.variant, "feat"), root=root)
+        self._model_file = path
         use_gpu = self.ctx.device != "cpu"
-        self._session = gpu_runtime.create_session(path, use_gpu, log=self.ctx.log)
+        self._session = gpu_runtime.create_session(path, use_gpu, log=self.ctx.log,
+                                                   cap_mb=gpu_runtime.SESSION_CAP_MB["ccip"])
         self.providers = list(self._session.get_providers())
         self.device = gpu_runtime.session_device(self.providers)
         self.feature_batch = GPU_FEATURE_BATCH if self.device == "gpu" else FEATURE_BATCH
@@ -212,8 +217,7 @@ class CcipMatcher(Matcher):
         try:
             for offset in range(0, len(images), size):
                 batch = np.stack([future.result() for future in prepared[offset:offset + size]])
-                (output,) = session.run(["output"], {"input": batch})
-                rows.append(np.asarray(output, dtype=np.float32))
+                rows.append(np.asarray(self._run(batch), dtype=np.float32))
         finally:
             for future in prepared:
                 future.cancel()
@@ -223,6 +227,27 @@ class CcipMatcher(Matcher):
         if self.feature_images // 100 > before // 100:  # a speed line every 100 pictures, never after "done"
             self.ctx.log(self.speed_summary())
         return np.concatenate(rows)
+
+    def _run(self, batch):
+        """One feature-model call. A graphics card call that fails (out of
+        graphics memory on a small card, a driver fault) never stops the job:
+        CCIP moves to the processor for the rest of this run and redoes that
+        call there."""
+        from .. import gpu_runtime
+
+        try:
+            (output,) = gpu_runtime.run(self._session, ["output"], {"input": batch})
+            return output
+        except Exception as error:  # noqa: BLE001 - see the docstring
+            if self.device != "gpu":
+                raise
+            self.ctx.log(f"The graphics card failed on CCIP ({type(error).__name__}: {str(error)[:300]}); "
+                         "it continues on the processor.")
+            self._session = gpu_runtime.create_session(self._model_file, False, log=self.ctx.log)
+            self.providers = list(self._session.get_providers())
+            self.device = gpu_runtime.session_device(self.providers)
+            self.feature_batch = FEATURE_BATCH
+            return self._run(batch)
 
     def speed_summary(self):
         each = 1000.0 * self.feature_seconds / max(1, self.feature_images)

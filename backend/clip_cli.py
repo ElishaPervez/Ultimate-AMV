@@ -36,14 +36,6 @@ def _resolve_tools_dir():
 
 _tools_dir = _resolve_tools_dir()
 
-# nelux's C extension load chain: avcodec-62.dll / avformat-62.dll / etc.
-# resolve via Windows DLL search at import time. Without this directory on
-# the search path, `import nelux` fails with a DLL-not-found OSError on
-# Windows.
-ffmpeg_shared = _tools_dir / "ffmpeg-shared"
-if ffmpeg_shared.exists():
-    os.add_dll_directory(str(ffmpeg_shared.resolve()))
-
 FRAME_W = 48
 FRAME_H = 27
 FRAME_BYTES = FRAME_W * FRAME_H * 3
@@ -54,34 +46,6 @@ PROGRESS_STAGE_ALIASES = {
     "setup": "dependencies",
     "setup-progress": "dependencies",
 }
-
-# Phase 1 (decode-once rewrite) parity switch. OFF by default. When on, GPU
-# detection skips the nelux VideoReader (which fuses decode+resize in C++ into
-# sealed 48x27 frames) and routes through the splittable ffmpeg-cuvid path
-# (extract_gpu -> decode_frames_nvdec), where scale_cuda is a filter we can
-# later fuse with the proxy build. This exists only to prove the cuvid path
-# finds the same scene cuts as nelux; it is NOT wired into app config/Settings.
-_FORCE_CUVID_ENV = "AMV_FORCE_CUVID_DETECTION"
-
-
-def _force_cuvid_detection(flag=False):
-    """True when the cuvid detection path is forced via CLI flag or env var."""
-    if flag:
-        return True
-    return os.environ.get(_FORCE_CUVID_ENV, "").strip().lower() in ("1", "true", "yes", "on")
-
-
-# Dev-only A/B switch for the GPU decode route. Unset (the default) = the
-# ffmpeg NVDEC route (decode_frames_nvdec), which gives the same frames every
-# run. "nelux" = the old nelux VideoReader route, which on H.264 returns a
-# repeated or garbled frame for ~2% of frames, differently on every run, so
-# cuts moved by a frame between runs. Not wired into app config/Settings.
-_GPU_DECODE_ENV = "AMV_DEV_GPU_DECODE"
-
-
-def _use_nelux_decode():
-    return os.environ.get(_GPU_DECODE_ENV, "").strip().lower() == "nelux"
-
 
 @dataclass
 class VideoInfo:
@@ -441,7 +405,13 @@ def decoder_chunks(process, stall_seconds, label, queue_size=64, poll_seconds=1.
         raise RuntimeError(f"Could not read ffmpeg output: {state['error']}")
 
 
-def decode_frames_nvdec(ffmpeg, input_path, info, started_at):
+def decode_frames_nvdec(ffmpeg, input_path, info, started_at, on_frames=None):
+    """Decode every analysis frame with the card's video decoder.
+
+    on_frames(buffer, frame_count), when given, is called as frames arrive
+    (buffer holds the decoded bytes so far; it must not keep a view of it) and
+    returns how many frames it has analyzed, for the progress line.
+    """
     import numpy as np
 
     decoder = cuvid_decoder(info.codec)
@@ -481,33 +451,38 @@ def decode_frames_nvdec(ffmpeg, input_path, info, started_at):
     if process.stdout is None:
         raise RuntimeError("Could not read ffmpeg output.")
 
-    chunks = []
-    total = 0
+    payload = bytearray()
+    analyzed = 0
     last_emit = 0.0
     with contextlib.closing(decoder_chunks(process, GPU_DECODE_STALL_SECONDS, "NVDEC decode")) as stream:
         for chunk in stream:
-            chunks.append(chunk)
-            total += len(chunk)
-            frames = total // FRAME_BYTES
+            payload += chunk
+            frames = len(payload) // FRAME_BYTES
+            if on_frames is not None:
+                analyzed = on_frames(payload, frames)
             now = time.perf_counter()
             if now - last_emit >= 0.25:
                 last_emit = now
-                stage_percent = min(frames / estimated_frames, 1.0)
-                progress("decode", 2 + stage_percent * 46, f"Decoded {frames:,}/{estimated_frames:,} analysis frames", started_at)
+                # Analysis done during the decode counts towards the bar with
+                # the same weight it has afterwards, so the bar never goes back.
+                percent = 2 + min(frames / estimated_frames, 1.0) * 46 + min(analyzed / estimated_frames, 1.0) * 44
+                message = f"Decoded {frames:,}/{estimated_frames:,} analysis frames"
+                if analyzed:
+                    message += f", analyzed {analyzed:,}"
+                progress("decode", percent, message, started_at)
 
     stderr = stderr_tail()
     status = process.wait()
     if status != 0:
         raise RuntimeError(f"ffmpeg NVDEC decode failed:\n{stderr.strip()}")
 
-    payload = b"".join(chunks)
-    usable = (len(payload) // FRAME_BYTES) * FRAME_BYTES
-    frame_count = usable // FRAME_BYTES
+    frame_count = len(payload) // FRAME_BYTES
     if frame_count <= 0:
         raise RuntimeError("No frames decoded.")
 
-    progress("decode", 48, f"Decoded {frame_count:,} analysis frames", started_at)
-    return np.frombuffer(payload[:usable], dtype=np.uint8).reshape(frame_count, FRAME_H, FRAME_W, 3).copy()
+    percent = 48 + min(analyzed / frame_count, 1.0) * 44
+    progress("decode", percent, f"Decoded {frame_count:,} analysis frames", started_at)
+    return np.frombuffer(payload, dtype=np.uint8, count=frame_count * FRAME_BYTES).reshape(frame_count, FRAME_H, FRAME_W, 3)
 
 
 def cpu_decode_command(ffmpeg, input_path):
@@ -709,14 +684,124 @@ def scenedetect_cut_frames_streaming(ffmpeg, input_path, info, cpu_threshold, mi
     return sorted(set(cut_frames))
 
 
-def transnet_scores(frames, threshold, batch_frames, overlap, started_at, model=None):
-    import numpy as np
+def _scoring_device():
+    """(torch device, its name) TransNetV2 runs on."""
     import torch
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available in PyTorch. This extractor is currently RTX/CUDA-first.")
+    return torch.device("cuda"), torch.cuda.get_device_name(0)
 
-    device = torch.device("cuda")
+
+class _TransnetWindows:
+    """TransNetV2 over overlapping windows of analysis frames, one at a time.
+
+    The windows, their order and what the model sees are the same whether all
+    frames are there already (transnet_scores) or are still arriving from the
+    decoder: a full window never depends on how many frames follow it.
+    """
+
+    def __init__(self, model, device, batch_frames, overlap):
+        self.model = model
+        self.device = device
+        self.batch_frames = batch_frames
+        self.stride = max(1, batch_frames - overlap)
+        self.next_start = 0
+        self._predictions = []  # (window start, one score per frame of the window)
+
+    def run_next(self, batch):
+        """Score the next window; batch holds its frames."""
+        import torch
+
+        with torch.inference_mode():
+            tensor = torch.from_numpy(batch[None]).to(self.device)
+            single_frame_pred, _all_frame_pred = self.model(tensor)
+            pred = torch.sigmoid(single_frame_pred).detach().float().cpu().numpy().reshape(-1)
+        self._predictions.append((self.next_start, pred[: len(batch)]))
+        self.next_start += self.stride
+
+    def finish(self, frames, started_at):
+        """Score the windows not run yet, then average each frame's scores."""
+        import numpy as np
+
+        frame_count = len(frames)
+        total_windows = max(1, ((frame_count - 1) // self.stride) + 1)
+        while self.next_start < frame_count:
+            window_end = min(frame_count, self.next_start + self.batch_frames)
+            self.run_next(frames[self.next_start:window_end])
+            done_windows = len(self._predictions)
+            if done_windows == total_windows or done_windows % 4 == 0:
+                progress(
+                    "analyze",
+                    50 + done_windows / total_windows * 44,
+                    f"Analyzed {window_end:,}/{frame_count:,} frames",
+                    started_at,
+                )
+
+        scores = np.zeros(frame_count, dtype=np.float32)
+        counts = np.zeros(frame_count, dtype=np.float32)
+        for start, pred in self._predictions:
+            scores[start:start + len(pred)] += pred
+            counts[start:start + len(pred)] += 1
+        scores /= np.maximum(counts, 1)
+        return scores
+
+
+# Dev-only A/B switch for GPU mode. Unset (the default) = decode the whole
+# episode first, then analyze. "on" = TransNetV2 analyzes frames while ffmpeg
+# is still decoding the rest. Both give the model the same windows and the same
+# cuts. Off because it bought nothing on 1080p when measured (2026-12-05, RTX
+# 5060 Ti, 23 minute 10-bit HEVC episode: 25.2 s with, 24.9 and 25.4 s
+# without): ffmpeg's resize on the card and the model take turns on it. A 240p
+# H.264 episode, with little to resize, gained about 2.7 s of 22 s. Not wired
+# into app config/Settings.
+_GPU_OVERLAP_ENV = "AMV_DEV_GPU_OVERLAP"
+
+
+def _gpu_overlap_enabled():
+    return os.environ.get(_GPU_OVERLAP_ENV, "").strip().lower() in ("1", "on", "true", "yes")
+
+
+class _AnalyzeWhileDecoding:
+    """decode_frames_nvdec's on_frames: scores every window whose frames have
+    all arrived, once the model is loaded. A failure here is never a decode
+    failure: it is kept in `error`, what was scored so far is dropped, and the
+    decode carries on."""
+
+    def __init__(self, preload, model_thread, batch_frames, overlap):
+        self.preload = preload
+        self.model_thread = model_thread
+        self.batch_frames = batch_frames
+        self.overlap = overlap
+        self.windows = None
+        self.error = None
+
+    def __call__(self, buffer, frame_count):
+        loading = self.model_thread is not None and self.model_thread.is_alive()
+        if self.error is not None or loading or "model" not in self.preload:
+            return 0
+        try:
+            import numpy as np
+
+            if self.windows is None:
+                device, _name = _scoring_device()
+                self.windows = _TransnetWindows(self.preload["model"], device, self.batch_frames, self.overlap)
+            windows = self.windows
+            while windows.next_start + windows.batch_frames <= frame_count:
+                start = windows.next_start * FRAME_BYTES
+                copy = buffer[start:start + windows.batch_frames * FRAME_BYTES]
+                windows.run_next(np.frombuffer(copy, dtype=np.uint8).reshape(-1, FRAME_H, FRAME_W, 3))
+        except Exception as error:  # noqa: BLE001 - see the docstring
+            self.error = error
+            self.windows = None
+            return 0
+        return min(windows.next_start, frame_count)
+
+
+def transnet_scores(frames, threshold, batch_frames, overlap, started_at, model=None):
+    import numpy as np
+
+    device, device_name = _scoring_device()
 
     if model is None:
         try:
@@ -726,138 +811,9 @@ def transnet_scores(frames, threshold, batch_frames, overlap, started_at, model=
         model = TransNetV2(device=device)
         model.eval()
 
-    frame_count = len(frames)
-    scores = np.zeros(frame_count, dtype=np.float32)
-    counts = np.zeros(frame_count, dtype=np.float32)
-    stride = max(1, batch_frames - overlap)
-    total_windows = max(1, ((frame_count - 1) // stride) + 1)
-    done_windows = 0
-
-    progress("analyze", 50, f"Running TransNetV2 on {torch.cuda.get_device_name(0)}...", started_at)
-    with torch.inference_mode():
-        for window_start in range(0, frame_count, stride):
-            window_end = min(frame_count, window_start + batch_frames)
-            batch = frames[window_start:window_end]
-            if len(batch) == 0:
-                continue
-
-            tensor = torch.from_numpy(batch[None]).to(device)
-            single_frame_pred, _all_frame_pred = model(tensor)
-            pred = torch.sigmoid(single_frame_pred).detach().float().cpu().numpy().reshape(-1)
-            pred = pred[: len(batch)]
-
-            scores[window_start:window_end] += pred
-            counts[window_start:window_end] += 1
-            done_windows += 1
-
-            if done_windows == total_windows or done_windows % 4 == 0:
-                stage_percent = done_windows / total_windows
-                progress(
-                    "analyze",
-                    50 + stage_percent * 44,
-                    f"Analyzed {min(frame_count, window_end):,}/{frame_count:,} frames",
-                    started_at,
-                )
-
-    scores /= np.maximum(counts, 1)
+    progress("analyze", 50, f"Running TransNetV2 on {device_name}...", started_at)
+    scores = _TransnetWindows(model, device, batch_frames, overlap).finish(frames, started_at)
     return scores, np.flatnonzero(scores >= threshold).tolist()
-
-
-def extract_gpu_nelux(input_path, info, threshold, min_clip_seconds, batch_frames, overlap, started_at):
-    import torch
-    import numpy as np
-    from nelux import VideoReader
-    from transnetv2_pytorch import TransNetV2
-
-    device = torch.device("cuda")
-    
-    # --- STAGE 1: Pure Hardware Decode ---
-    progress("decode", 1, f"Decoding video frames...", started_at)
-
-    reader = VideoReader(str(input_path), decode_accelerator="nvdec", resize=(FRAME_W, FRAME_H))
-    frame_count = len(reader)
-    
-    if hasattr(reader, "start_prefetch"):
-        reader.start_prefetch(buffer_size=512)
-    
-    # Pre-allocate tensor to avoid cloning and list appending overhead
-    frames_vram = torch.empty((frame_count, FRAME_H, FRAME_W, 3), dtype=torch.uint8, device=device)
-    last_emit = time.perf_counter()
-    
-    actual_frames = 0
-    for i in range(frame_count):
-        f = reader.read_frame()
-        if f is None:
-            break
-        # Assignment implicitly copies data into the pre-allocated slice
-        frames_vram[i] = f
-        actual_frames += 1
-        
-        now = time.perf_counter()
-        if now - last_emit >= 0.1: # High frequency update for 8000 FPS
-            last_emit = now
-            percent = (i / frame_count) * 48 # Decode is the first 48% of total progress
-            progress("decode", 2 + percent, f"Decoding analysis frames: {i:,}/{frame_count:,}", started_at)
-
-    if hasattr(reader, "stop_prefetch"):
-        reader.stop_prefetch()
-        
-    # Truncate tensor and frame count to only the frames we actually read
-    if actual_frames < frame_count:
-        frames_vram = frames_vram[:actual_frames]
-        frame_count = actual_frames
-
-    progress("decode", 48, f"Decoded {len(frames_vram):,}/ {frame_count:,} frames to VRAM", started_at)
-
-    # --- STAGE 2: TransNetV2 Analysis ---
-    progress("analyze", 50, f"Analyzing frames with TransNetV2...", started_at)
-
-    model = TransNetV2(device=device)
-    model.eval()
-    
-    scores = np.zeros(frame_count, dtype=np.float32)
-    counts = np.zeros(frame_count, dtype=np.float32)
-    stride = max(1, batch_frames - overlap)
-    total_windows = max(1, ((frame_count - 1) // stride) + 1)
-    done_windows = 0
-
-    with torch.inference_mode():
-        for window_start in range(0, frame_count, stride):
-            window_end = min(frame_count, window_start + batch_frames)
-            
-            # Since frames_vram is a pre-allocated tensor, we can just slice and unsqueeze it
-            # instead of stacking a list of clones.
-            batch = frames_vram[window_start:window_end].unsqueeze(0)
-            if batch.size(1) == 0:
-                break
-
-            # Inference
-            single_frame_pred, _ = model(batch)
-            pred = torch.sigmoid(single_frame_pred).float().cpu().numpy().reshape(-1)
-            
-            # Match lengths
-            indices_count = window_end - window_start
-            pred = pred[:indices_count]
-
-            scores[window_start:window_end] += pred
-            counts[window_start:window_end] += 1
-            done_windows += 1
-
-            if done_windows == total_windows or done_windows % 25 == 0:
-                stage_percent = done_windows / total_windows
-                progress(
-                    "analyze",
-                    50 + stage_percent * 46,
-                    f"Analyzed {min(frame_count, window_end):,}/{frame_count:,} frames ({round(stage_percent*100)}%)",
-                    started_at,
-                )
-
-    scores /= np.maximum(counts, 1)
-    
-    progress("scenes", 96, "Building scene list...", started_at)
-    cuts = boundary_frames_to_seconds(scores >= threshold, scores, info.fps, info.duration, min_clip_seconds)
-    scenes = scenes_from_cuts(input_path, cuts, info.duration)
-    return scenes, cuts
 
 
 def boundary_frames_to_seconds(boundary_mask, scores, fps, duration, min_clip_seconds):
@@ -933,15 +889,15 @@ def scenes_from_ranges(input_path, ranges, duration, min_clip_seconds):
     return scenes
 
 
-# Codecs nelux/NVDEC can hardware-decode. Anything outside this set must NOT
-# touch the nelux/NVDEC path — nelux can wedge in C++ on unsupported codecs and
-# only a process kill recovers. Keep in sync with GPU_SUPPORTED_CODECS in
-# src/features/clips/ClipExtractorPanel.tsx and cuvid_decoder() above.
+# Codecs NVDEC can hardware-decode. Anything outside this set must NOT touch
+# the NVDEC path; it goes to software decode instead. Keep in sync with
+# GPU_SUPPORTED_CODECS in src/features/clips/ClipExtractorPanel.tsx and
+# cuvid_decoder() above.
 GPU_DECODABLE_CODECS = {"h264", "hevc", "av1"}
 
 
 def extract_gpu_software_decode(input_path, info, threshold, min_clip_seconds, batch_frames, overlap, started_at, model=None):
-    """GPU detection on a codec NVDEC/nelux can't decode.
+    """GPU detection on a codec NVDEC can't decode.
 
     Decodes frames with ffmpeg's software decoder (handles any codec) and feeds
     them into the SAME TransNetV2 model used by the hardware path. The result is
@@ -966,7 +922,7 @@ def extract_gpu(input_path, info, threshold, min_clip_seconds, batch_frames, ove
     ffmpeg = require_tool("ffmpeg")
     progress("probe", 1, f"{info.codec} at {info.fps:.3f} FPS, {info.duration:.1f}s", started_at)
 
-    # Preload TransNetV2 on a background thread while NVDEC decodes : they use different GPU resources
+    # Preload TransNetV2 on a background thread while NVDEC decodes
     _preload: dict = {}
     model_thread = None
     if model is not None:
@@ -985,12 +941,16 @@ def extract_gpu(input_path, info, threshold, min_clip_seconds, batch_frames, ove
         model_thread = threading.Thread(target=_load_model, daemon=True)
         model_thread.start()
 
+    # Optionally the model scores frames while the rest of the episode decodes
+    # (see _GPU_OVERLAP_ENV).
+    analysis = _AnalyzeWhileDecoding(_preload, model_thread, batch_frames, overlap) if _gpu_overlap_enabled() else None
     try:
-        frames = decode_frames_nvdec(ffmpeg, input_path, info, started_at)
+        frames = decode_frames_nvdec(ffmpeg, input_path, info, started_at, on_frames=analysis)
     except RuntimeError as error:
         # Software fallback: the same final `scale` step, so the model sees
         # near-identical frames (cuts matched exactly on the test episodes).
         emit({"type": "log", "message": f"NVDEC decode failed, using software decode -> TransNetV2 (GPU): {error}"})
+        analysis = None  # whatever was scored from the failed decode is thrown away
         frames = decode_frames_cpu(ffmpeg, input_path, info, started_at)
 
     if model_thread is not None:
@@ -998,7 +958,16 @@ def extract_gpu(input_path, info, threshold, min_clip_seconds, batch_frames, ove
     if "error" in _preload:
         raise _preload["error"]
 
-    scores, _boundary_frames = transnet_scores(frames, threshold, batch_frames, overlap, started_at, model=_preload["model"])
+    if analysis is not None and analysis.error is not None:
+        if _cuda_context_broken(analysis.error):
+            raise analysis.error
+        # For example out of memory on a small card with the decoder still on
+        # it: the decoder is gone now, so try once more the old way.
+        emit({"type": "log", "message": f"TransNetV2 failed during the decode, analyzing again now that it is done: {analysis.error}"})
+    if analysis is not None and analysis.windows is not None:
+        scores = analysis.windows.finish(frames, started_at)
+    else:
+        scores, _boundary_frames = transnet_scores(frames, threshold, batch_frames, overlap, started_at, model=_preload["model"])
     progress("scenes", 96, "Building scene list...", started_at)
     cuts = boundary_frames_to_seconds(scores >= threshold, scores, info.fps, info.duration, min_clip_seconds)
     scenes = scenes_from_cuts(input_path, cuts, info.duration)
@@ -1055,7 +1024,7 @@ def extract(input_file, mode, threshold, cpu_threshold, min_clip_seconds, batch_
             from transnetv2_pytorch import TransNetV2
 
             # Use provided model or load one. The model is shared by the
-            # hardware (nelux/NVDEC) and software-decode GPU paths, so load it
+            # hardware (NVDEC) and software-decode GPU paths, so load it
             # once up front regardless of which decode route we take.
             active_model = current_model
             if active_model is None:
@@ -1063,26 +1032,15 @@ def extract(input_file, mode, threshold, cpu_threshold, min_clip_seconds, batch_
                 active_model = TransNetV2(device=device)
                 active_model.eval()
 
-            # Codecs NVDEC/nelux can't decode go STRAIGHT to software decode ->
-            # TransNetV2. We must not attempt the nelux path on these files at
-            # all: nelux can hang in native C++ on unsupported codecs and only
-            # a process kill recovers. mode stays "gpu" so the cache key and
-            # detected cuts match a normal GPU run.
+            # Codecs NVDEC can't decode go STRAIGHT to software decode ->
+            # TransNetV2. mode stays "gpu" so the cache key and detected cuts
+            # match a normal GPU run.
             if info.codec not in GPU_DECODABLE_CODECS:
                 emit({"type": "log", "message": f"Codec {info.codec!r} is not NVDEC-decodable; using software decode -> TransNetV2 (GPU)."})
                 return extract_gpu_software_decode(input_path, info, threshold, min_clip_seconds, batch_frames, overlap, started_at, model=active_model)
 
-            # Default GPU route: ffmpeg NVDEC decode (decode_frames_nvdec), which
-            # returns the same frames every run. The old nelux route is kept
-            # only behind the dev switch AMV_DEV_GPU_DECODE=nelux for A/B runs
-            # (it repeated or garbled ~2% of H.264 frames, differently each run).
-            if _use_nelux_decode() and not _force_cuvid_detection(force_cuvid):
-                try:
-                    import nelux  # noqa: F401  (import-presence check before the native call)
-                    return extract_gpu_nelux_with_model(input_path, info, threshold, min_clip_seconds, batch_frames, overlap, started_at, active_model)
-                except Exception as e:
-                    emit({"type": "log", "message": f"Nelux failed, falling back to ffmpeg NVDEC: {e}"})
-
+            # GPU route: ffmpeg NVDEC decode (decode_frames_nvdec), which
+            # returns the same frames every run.
             return extract_gpu(input_path, info, threshold, min_clip_seconds, batch_frames, overlap, started_at, model=active_model)
         if mode == "cpu":
             return extract_cpu(input_path, info, cpu_threshold, min_clip_seconds, started_at)
@@ -1118,92 +1076,6 @@ def extract(input_file, mode, threshold, cpu_threshold, min_clip_seconds, batch_
     )
 
 
-def extract_gpu_nelux_with_model(input_path, info, threshold, min_clip_seconds, batch_frames, overlap, started_at, model):
-    import torch
-    import numpy as np
-    from nelux import VideoReader
-
-    device = torch.device("cuda")
-    
-    # --- STAGE 1: Pure Hardware Decode ---
-    progress("decode", 1, f"Decoding video frames...", started_at)
-
-    reader = VideoReader(str(input_path), decode_accelerator="nvdec", resize=(FRAME_W, FRAME_H))
-    frame_count = len(reader)
-    
-    if hasattr(reader, "start_prefetch"):
-        reader.start_prefetch(buffer_size=512)
-    
-    frames_vram = []
-    last_emit = time.perf_counter()
-    
-    for i in range(frame_count):
-        f = reader.read_frame()
-        if f is None:
-            break
-        # Clone to avoid potential buffer reuse issues in Nelux
-        frames_vram.append(f.clone())
-        
-        now = time.perf_counter()
-        if now - last_emit >= 0.1: # High frequency update for 8000 FPS
-            last_emit = now
-            percent = (i / frame_count) * 48 # Decode is the first 48% of total progress
-            progress("decode", 2 + percent, f"Decoding analysis frames: {i:,}/{frame_count:,}", started_at)
-
-    if hasattr(reader, "stop_prefetch"):
-        reader.stop_prefetch()
-        
-    progress("decode", 48, f"Decoded {len(frames_vram):,}/ {frame_count:,} frames to VRAM", started_at)
-
-    # --- STAGE 2: TransNetV2 Analysis ---
-    progress("analyze", 50, f"Analyzing frames with TransNetV2...", started_at)
-
-    scores = np.zeros(frame_count, dtype=np.float32)
-    counts = np.zeros(frame_count, dtype=np.float32)
-    stride = max(1, batch_frames - overlap)
-    total_windows = max(1, ((frame_count - 1) // stride) + 1)
-    done_windows = 0
-
-    with torch.inference_mode():
-        for window_start in range(0, frame_count, stride):
-            window_end = min(frame_count, window_start + batch_frames)
-            
-            batch_list = frames_vram[window_start:window_end]
-            if not batch_list:
-                break
-
-            # Stack directly on GPU and add sequence dimension -> [1, B, 27, 48, 3]
-            batch = torch.stack(batch_list).unsqueeze(0)
-
-            # Inference
-            single_frame_pred, _ = model(batch)
-            pred = torch.sigmoid(single_frame_pred).float().cpu().numpy().reshape(-1)
-            
-            # Match lengths
-            indices_count = window_end - window_start
-            pred = pred[:indices_count]
-
-            scores[window_start:window_end] += pred
-            counts[window_start:window_end] += 1
-            done_windows += 1
-
-            if done_windows == total_windows or done_windows % 25 == 0:
-                stage_percent = done_windows / total_windows
-                progress(
-                    "analyze",
-                    50 + stage_percent * 46,
-                    f"Analyzed {min(frame_count, window_end):,}/{frame_count:,} frames ({round(stage_percent*100)}%)",
-                    started_at,
-                )
-
-    scores /= np.maximum(counts, 1)
-    
-    progress("scenes", 96, "Building scene list...", started_at)
-    cuts = boundary_frames_to_seconds(scores >= threshold, scores, info.fps, info.duration, min_clip_seconds)
-    scenes = scenes_from_cuts(input_path, cuts, info.duration)
-    return scenes, cuts
-
-
 def server():
     emit({"type": "log", "message": "Clip Server warming up..."})
 
@@ -1219,7 +1091,6 @@ def server():
     # missing so the user can run Repair from the settings panel.
     try:
         import torch
-        import nelux
         from transnetv2_pytorch import TransNetV2
 
         device = torch.device("cuda")
@@ -1298,7 +1169,7 @@ def main():
     extract_parser.add_argument(
         "--force-cuvid-detection",
         action="store_true",
-        help="Phase 1 parity: force GPU detection through the ffmpeg-cuvid path (decode_frames_nvdec) instead of nelux (also settable via AMV_FORCE_CUVID_DETECTION env var)",
+        help="No effect, still accepted so older callers keep working: GPU detection always uses the ffmpeg-cuvid path (decode_frames_nvdec)",
     )
 
     args = parser.parse_args()

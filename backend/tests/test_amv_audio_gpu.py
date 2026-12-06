@@ -162,14 +162,14 @@ def test_get_gpu_switch_cmds_default_includes_torch_and_separator():
     assert any("audio-separator" in s for s in flat)
 
 
-def test_gpu_setup_pins_the_verified_torch_and_nelux_pair():
+def test_gpu_setup_pins_the_verified_torch_build_and_skips_nelux():
     cmds = get_gpu_switch_cmds()
     flat = [item for cmd in cmds for item in cmd]
     assert "torch==2.11.0+cu128" in flat
     assert "torchvision==0.26.0+cu128" in flat
     assert "torchaudio==2.11.0+cu128" in flat
-    assert "nelux==0.11.0" in flat
-    assert "nelux" not in flat
+    assert "transnetv2-pytorch" in flat
+    assert not any(item.lower().startswith("nelux") for item in flat)
 
 
 def test_cpu_setup_pins_the_verified_torch_build():
@@ -222,14 +222,6 @@ def test_get_gpu_switch_cmds_no_uninstall_when_cleanup_disabled():
     cmds = get_gpu_switch_cmds(cleanup_cpu_runtime=False)
     flat = [" ".join(c) for c in cmds]
     assert not any("uninstall" in s for s in flat)
-
-
-def test_get_gpu_switch_cmds_force_reinstall_nelux():
-    cmds = get_gpu_switch_cmds(force_reinstall_nelux=True)
-    flat = [" ".join(c) for c in cmds]
-    nelux_reinstall = [s for s in flat if "nelux" in s and "--force-reinstall" in s]
-    assert nelux_reinstall, "force_reinstall_nelux=True must produce a nelux force-reinstall command"
-    assert all("nelux==0.11.0" in command.split() for command in nelux_reinstall)
 
 
 def test_get_gpu_switch_cmds_repairs_numeric_runtime_last():

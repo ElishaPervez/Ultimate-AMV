@@ -77,10 +77,11 @@ class FakeOrt:
 
 @pytest.fixture(autouse=True)
 def fresh_state(monkeypatch):
-    monkeypatch.setattr(gpu_runtime, "_state", {"prepared": None})
-    # A supported card unless a test says otherwise, so these tests do not
-    # depend on the graphics card of the machine running them.
+    monkeypatch.setattr(gpu_runtime, "_state", {"prepared": None, "room": None, "job": "scan"})
+    # A supported card with plenty of room unless a test says otherwise, so
+    # these tests do not depend on the graphics card of the machine running them.
     monkeypatch.setattr(gpu_runtime, "card_too_old", lambda: False)
+    monkeypatch.setattr(gpu_runtime, "card_memory", lambda: (16000.0, 16384.0))
     monkeypatch.delenv(gpu_runtime.RUNTIME_ENV, raising=False)
 
 
@@ -290,7 +291,7 @@ def test_ccip_on_the_gpu_uses_the_gpu_batch(monkeypatch):
     matcher, session, logs = _ccip(monkeypatch, [CUDA, CPU])
     rows = matcher.features([Image.new("RGB", (64, 64)) for _ in range(10)])
     assert matcher.device == "gpu" and rows.shape == (10, ccip.FEATURE_SIZE)
-    assert session.batches == [4, 4, 2] and ccip.GPU_FEATURE_BATCH == 4
+    assert session.batches == [2, 2, 2, 2, 2] and ccip.GPU_FEATURE_BATCH == 2
     assert not any("could not use CUDA" in line for line in logs)
     matcher.close()
 
@@ -300,6 +301,78 @@ def test_ccip_whose_gpu_failed_says_so_and_keeps_the_cpu_batch(monkeypatch):
     matcher.features([Image.new("RGB", (64, 64)) for _ in range(10)])
     assert matcher.device == "cpu" and session.batches == [8, 2]
     assert any("could not use CUDA" in line for line in logs)
+    matcher.close()
+
+
+class FailingGpuSession(FakeSession):
+    """A graphics card session whose calls fail (out of graphics memory)."""
+
+    def run(self, names, feeds):
+        raise RuntimeError("CUDA failure 2: out of memory")
+
+
+def test_graphics_card_calls_take_turns(monkeypatch):
+    import threading
+    import time
+
+    inside, most = [0], [0]
+    lock = threading.Lock()
+
+    class Slow(FakeSession):
+        def run(self, names, feeds):
+            with lock:
+                inside[0] += 1
+                most[0] = max(most[0], inside[0])
+            time.sleep(0.02)
+            with lock:
+                inside[0] -= 1
+            return [np.zeros(1)]
+
+    gpu, cpu = Slow([CUDA, CPU]), Slow([CPU])
+    threads = [threading.Thread(target=lambda s=s: [gpu_runtime.run(s, ["o"], {"x": np.zeros(1)}) for _ in range(5)])
+               for s in (gpu, gpu, gpu)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert most[0] == 1  # never two graphics card calls at once
+    with gpu_runtime.RUN_LOCK:  # processor calls need no turn
+        gpu_runtime.run(cpu, ["o"], {"x": np.zeros(1)})
+
+
+def test_detector_whose_gpu_call_fails_finishes_on_the_processor(monkeypatch):
+    failing = FailingGpuSession([CUDA, CPU])
+    working = FakeSession([CPU], output=_yolo_output)
+
+    class Meta:
+        custom_metadata_map = {"imgsz": "[640, 640]", "names": "{0: 'head'}"}
+
+    failing.get_modelmeta = working.get_modelmeta = lambda: Meta()
+    asked = []
+    monkeypatch.setattr(gpu_runtime, "create_session",
+                        lambda path, use_gpu, **kwargs: asked.append(use_gpu) or (failing if use_gpu else working))
+    logs = []
+    detector = detector_mod.Detector(detector_mod.DETECTORS["head"], "model.onnx", use_gpu=True, log=logs.append)
+    assert detector.device == "gpu"
+    images = [Image.new("RGB", (1280, 720)) for _ in range(detector_mod.GPU_BATCH + 2)]
+    found = detector.detect_prepared([detector.prepare_input(i) for i in images], [i.size for i in images])
+    assert len(found) == len(images) and all(result[0][0] == [540, 304, 740, 416] for result in found)
+    assert asked == [True, False] and detector.device == "cpu" and detector.batch_size == detector_mod.CPU_BATCH
+    assert working.batches == [1] * len(images)  # the failed call redone one frame at a time, then the rest
+    assert any("continues on the processor" in line for line in logs)
+
+
+def test_ccip_whose_gpu_call_fails_finishes_on_the_processor(monkeypatch):
+    failing = FailingGpuSession([CUDA, CPU])
+    working = FakeSession([CPU], output=lambda data: np.ones((len(data), ccip.FEATURE_SIZE), np.float32))
+    monkeypatch.setattr(gpu_runtime, "create_session", lambda path, use_gpu, **kwargs: failing if use_gpu else working)
+    monkeypatch.setattr(detector_mod, "ensure_model", lambda spec, root=None: Path("model_feat.onnx"))
+    logs = []
+    matcher = ccip.CcipMatcher({}, MatcherContext(device="gpu", log=logs.append))
+    rows = matcher.features([Image.new("RGB", (64, 64)) for _ in range(5)])
+    assert rows.shape == (5, ccip.FEATURE_SIZE) and matcher.device == "cpu"
+    assert sum(working.batches) == 5
+    assert any("continues on the processor" in line for line in logs)
     matcher.close()
 
 
@@ -319,3 +392,78 @@ def test_ccip_crops_every_cutout_from_one_decoded_still(monkeypatch):
     matcher.describe_many([ClipView("k", "c", 0.0, 2.0, [frame], cutouts)])
     assert len(loads) == 1 and [image.size for image in seen] == [(50, 50)] * 3
     matcher.close()
+
+
+# -- room on the card -----------------------------------------------------------
+# Windows moves graphics memory that does not fit into system memory instead
+# of failing, so a job checks the card's free memory before its first model.
+
+def _card_with(monkeypatch, free_mb, total_mb=4096.0):
+    reads = []
+
+    def memory():
+        reads.append(1)
+        return None if free_mb is None else (float(free_mb), float(total_mb))
+
+    monkeypatch.setattr(gpu_runtime, "card_memory", memory)
+    return reads
+
+
+def test_a_card_without_room_puts_every_model_of_the_job_on_the_processor(monkeypatch):
+    reads = _card_with(monkeypatch, 1500)
+    ort, logs = FakeOrt([CUDA, CPU]), []
+    first = gpu_runtime.create_session("head.onnx", True, log=logs.append, ort=ort)
+    second = gpu_runtime.create_session("ccip.onnx", True, log=logs.append, ort=ort)
+    assert first.get_providers() == [CPU] and second.get_providers() == [CPU]
+    assert all(call["providers"] == [CPU] for call in ort.calls)
+    # Read once, before anything of the job is on the card; said once, plainly.
+    assert len(reads) == 1
+    said = [line for line in logs if "runs on the processor" in line]
+    assert len(said) == 1 and "1.5 GB free of 4.0 GB" in said[0]
+
+
+def test_a_card_with_room_gets_capped_model_sessions(monkeypatch):
+    _card_with(monkeypatch, 3500)
+    ort = FakeOrt([CUDA, CPU])
+    session = gpu_runtime.create_session("head.onnx", True, ort=ort, cap_mb=1200)
+    assert gpu_runtime.session_device(session.get_providers()) == "gpu"
+    cuda_options = ort.calls[0]["providers"][0][1]
+    assert cuda_options["gpu_mem_limit"] == str(1200 * 2 ** 20)
+    assert cuda_options["use_tf32"] == "0"  # the measured settings stay
+
+
+def test_unknown_free_memory_does_not_block_the_card(monkeypatch):
+    _card_with(monkeypatch, None)
+    session = gpu_runtime.create_session("head.onnx", True, ort=FakeOrt([CUDA, CPU]))
+    assert gpu_runtime.session_device(session.get_providers()) == "gpu"
+    assert gpu_runtime.card_room()["models"] is True
+
+
+def test_the_face_check_needs_less_room_than_a_scan(monkeypatch):
+    free = gpu_runtime.JOB_NEEDS_MB["faces"] + gpu_runtime.MARGIN_MB + 100
+    assert free < gpu_runtime.JOB_NEEDS_MB["scan"] + gpu_runtime.MARGIN_MB
+    _card_with(monkeypatch, free)
+    gpu_runtime.set_job("faces")
+    session = gpu_runtime.create_session("face.onnx", True, ort=FakeOrt([CUDA, CPU]))
+    assert gpu_runtime.session_device(session.get_providers()) == "gpu"
+
+
+def test_a_processor_job_never_reads_the_card(monkeypatch):
+    reads = _card_with(monkeypatch, 100)
+    gpu_runtime.create_session("head.onnx", False, ort=FakeOrt([CUDA, CPU]))
+    assert reads == []
+
+
+def test_stills_decoders_go_on_the_card_only_when_they_fit_next_to_the_models(monkeypatch):
+    models = gpu_runtime.JOB_NEEDS_MB["scan"] + gpu_runtime.MARGIN_MB
+    _card_with(monkeypatch, models + 2 * gpu_runtime.DECODER_MB)
+    logs = []
+    assert gpu_runtime.decoders_fit(2, logs.append) is True
+    assert gpu_runtime.decoders_fit(4, logs.append) is False
+    assert gpu_runtime.decoders_fit(4, logs.append) is False
+    assert len([line for line in logs if "decoded on the processor" in line]) == 1
+
+
+def test_no_room_for_the_models_means_no_stills_decoders_on_the_card(monkeypatch):
+    _card_with(monkeypatch, 500)
+    assert gpu_runtime.decoders_fit(1) is False

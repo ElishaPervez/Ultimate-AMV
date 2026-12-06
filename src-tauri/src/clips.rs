@@ -6138,8 +6138,8 @@ fn run_source_proxy_job(
 // Pay ffmpeg's cold-start tax (process spawn + DLL loads + NVENC capability
 // probe) once at app warmup, not on the user's first scene-preview click.
 // On Windows the first ffmpeg invocation per session is ~400-900ms slower
-// than subsequent ones because tools/ffmpeg-shared/avcodec-62.dll and ~6
-// other DLLs cold-load from disk; the NVENC probe doubles that by spawning
+// than subsequent ones because the ~230 MB static ffmpeg.exe cold-loads from
+// disk; the NVENC probe doubles that by spawning
 // a second ffmpeg just to ask `-encoders`. Done as a fire-and-forget
 // background task so it doesn't block the rest of the warmup.
 //
@@ -7007,8 +7007,8 @@ pub(crate) async fn cancel_clip(window: tauri::Window) {
     // the user cancelled.
     kill_child_pid(&PROXY_CHILD_PID);
 
-    // The persistent clip server runs nelux/torchcodec native code that can
-    // hang in C++ on unsupported codecs without ever raising. The one-shot
+    // The persistent clip server runs native GPU code (ffmpeg decode feeding
+    // TransNetV2) that can hang without ever raising. The one-shot
     // PID kill above doesn't touch this child : we must stop it explicitly
     // so the next extraction starts on a fresh process instead of writing
     // to a stuck stdin.

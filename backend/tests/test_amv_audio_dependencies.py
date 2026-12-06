@@ -305,9 +305,12 @@ def test_known_module_packages_has_torch():
     assert "torch" in deps_mod.KNOWN_MODULE_PACKAGES
 
 
-def test_known_module_packages_has_nelux():
-    assert "nelux" in deps_mod.KNOWN_MODULE_PACKAGES
-    assert deps_mod.KNOWN_MODULE_PACKAGES["nelux"] == "nelux==0.11.0"
+def test_nelux_is_no_longer_a_scene_detection_requirement():
+    """NeLux is no longer used, so a PC without it must not get it installed
+    before a graphics card scene detection run."""
+    assert "nelux" not in deps_mod.KNOWN_MODULE_PACKAGES
+    for feature in deps_mod.FEATURE_REQUIREMENTS.values():
+        assert not any(module == "nelux" for module, _package in feature["modules"])
 
 
 def test_known_module_packages_has_numpy():

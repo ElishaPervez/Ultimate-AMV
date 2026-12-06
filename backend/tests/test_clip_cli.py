@@ -2,7 +2,7 @@
 Tests for backend/clip_cli.py.
 
 Scope:
-  - Module-level DLL setup (os.add_dll_directory called when ffmpeg-shared exists)
+  - No module-level DLL setup (the old ffmpeg-shared folder is never registered)
   - _resolve_tools_dir() env-var branch vs. bundled-path fallback
   - require_tool() happy path + missing-tool error
   - parse_ratio() helper
@@ -72,48 +72,15 @@ class TestResolveToolsDir:
 
 
 # ---------------------------------------------------------------------------
-# DLL directory registration (os.add_dll_directory called at module level)
+# No DLL directory registration at module level
 # ---------------------------------------------------------------------------
 
 class TestDllDirectorySetup:
-    def test_add_dll_directory_called_when_path_exists(self, tmp_path, monkeypatch):
-        """When ffmpeg-shared exists, os.add_dll_directory must be called."""
-        # Create a fake ffmpeg-shared directory
-        ffmpeg_shared = tmp_path / "ffmpeg-shared"
-        ffmpeg_shared.mkdir()
-
-        monkeypatch.setenv("ULTIMATE_AMV_TOOLS_DIR", str(tmp_path))
-
-        calls = []
-        real_add_dll = getattr(os, "add_dll_directory", None)
-
-        def fake_add_dll(path):
-            calls.append(path)
-            # Return a dummy context manager
-            cm = MagicMock()
-            cm.__enter__ = MagicMock(return_value=None)
-            cm.__exit__ = MagicMock(return_value=False)
-            return cm
-
-        with patch("os.add_dll_directory", side_effect=fake_add_dll):
-            # Force re-execution of module-level code
-            if "clip_cli" in sys.modules:
-                del sys.modules["clip_cli"]
-            import clip_cli  # noqa: F401 — side-effects are what we're testing
-            # Restore
-            if "clip_cli" in sys.modules:
-                del sys.modules["clip_cli"]
-
-        # On Windows the call should have happened with the resolved path
-        # (only when add_dll_directory is available on the platform)
-        if real_add_dll is not None:
-            assert any(str(ffmpeg_shared.resolve()) in str(c) for c in calls), (
-                f"os.add_dll_directory was not called with the ffmpeg-shared path. calls={calls}"
-            )
-
-    def test_add_dll_directory_skipped_when_path_missing(self, tmp_path, monkeypatch):
-        """When ffmpeg-shared does NOT exist, os.add_dll_directory must NOT be called."""
-        # tmp_path exists but does NOT contain ffmpeg-shared
+    def test_old_ffmpeg_shared_folder_is_never_registered(self, tmp_path, monkeypatch):
+        """Existing users still have the old ffmpeg-shared library folder from
+        earlier versions. Only NeLux loaded it, so importing clip_cli must not
+        put it on the DLL search path any more."""
+        (tmp_path / "ffmpeg-shared").mkdir()
         monkeypatch.setenv("ULTIMATE_AMV_TOOLS_DIR", str(tmp_path))
 
         calls = []
@@ -949,20 +916,17 @@ class TestServer:
 
         fake_stdin = io.StringIO(json.dumps({"command": "quit"}) + "\n")
 
-        # server() tries to import torch + nelux which aren't available in CI
-        # Patch the warmup imports so it gets past them
+        # Patch the warmup imports so it gets past them without a GPU.
         torch_mock = MagicMock()
         torch_mock.cuda.is_available.return_value = True
         torch_mock.cuda.get_device_name.return_value = "RTX Test"
         torch_mock.device.return_value = MagicMock()
 
-        nelux_mock = MagicMock()
         transnet_mock = MagicMock()
 
         with (
             patch.dict("sys.modules", {
                 "torch": torch_mock,
-                "nelux": nelux_mock,
                 "transnetv2_pytorch": transnet_mock,
             }),
             patch("sys.stdin", fake_stdin),
@@ -971,6 +935,32 @@ class TestServer:
             result = server()
 
         assert result == 0
+
+    def test_server_starts_without_nelux(self, capsys):
+        """NeLux is no longer used. A PC without it must still get a warmed up
+        server that reports READY, instead of a warmup failure."""
+        import io
+        from clip_cli import server
+
+        torch_mock = MagicMock()
+        torch_mock.cuda.is_available.return_value = True
+        torch_mock.cuda.get_device_name.return_value = "RTX Test"
+        emitted = []
+
+        with (
+            patch.dict("sys.modules", {
+                "torch": torch_mock,
+                "nelux": None,  # makes `import nelux` raise, as on a PC without it
+                "transnetv2_pytorch": MagicMock(),
+            }),
+            patch("sys.stdin", io.StringIO(json.dumps({"command": "quit"}) + "\n")),
+            patch("clip_cli.emit", side_effect=lambda p: emitted.append(p)),
+        ):
+            result = server()
+
+        assert result == 0
+        assert "READY" in capsys.readouterr().out
+        assert not [p for p in emitted if p.get("type") == "error"]
 
     def test_server_unknown_command_emits_error(self, capsys):
         """An unknown server command must emit {type: error} and continue."""
@@ -986,14 +976,12 @@ class TestServer:
         torch_mock = MagicMock()
         torch_mock.cuda.is_available.return_value = True
         torch_mock.cuda.get_device_name.return_value = "RTX Test"
-        nelux_mock = MagicMock()
         transnet_mock = MagicMock()
 
         emitted = []
         with (
             patch.dict("sys.modules", {
                 "torch": torch_mock,
-                "nelux": nelux_mock,
                 "transnetv2_pytorch": transnet_mock,
             }),
             patch("sys.stdin", fake_stdin),
@@ -1019,7 +1007,6 @@ class TestServer:
         with (
             patch.dict("sys.modules", {
                 "torch": torch_mock,
-                "nelux": MagicMock(),
                 "transnetv2_pytorch": MagicMock(),
             }),
             patch("sys.stdin", fake_stdin),

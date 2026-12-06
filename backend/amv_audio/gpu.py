@@ -2,7 +2,6 @@ import subprocess
 
 from .installer import install_cmd, runtime_constraints_file, uninstall_cmd
 from .runtime_versions import (
-    NELUX_PACKAGE,
     NUMBA_PACKAGE,
     NUMPY_PACKAGE,
     ONNXRUNTIME_GPU_PACKAGE,
@@ -153,7 +152,6 @@ def get_gpu_switch_cmds(
     cleanup_cpu_runtime=True,
     install_gpu_runtime=False,
     install_audio_separator=True,
-    force_reinstall_nelux=False,
     repair_numeric_runtime=False,
 ):
     cmds = []
@@ -175,15 +173,14 @@ def get_gpu_switch_cmds(
         # of audio-separator's GPU extra.
         cmds.append(get_gpu_runtime_install_cmd())
     if install_audio_separator:
-        # GPU mode: install audio-separator[gpu], nelux, and transnetv2-pytorch.
+        # GPU mode: install audio-separator[gpu] and transnetv2-pytorch.
         #
         # The constraints file is load-bearing. This step installs from the
         # public package index with --upgrade, and several of these packages
         # depend on PyTorch. Without the constraint the upgrade drags PyTorch
         # forward to whatever is newest there: a build with no CUDA in it, and
-        # a version the GPU clip engine refuses to load against because its
-        # native files are compiled for one specific PyTorch release. The
-        # symptom is setup finishing "successfully" and the Settings panel
+        # an untested version. The symptom is setup finishing "successfully"
+        # and the Settings panel
         # immediately asking for CUDA PyTorch again, with GPU clip detection
         # dead until it is reinstalled.
         cmds.append(
@@ -191,7 +188,6 @@ def get_gpu_switch_cmds(
                 [
                     "typing_extensions",
                     "audio-separator[gpu]",
-                    NELUX_PACKAGE,
                     "transnetv2-pytorch",
                     *AUDIO_RUNTIME_PACKAGES,
                 ],
@@ -199,11 +195,6 @@ def get_gpu_switch_cmds(
                 constraints=runtime_constraints_file(),
             )
         )
-    if force_reinstall_nelux:
-        # The version record says nelux is installed but its native files
-        # cannot actually load (e.g. one was quarantined by antivirus). A
-        # plain install would short-circuit as already-satisfied.
-        cmds.append(install_cmd([NELUX_PACKAGE], reinstall=True, no_deps=True))
     if repair_numeric_runtime:
         # Run this last so another setup dependency cannot replace the tested
         # NumPy/Numba pair afterward.

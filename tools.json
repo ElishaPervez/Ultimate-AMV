@@ -21,16 +21,6 @@
       ]
     },
     {
-      "name": "ffmpeg-shared",
-      "url": "https://github.com/GyanD/codexffmpeg/releases/download/8.1.1/ffmpeg-8.1.1-full_build-shared.zip",
-      "sha256": "4296b396bdfd5fbc3dfc75ab4c8703354a56963232d65c4182993543df2d2f45",
-      "size": 101083228,
-      "kind": "zip",
-      "extract": [
-        { "from": "**/bin/*.dll", "to_dir": "ffmpeg-shared" }
-      ]
-    },
-    {
       "name": "uv",
       "url": "https://github.com/astral-sh/uv/releases/download/0.11.32/uv-x86_64-pc-windows-msvc.zip",
       "sha256": "acfde570451cfdb8689fa159a138ee805ba4e241c466432750302c86254b0984",

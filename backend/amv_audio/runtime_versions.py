@@ -38,8 +38,3 @@ ONNXRUNTIME_GPU_WHEEL_SHA256 = "7a293c0cb4c336f4586f6db6f59ad20b647565aea433a7cf
 ONNXRUNTIME_GPU_PACKAGE = (
     f"onnxruntime-gpu @ {ONNXRUNTIME_GPU_WHEEL_URL}#sha256={ONNXRUNTIME_GPU_WHEEL_SHA256}"
 )
-
-# Nelux wheels link against a specific PyTorch minor version. Nelux 0.11.0 is
-# the Windows CPython 3.13 build verified against PyTorch 2.11 and the exact
-# NVDEC reader options used by clip_cli.py.
-NELUX_PACKAGE = "nelux==0.11.0"

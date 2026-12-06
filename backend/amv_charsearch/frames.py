@@ -60,10 +60,21 @@ def output_size(src_width, src_height, frame_height=DEFAULT_FRAME_HEIGHT):
     return max(2, width), max(2, height)
 
 
-def chunk_command(ffmpeg, path, times, fps, start_time, size, threads=0):
+def chunk_command(ffmpeg, path, times, fps, start_time, size, threads=0, hardware=False):
     """One ffmpeg that seeks just before the first wanted frame, decodes
-    forward in software, and outputs only the frames near the wanted times
-    as raw RGB.
+    forward (in software, or on the graphics card's video decoder with
+    hardware=True), and outputs only the frames near the wanted times as raw
+    RGB.
+
+    hardware=True ("-hwaccel cuda" before the input, approved 2026-11-28 for
+    Character Search stills only): the card decodes and each frame is copied
+    back to system memory, so the frame picking, scaling and colour
+    conversion below are the same processor steps as in software. Checked
+    2026-11-28/29: every still byte-identical to software decoding on H.264
+    (450 of 450), 10-bit HEVC (1221 of 1221) and AV1 (450 of 450). Speed:
+    38 s against 57 s for one HEVC episode on a quiet PC (2026-11-18); not yet
+    re-measured quietly for H.264 and AV1 (see the handoff). Scene Splitter's
+    cutting, seeking and previews keep software decoding (AGENTS.md).
 
     Each wanted time t lets through every frame within one frame duration
     of it (so one or two frames). The reader then keeps the frame nearest
@@ -86,9 +97,10 @@ def chunk_command(ffmpeg, path, times, fps, start_time, size, threads=0):
     # last frame until then (measured: 48 s for 6 frames).
     length = start_time + max(times) + 1.0 - seek
     width, height = size
+    decoder = ["-hwaccel", "cuda"] if hardware else []
     return [
         ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
-        "-threads", str(threads),
+        "-threads", str(threads), *decoder,
         "-ss", f"{seek:.6f}", "-t", f"{length:.6f}", "-copyts", "-i", str(path),
         "-an", "-sn", "-dn",
         "-vf", f"select='{windows}',showinfo,scale={width}:{height}:flags=bicubic",
@@ -206,7 +218,7 @@ def probe_video(path, ffprobe=None):
 
     command = [
         ffprobe or find_tool("ffprobe"), "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=avg_frame_rate,r_frame_rate,start_time,width,height,duration:format=duration,start_time",
+        "-show_entries", "stream=codec_name,avg_frame_rate,r_frame_rate,start_time,width,height,duration:format=duration,start_time",
         "-of", "json", str(path),
     ]
     result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
@@ -235,6 +247,7 @@ def probe_video(path, ffprobe=None):
         return 0.0
 
     return {
+        "codec": str(stream.get("codec_name") or "").lower(),
         "fps": rate(stream.get("avg_frame_rate")) or rate(stream.get("r_frame_rate")) or 24000 / 1001,
         "start_time": number(stream.get("start_time"), fmt.get("start_time")),
         "width": int(stream.get("width") or 0),
@@ -252,7 +265,7 @@ UNAVAILABLE_REASON = {
 
 
 def read_frames(path, targets, info, size, workers=DEFAULT_WORKERS, cancelled=lambda: False,
-                ffmpeg=None, processes=None):
+                ffmpeg=None, processes=None, decoder=None, log=lambda message: None):
     """Read every wanted frame of one video, several chunks at once.
 
     targets: list of (time, tag). Yields (time, [tags], array_or_None,
@@ -261,10 +274,18 @@ def read_frames(path, targets, info, size, workers=DEFAULT_WORKERS, cancelled=la
     yielded with None and a readable reason, never dropped.
     processes: optional set; live ffmpeg processes are kept in it so a
     cancel can kill them at once.
+    decoder: optional dict {"hardware": bool}. With hardware True the chunks
+    decode on the graphics card (chunk_command). A chunk that gets no frame
+    at all that way is read again in software; when software does get
+    frames, the card's decoder is taken to be unusable here and the rest of
+    the run decodes in software ("hardware" becomes False, "fellBack" True,
+    one log line). The single-seek retries always decode in software.
     """
     from concurrent.futures import ThreadPoolExecutor
 
     ffmpeg = ffmpeg or find_tool("ffmpeg")
+    decoder = decoder if decoder is not None else {"hardware": False}
+    decoder.setdefault("fellBack", False)
     fps, start_time = float(info["fps"]), float(info.get("start_time") or 0.0)
     tags = {}
     for time_value, tag in targets:
@@ -285,38 +306,72 @@ def read_frames(path, targets, info, size, workers=DEFAULT_WORKERS, cancelled=la
                 if cancelled():
                     return
 
-    def run(times):
-        def started(process):
-            with lock:
-                live.add(process)
+    def started(process):
+        with lock:
+            live.add(process)
 
-        if cancelled():
-            for t in times:
-                put((round(float(t), 6), None, "cancelled"))
-            return
-        command = chunk_command(ffmpeg, path, times, fps, start_time, size)
+    def read_once(times, hardware, hold_misses):
+        """Read one chunk; frames are passed on at once. Returns the misses
+        when hold_misses (not passed on yet), else passes them on too."""
+        command = chunk_command(ffmpeg, path, times, fps, start_time, size, hardware=hardware)
         process_ref = []
+        misses = []
+        settled = set()  # times already passed on or held: each time is answered once
         try:
             for item in read_chunk(command, times, fps, start_time, size, cancelled,
                                    on_start=lambda p: (process_ref.append(p), started(p))):
-                put(item)
+                settled.add(item[0])
+                if item[1] is None and hold_misses:
+                    misses.append(item)
+                else:
+                    put(item)
         except Exception as error:  # noqa: BLE001 - reported per frame, never dropped
-            for t in times:
-                put((round(float(t), 6), None, f"error: {error}"))
+            misses += [(t, None, f"error: {error}") for t in sorted(set(round(float(t), 6) for t in times))
+                       if t not in settled]
+            if not hold_misses:
+                for item in misses:
+                    put(item)
+                misses = []
         finally:
             with lock:
                 for process in process_ref:
                     live.discard(process)
+        return misses
 
-    def run_all(groups):
+    def run(times, software_only=False):
+        if cancelled():
+            for t in times:
+                put((round(float(t), 6), None, "cancelled"))
+            return
+        hardware = decoder["hardware"] and not software_only
+        if not hardware:
+            read_once(times, False, hold_misses=False)
+            return
+        misses = read_once(times, True, hold_misses=True)
+        got_none = len(misses) == len(set(round(float(t), 6) for t in times))
+        if got_none and not cancelled() and not any(item[2] == "cancelled" for item in misses):
+            # Not one frame from the card's decoder: read this chunk in software.
+            again = read_once([item[0] for item in misses], False, hold_misses=True)
+            if len(again) < len(misses):
+                with lock:
+                    if decoder["hardware"]:
+                        decoder["hardware"], decoder["fellBack"] = False, True
+                        log("The graphics card's video decoder could not read this episode; "
+                            "the stills are decoded on the processor instead (same pictures).")
+            misses = again
+        for item in misses:
+            put(item)
+
+    def run_all(groups, software_only):
         with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
-            futures = [pool.submit(run, [t for t, _ in group]) for group in groups]
+            futures = [pool.submit(run, [t for t, _ in group], software_only) for group in groups]
             for future in futures:
                 future.result()
         put(None)
 
-    def collect(groups):
-        worker = threading.Thread(target=run_all, args=(groups,), name="charsearch-frame-pool", daemon=True)
+    def collect(groups, software_only=False):
+        worker = threading.Thread(target=run_all, args=(groups, software_only), name="charsearch-frame-pool",
+                                  daemon=True)
         worker.start()
         while True:
             try:
@@ -336,5 +391,5 @@ def read_frames(path, targets, info, size, workers=DEFAULT_WORKERS, cancelled=la
             continue
         yield t, tags[t], array, UNAVAILABLE_REASON.get(reason, reason) if array is None else ""
     if retry:
-        for t, array, reason in collect([[(t, None)] for t in retry]):
+        for t, array, reason in collect([[(t, None)] for t in retry], software_only=True):
             yield t, tags[t], array, UNAVAILABLE_REASON.get(reason, reason) if array is None else ""

@@ -144,8 +144,7 @@ def runtime_constraints_file():
 
     PyTorch is pinned for the same reason: several audio packages depend on
     it, and an unconstrained upgrade replaces the tested build with a generic
-    one that has no CUDA in it and a version the GPU clip engine cannot load
-    against. It does not force a CUDA build to be replaced by a CPU one,
+    one that has no CUDA in it and an untested version. It does not force a CUDA build to be replaced by a CPU one,
     because "==2.11.0" is satisfied by "2.11.0+cu128".
 
     The GPU ONNX runtime is pinned to one exact wheel (URL plus SHA-256; see

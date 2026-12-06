@@ -6,8 +6,8 @@ back to the frame) without importing imgutils, which installs software by
 itself on first use. Checked on real Kaguya frames on 2026-11-13: both
 models load (640 x 640, one class) and find characters; about 95 ms per
 720p frame on the CPU. On the GPU (2026-11-14, RTX 5060 Ti, CUDA 13
-runtime folder, see gpu_runtime.py) frames go 16 at a time, about 7 ms
-each.
+runtime folder, see gpu_runtime.py) frames go several at a time (GPU_BATCH),
+about 6 ms each.
 """
 
 import hashlib
@@ -183,7 +183,11 @@ def decode_output(output, confidence, iou, frame_size, input_size, labels):
     return results
 
 
-GPU_BATCH = 16   # frames per detector call on the GPU (measured best on an RTX 5060 Ti: ~150 frames/s)
+# Frames per detector call on the GPU: three scenes of three stills. Measured
+# 2026-11-18 on an RTX 5060 Ti: 5.8 ms per still at 9 against 5.3 ms at 16,
+# for about half the graphics memory (0.9 GB against 1.7 GB for the head
+# finder); 16 also split every three-scene step into 16 + 2.
+GPU_BATCH = 9
 CPU_BATCH = 1    # the CPU gains nothing from batching and batch 1 keeps CPU results bit-identical to before
 
 
@@ -192,7 +196,10 @@ class Detector:
         from . import gpu_runtime
 
         self.spec = spec
-        self.session = gpu_runtime.create_session(model_file, use_gpu, log=log)
+        self.model_file = model_file
+        self.log = log
+        self.session = gpu_runtime.create_session(model_file, use_gpu, log=log,
+                                                  cap_mb=gpu_runtime.SESSION_CAP_MB["detector"])
         self.providers = list(self.session.get_providers())
         self.device = gpu_runtime.session_device(self.providers)
         self.batch_size = GPU_BATCH if self.device == "gpu" else CPU_BATCH
@@ -217,10 +224,13 @@ class Detector:
         """inputs: prepare_input() arrays; sizes: each original (width, height).
         Runs the model batch_size frames at a time; one result list per input."""
         results = []
-        for offset in range(0, len(inputs), max(1, self.batch_size)):
-            data = np.stack(inputs[offset:offset + self.batch_size])
-            (output,) = self.session.run(["output0"], {"images": data})
-            for row, size in zip(output, sizes[offset:offset + self.batch_size]):
+        offset = 0
+        while offset < len(inputs):
+            size_now = max(1, self.batch_size)  # smaller once a failed graphics card call moved it to the processor
+            data = np.stack(inputs[offset:offset + size_now])
+            output = self._run(data)
+            done, offset = offset, offset + size_now
+            for row, size in zip(output, sizes[done:offset]):
                 results.append(decode_output(
                     row,
                     self.spec.confidence if confidence is None else confidence,
@@ -230,6 +240,27 @@ class Detector:
                     self.labels,
                 ))
         return results
+
+    def _run(self, data):
+        """One model call. A graphics card call that fails (out of graphics
+        memory on a small card, a driver fault) never stops the job: the
+        detector moves to the processor for the rest of this run and redoes
+        that call there, one frame at a time like any processor run."""
+        from . import gpu_runtime
+
+        try:
+            (output,) = gpu_runtime.run(self.session, ["output0"], {"images": data})
+            return output
+        except Exception as error:  # noqa: BLE001 - see the docstring
+            if self.device != "gpu":
+                raise
+            self.log(f"The graphics card failed on the {self.spec.key} finder ({type(error).__name__}: "
+                     f"{str(error)[:300]}); it continues on the processor.")
+            self.session = gpu_runtime.create_session(self.model_file, False, log=self.log)
+            self.providers = list(self.session.get_providers())
+            self.device = gpu_runtime.session_device(self.providers)
+            self.batch_size = CPU_BATCH
+            return np.concatenate([self._run(data[n:n + 1]) for n in range(len(data))])
 
 
 DEFAULT_PADDING = 0.1   # each side of a box grows by 10 percent of its size

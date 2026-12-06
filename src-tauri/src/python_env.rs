@@ -9,16 +9,13 @@ use tokio::process::Command as AsyncCommand;
 
 use crate::{log_error, log_info, truncate_log_text};
 
-// Tools (ffmpeg/ffprobe/yt-dlp + the ffmpeg-shared DLLs that nelux loads via
-// os.add_dll_directory) are no longer bundled inside the installer. They live
-// in the per-user app_local_data_dir and are downloaded on first launch by
-// the tools gate (see src-tauri/src/tools.rs). The Tauri setup callback
-// initializes TOOLS_DIR_OVERRIDE; every code path that needs ffmpeg /
+// Tools (ffmpeg/ffprobe/yt-dlp) are no longer bundled inside the installer.
+// They live in the per-user app_local_data_dir and are downloaded on first
+// launch by the tools gate (see src-tauri/src/tools.rs). The Tauri setup
+// callback initializes TOOLS_DIR_OVERRIDE; every code path that needs ffmpeg /
 // ffprobe / yt-dlp reads from there, and every Python sidecar spawn
-// propagates the resolved path through the ULTIMATE_AMV_TOOLS_DIR env var
-// so backend/clip_cli.py's add_dll_directory call (and the matching probe
-// in backend/amv_audio/setup.py:_nelux_importable) point at the right
-// place.
+// propagates the resolved path through the ULTIMATE_AMV_TOOLS_DIR env var so
+// the Python side finds the same tools.
 pub(crate) static TOOLS_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 pub(crate) fn app_root() -> Result<PathBuf, String> {

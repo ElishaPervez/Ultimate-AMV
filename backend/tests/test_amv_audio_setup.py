@@ -2,7 +2,7 @@
 Tests for backend/amv_audio/setup.py
 
 Covers:
-- _nelux_importable: returns True/False based on subprocess exit code
+- graphics card readiness without NeLux
 - _installed_torch_mode: detects cpu/gpu/missing from wheel tag
 - collect_setup_plan: gpu / cpu plan shape
 - _summarize_command_error: extracts error line
@@ -30,86 +30,58 @@ def _get_setup():
 
 
 # ---------------------------------------------------------------------------
-# _nelux_importable - subprocess-level probe
+# Graphics card readiness no longer depends on NeLux
 # ---------------------------------------------------------------------------
 
 
-def test_nelux_importable_returns_true_when_probe_succeeds(mocker):
+def _gpu_machine_without_nelux(monkeypatch, installed):
+    """A healthy graphics card PC on which NeLux was never installed.
+
+    NeLux is made unimportable for real (a None entry in sys.modules makes
+    `import nelux` raise), and any child process the readiness check starts
+    fails the test, so a leftover NeLux probe cannot pass by accident."""
     m = _get_setup()
-    mocker.patch(
-        "amv_audio.setup.subprocess.run",
-        return_value=MagicMock(returncode=0, stdout="", stderr=""),
+    monkeypatch.setitem(sys.modules, "nelux", None)
+    monkeypatch.setattr(m, "check_nvidia_gpu", lambda: "RTX 4090")
+    monkeypatch.setattr(m, "_installed_torch_mode", lambda: ("gpu", "2.11.0+cu128", True))
+    monkeypatch.setattr(m, "_check_package", lambda package: package in installed)
+    monkeypatch.setattr(m.installer, "gpu_runtime_build", lambda: {"version": "1.29.0", "cuda": "12.8"})
+    monkeypatch.setattr(m.installer, "active_installer", lambda: "pip")
+    monkeypatch.setattr(m, "_missing_audio_runtime_modules", lambda: [])
+    monkeypatch.setattr(m, "_numeric_runtime_ready", lambda: True)
+
+    def no_child_processes(command, *args, **kwargs):
+        raise AssertionError(f"readiness check started a process: {command}")
+
+    monkeypatch.setattr(m.subprocess, "run", no_child_processes)
+    return m
+
+
+def test_gpu_mode_is_ready_when_nelux_is_absent(monkeypatch):
+    m = _gpu_machine_without_nelux(
+        monkeypatch, {"audio-separator", "typing_extensions", "pydub", "transnetv2-pytorch"}
     )
-    assert m._nelux_importable() is True
+
+    plan = m.collect_setup_plan("gpu")
+
+    assert plan["success_mode"] == "gpu"
+    assert plan["issues"] == []
+    assert plan["installs"] == []
+    assert not any("nelux" in row["component"].lower() for row in plan["rows"])
 
 
-def test_nelux_importable_returns_false_when_probe_fails(mocker):
-    m = _get_setup()
-    mocker.patch(
-        "amv_audio.setup.subprocess.run",
-        return_value=MagicMock(returncode=1, stdout="", stderr="ImportError: PyTorch must be imported before Nelux."),
-    )
-    assert m._nelux_importable() is False
+def test_missing_scene_detection_model_package_still_triggers_the_gpu_install(monkeypatch):
+    """The graphics card scene detection model package arrives with the audio
+    stack install. A PC that set up processor mode first does not have it, so
+    graphics card mode must not report ready until that install has run."""
+    m = _gpu_machine_without_nelux(monkeypatch, {"audio-separator", "typing_extensions", "pydub"})
 
+    plan = m.collect_setup_plan("gpu")
+    items = [item for command in plan["installs"] for item in command]
 
-def test_nelux_pytorch_mismatch_is_reported_as_a_version_problem():
-    m = _get_setup()
-    status, issue = m._nelux_failure_status(
-        "This Nelux wheel was built for PyTorch 2.13.x, but the imported PyTorch is 2.11.0+cu128."
-    )
-    assert status == "PyTorch version mismatch"
-    assert issue == "Install Nelux compatible with PyTorch 2.11.0"
-
-
-def test_nelux_importable_returns_false_on_timeout(mocker):
-    m = _get_setup()
-    mocker.patch(
-        "amv_audio.setup.subprocess.run",
-        side_effect=subprocess.TimeoutExpired(cmd="python", timeout=20),
-    )
-    assert m._nelux_importable() is False
-
-
-def test_nelux_importable_returns_false_on_file_not_found(mocker):
-    m = _get_setup()
-    mocker.patch(
-        "amv_audio.setup.subprocess.run",
-        side_effect=FileNotFoundError("python not found"),
-    )
-    assert m._nelux_importable() is False
-
-
-def test_nelux_importable_probe_includes_torch_import(mocker):
-    """The subprocess probe must import torch before nelux - per CLAUDE.md requirement."""
-    m = _get_setup()
-    captured_calls = []
-    def fake_run(cmd, **kwargs):
-        captured_calls.append(cmd)
-        return MagicMock(returncode=0, stdout="", stderr="")
-
-    mock_run = mocker.patch("amv_audio.setup.subprocess.run", side_effect=fake_run)
-    m._nelux_importable()
-    call_args = mock_run.call_args
-    cmd_list = call_args[0][0]
-    c_idx = cmd_list.index("-c")
-    probe_code = cmd_list[c_idx + 1]
-    assert "import torch" in probe_code, "Probe must import torch before nelux"
-    assert "import nelux" in probe_code, "Probe must import nelux"
-
-
-def test_nelux_importable_probe_includes_dll_directory(mocker):
-    """The probe must reference add_dll_directory for ffmpeg-shared DLLs."""
-    m = _get_setup()
-    mock_run = mocker.patch(
-        "amv_audio.setup.subprocess.run",
-        return_value=MagicMock(returncode=0, stdout="", stderr=""),
-    )
-    m._nelux_importable()
-    call_args = mock_run.call_args
-    cmd_list = call_args[0][0]
-    c_idx = cmd_list.index("-c")
-    probe_code = cmd_list[c_idx + 1]
-    assert "add_dll_directory" in probe_code or "ffmpeg-shared" in probe_code
+    assert plan["success_mode"] is None
+    assert "transnetv2-pytorch" in items
+    assert not any(item.lower().startswith("nelux") for item in items)
 
 
 # ---------------------------------------------------------------------------
@@ -153,8 +125,7 @@ def test_installed_torch_mode_missing_returns_missing(mocker):
 def _patch_setup_checks(mocker, *, nvidia=True, installed_mode="gpu", ort_gpu=True,
                          ort_cpu=False, audio_sep=True, typing_ext=True,
                          pydub=True, missing_audio_rt=None,
-                         nelux_installed=True, nelux_importable=True,
-                         numeric_runtime=True):
+                         scene_model=True, numeric_runtime=True):
     missing_audio_rt = missing_audio_rt or []
     mocker.patch("amv_audio.setup.check_nvidia_gpu", return_value="RTX 4090" if nvidia else None)
     mocker.patch("amv_audio.setup._installed_torch_mode", return_value=(installed_mode, "2.3.0+cu128", installed_mode == "gpu"))
@@ -164,7 +135,7 @@ def _patch_setup_checks(mocker, *, nvidia=True, installed_mode="gpu", ort_gpu=Tr
         "pydub": pydub,
         "onnxruntime": ort_cpu,
         "onnxruntime-gpu": ort_gpu,
-        "nelux": nelux_installed,
+        "transnetv2-pytorch": scene_model,
     }.get(pkg, False))
     # The GPU runtime counts as installed only when it is the pinned CUDA 12
     # build, which setup reads from the build itself, not the package record.
@@ -173,7 +144,6 @@ def _patch_setup_checks(mocker, *, nvidia=True, installed_mode="gpu", ort_gpu=Tr
         return_value={"version": "1.29.0", "cuda": "12.8"} if ort_gpu else None,
     )
     mocker.patch("amv_audio.setup._missing_audio_runtime_modules", return_value=missing_audio_rt)
-    mocker.patch("amv_audio.setup._nelux_importable", return_value=nelux_importable)
     mocker.patch("amv_audio.setup._numeric_runtime_ready", return_value=numeric_runtime)
 
 
@@ -189,7 +159,7 @@ def test_collect_gpu_plan_ready_when_all_installed(mocker):
     m = _get_setup()
     _patch_setup_checks(mocker, nvidia=True, installed_mode="gpu", ort_gpu=True,
                          ort_cpu=False, audio_sep=True, typing_ext=True,
-                         pydub=True, nelux_installed=True, nelux_importable=True)
+                         pydub=True, scene_model=True)
     plan = m.collect_setup_plan("gpu")
     assert plan["issues"] == []
     assert plan["installs"] == []

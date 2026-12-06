@@ -43,6 +43,13 @@ STAGE_QUEUE = 64          # clips (saved stills, nothing in memory) waiting for 
 VIEW_QUEUE = 16           # detected clips (decoded stills in memory) waiting for the matcher
 DETECT_BATCH_WAIT = 0.25  # seconds the detector waits for more stills before running a part-full batch
 DETECT_PREP_WORKERS = 4   # threads decoding and resizing stills for the detector
+STILLS_DECODER_ENV = "ULTIMATE_AMV_CHARSEARCH_STILLS_DECODER"  # "cpu": development switch, see Engine.stills_on_card
+# Stills are decoded on the card's video decoder only for these codecs. Timed
+# 2026-12-06 on a quiet RTX 5060 Ti / i5-12400F, same pictures byte for byte:
+# 10-bit HEVC 1080p 771 stills 32 s on the card against 47 s on the processor;
+# H.264 1080p 450 stills 23.1 against 23.6 s (a tie, so not worth the extra
+# graphics memory); AV1 1080p60 450 stills 31.5 against 23.7 s (slower).
+STILLS_ON_CARD_CODECS = ("hevc",)
 
 
 class CancelToken:
@@ -446,6 +453,7 @@ class Engine:
         self._detector_lock = threading.Lock()
         self._pool = None
         self._detector_is_injected = detector_factory is not None
+        self.stills_decoder_used = None  # "gpu", "cpu" or "gpu-then-cpu" once stills were read this run
         self._detector_factory = detector_factory or (
             lambda: detector_mod.create_detector(settings.detector, settings.device, log=log))
         self.created = time.perf_counter()
@@ -478,7 +486,8 @@ class Engine:
             detector = getattr(self._detector, "device", None) or gpu_runtime.session_device(self.providers)
         matcher = getattr(self.matcher, "device", None)
         prepared = gpu_runtime._state.get("prepared") or {}
-        return {"detector": detector, "matcher": matcher, "gpuRuntime": prepared.get("route"),
+        return {"detector": detector, "matcher": matcher, "stills": self.stills_decoder_used,
+                "gpuRoom": gpu_runtime._state.get("room"), "gpuRuntime": prepared.get("route"),
                 "gpuRuntimeFolder": prepared.get("folder"), "gpuLibraries": gpu_runtime.loaded_gpu_libraries()}
 
     def check(self):
@@ -665,11 +674,13 @@ class Engine:
             for index, time_value in enumerate(times):
                 targets.append((time_value, (number, index)))
         started = time.perf_counter()
+        decoder = {"hardware": self.stills_on_card(source.info.get("codec"))}
+        self.stills_decoder_used = "gpu" if decoder["hardware"] else "cpu"
         # The reader also stops when the consumer has gone (stop), so no
         # ffmpeg keeps running for a search that ended early.
         reader = frames_mod.read_frames(source.path, targets, source.info, size, workers=self.settings.workers,
                                         cancelled=lambda: self.cancel.cancelled() or stop.is_set(),
-                                        processes=self.cancel.processes)
+                                        processes=self.cancel.processes, decoder=decoder, log=self.log)
         try:
             for time_value, tags, array, reason in reader:
                 self.check()
@@ -709,7 +720,37 @@ class Engine:
                             on_progress()
         finally:
             reader.close()
+            if decoder.get("fellBack"):
+                self.stills_decoder_used = "gpu-then-cpu"
         self.check()
+
+    def stills_on_card(self, codec):
+        """Decode stills on the graphics card's video decoder (frames.py
+        chunk_command) only for codecs where it measured faster (see
+        STILLS_ON_CARD_CODECS), only on the graphics card route, on a card new
+        enough for it (GTX 16 / RTX 20 and later, the same rule as the
+        models), and when the decoders fit next to the models
+        (gpu_runtime.decoders_fit). Processor-only PCs and the processor
+        setting keep software decoding.
+        The development switch ULTIMATE_AMV_CHARSEARCH_STILLS_DECODER=cpu
+        forces software decoding for comparisons."""
+        import os
+
+        from . import gpu_runtime
+
+        if self.settings.device == "cpu" or codec not in STILLS_ON_CARD_CODECS:
+            return False
+        if os.environ.get(STILLS_DECODER_ENV, "").strip().lower() == "cpu":
+            return False
+        try:
+            from amv_audio.cuda_card import compute_capability
+
+            capability = compute_capability()
+        except Exception:  # noqa: BLE001 - no readable NVIDIA card: software decoding
+            return False
+        if capability is None or gpu_runtime.card_too_old():
+            return False
+        return gpu_runtime.decoders_fit(max(1, int(self.settings.workers)), self.log)
 
     def _detect_stage(self, store, frames_stage, put):
         """Stage 2: a ClipView with cutouts per clip. Clips without saved
