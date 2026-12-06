@@ -641,6 +641,32 @@
   font-size: 13px;
 }
 
+/* How much the install downloads and that it takes a while: plain
+   information, so the card's own surface with a hairline, not a warning. */
+.startup-gate-size {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.startup-gate-size svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--ink);
+}
+
+.startup-gate-size strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+
 .startup-gate-table {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);

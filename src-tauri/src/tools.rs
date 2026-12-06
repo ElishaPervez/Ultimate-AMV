@@ -44,7 +44,6 @@ pub struct ToolBinary {
     #[serde(default = "startup_default")]
     pub startup: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     pub size: Option<u64>,
     #[serde(flatten)]
     pub kind: BinaryKind,
@@ -68,6 +67,9 @@ pub struct BinaryStatus {
     pub present: bool,
     pub valid: bool,
     pub missing_files: Vec<String>,
+    /// The download's size in bytes from tools.json, so the first-launch
+    /// screen can say how much is still to come.
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -195,6 +197,7 @@ fn binary_status(dir: &Path, binary: &ToolBinary) -> BinaryStatus {
         present,
         valid: present,
         missing_files: missing,
+        size: binary.size,
     }
 }
 

@@ -7,18 +7,24 @@ import type { ClipPreviewItem } from "../../types/clip";
 import type { SceneResult } from "./charSearchResults";
 import { sceneItem, stillSrc } from "./sceneItem";
 
-const COLUMNS = 3;
+/** How many found scenes a row can hold (the page's "Per row" choice). */
+export const MIN_PER_ROW = 2;
+export const MAX_PER_ROW = 6;
+export const DEFAULT_PER_ROW = 3;
+
 const Tile = React.memo(ClipPreviewTile, sameTileProps);
 const VIRTUOSO_COMPONENTS = { Scroller: ClipPreviewScroller };
 const VIRTUOSO_STYLE = { height: "100%" };
 
 /**
- * Found scenes in Scene Splitter's tiles, three to a row. Each tile shows the
- * still the scan saved (nothing is rendered for it). A plain click previews
- * the scene; Ctrl, Shift and the corner circle select, as in Scene Splitter.
+ * Found scenes in Scene Splitter's tiles, `columns` to a row. Each tile shows
+ * the still the scan saved (nothing is rendered for it). A plain click
+ * previews the scene; Ctrl, Shift and the corner circle select, as in Scene
+ * Splitter.
  */
 export function ResultsGrid({
   results,
+  columns = DEFAULT_PER_ROW,
   labels,
   episodePaths,
   selected,
@@ -27,6 +33,8 @@ export function ResultsGrid({
   onToggle,
 }: {
   results: SceneResult[];
+  /** Scenes per row. */
+  columns?: number;
   /** Per scene: which included characters it matched ("Kaguya 0.72 · Miyuki 0.61"). */
   labels: Map<string, string>;
   episodePaths: Map<string, string>;
@@ -57,9 +65,9 @@ export function ResultsGrid({
 
   const rows = React.useMemo(() => {
     const out: SceneResult[][] = [];
-    for (let i = 0; i < results.length; i += COLUMNS) out.push(results.slice(i, i + COLUMNS));
+    for (let i = 0; i < results.length; i += columns) out.push(results.slice(i, i + columns));
     return out;
-  }, [results]);
+  }, [results, columns]);
 
   // The tiles call these through refs, as in Scene Splitter (their props
   // comparison skips the click handlers).
@@ -73,10 +81,10 @@ export function ResultsGrid({
       data={rows}
       style={VIRTUOSO_STYLE}
       components={VIRTUOSO_COMPONENTS}
-      computeItemKey={(index, row) => `row-${index}-${row[0]?.key ?? ""}`}
+      computeItemKey={(index, row) => `row-${columns}-${index}-${row[0]?.key ?? ""}`}
       increaseViewportBy={400}
       itemContent={(_index, row) => (
-        <div className="clip-preview-grid-row" style={{ "--clip-cols": COLUMNS } as React.CSSProperties}>
+        <div className="clip-preview-grid-row" style={{ "--clip-cols": columns } as React.CSSProperties}>
           {row.map((result) => {
             const entry = items.get(result.key);
             if (!entry) return null;
@@ -102,7 +110,7 @@ export function ResultsGrid({
               </div>
             );
           })}
-          {row.length < COLUMNS && Array.from({ length: COLUMNS - row.length }, (_, n) => <span key={`gap-${n}`} />)}
+          {row.length < columns && Array.from({ length: columns - row.length }, (_, n) => <span key={`gap-${n}`} />)}
         </div>
       )}
     />

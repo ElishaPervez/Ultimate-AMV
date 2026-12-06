@@ -6,60 +6,63 @@
    tiles, grid row and scene player. Everything prefixed `.charsearch-*`
    is this page's own geometry; colours come from the shared tokens.
 
-   The page FITS the window: only the side list, the found-scene grid
-   and the preview facts scroll. The page is its own inline-size
-   container so the columns react to the width it really has (the app
-   sidebar collapsing is a ~180px swing).
+   The page FITS the window: only the side list, the found-scene grid,
+   the preview facts and the character cards scroll. The page is its own
+   inline-size container so the columns react to the width it really has
+   (the app sidebar collapsing is a ~180px swing).
+
+   One left edge: the page sits 16px from the app sidebar (Scene
+   Splitter's gutter), and the panes and the columns all start on that
+   edge; text inside each starts 13-14px in. There is no header band:
+   the columns start right under the window bar.
    ============================================================ */
 
 .charsearch-panel {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 18px clamp(18px, 2.6vw, 40px) 18px;
+  padding: 14px 16px 16px;
   overflow: hidden;
   container-type: inline-size;
   container-name: charsearch;
 }
 
-/* ---- Header: page name and the scan queue's status ------------- */
+/* ---- The scan queue's status, over the side list ---------------- */
 
-.charsearch-hero {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding-bottom: 11px;
-}
-
-.charsearch-hero h2 {
-  margin: 0;
-  max-width: none;
-  font-size: 19px;
-  line-height: 1.2;
-  letter-spacing: -0.012em;
-}
-
+/* Only there while the queue has news. The line wraps in the narrow
+   column; Pause / Resume is a square button beside it. */
 .charsearch-scan-status {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
+  padding: 7px 8px 7px 11px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   color: #aab5be;
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 1.4;
   font-variant-numeric: tabular-nums;
 }
 
 .charsearch-scan-status > span {
+  flex: 1 1 auto;
   min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.charsearch-scan-status svg {
+.charsearch-scan-status > svg {
   flex: 0 0 auto;
   color: rgb(var(--theme-accent-rgb));
+}
+
+.charsearch-panel .charsearch-scan-status .charsearch-pause {
+  flex: 0 0 auto;
+  width: 30px;
+  justify-content: center;
+  padding: 0;
 }
 
 .charsearch-panel .conversion-pick-btn {
@@ -76,27 +79,13 @@
   white-space: nowrap;
 }
 
-.charsearch-error {
-  align-items: center;
-  justify-content: space-between;
-}
-
-/* After Remove: delete or keep the episode's saved scan. */
-.charsearch-removed-scan {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #c9d5dc;
-  font-size: 12px;
-}
-
-.charsearch-removed-scan span {
-  flex: 1 1 auto;
-  min-width: 0;
+/* One-off messages: centred over the bottom of the page, clear of the
+   Export button (left) and the Search button (right). */
+.charsearch-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
 }
 
 /* ---- Layout ------------------------------------------------ */
@@ -105,13 +94,14 @@
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(220px, 250px) minmax(0, 1.5fr) minmax(280px, 1fr);
-  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(220px, 250px) minmax(0, 1.6fr) minmax(300px, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 14px;
 }
 
 .charsearch-side,
 .charsearch-results,
+.charsearch-right,
 .charsearch-preview {
   min-width: 0;
   min-height: 0;
@@ -121,7 +111,7 @@
 .charsearch-strictness,
 .charsearch-side-list,
 .charsearch-export,
-.charsearch-card,
+.charsearch-refs,
 .charsearch-preview-facts,
 .charsearch-dev {
   border: 1px solid rgba(255, 255, 255, 0.075);
@@ -134,7 +124,7 @@
 
 .charsearch-side {
   grid-column: 1;
-  grid-row: 1 / 3;
+  grid-row: 1;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr) auto;
   grid-auto-rows: auto;
@@ -192,7 +182,7 @@
   min-width: 0;
 }
 
-.charsearch-only-text span {
+.charsearch-only-text > span {
   color: #dce6ec;
   font-size: 12px;
   font-weight: 600;
@@ -373,6 +363,57 @@
 
 .charsearch-episode-progress .audio-progress-fill {
   background: rgb(var(--theme-accent-rgb));
+}
+
+/* An episode just removed whose saved scan is still on disk: a quiet,
+   dashed row at the top of the list until deleted or closed. */
+.charsearch-episode.charsearch-removed {
+  align-items: start;
+  margin-bottom: 3px;
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.charsearch-episode.charsearch-removed:hover {
+  border-color: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.charsearch-removed .charsearch-episode-copy strong {
+  color: #b9c6ce;
+}
+
+.charsearch-removed-tag {
+  margin-right: 6px;
+  color: #93a3ad;
+  font-weight: 760;
+}
+
+.charsearch-removed .charsearch-episode-status {
+  -webkit-line-clamp: 3;
+}
+
+.charsearch-removed-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.charsearch-panel .charsearch-removed-actions .conversion-pick-btn {
+  min-height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.charsearch-removed-delete:hover {
+  border-color: rgb(251 113 133 / 0.5);
+  color: #ffe4ea;
+}
+
+.charsearch-episode-list > .charsearch-empty-list.interpolate-empty {
+  width: 100%;
+  margin: 6px 0 0;
 }
 
 /* Saved search rows */
@@ -614,21 +655,23 @@
   border-radius: 12px;
   background: rgba(8, 13, 18, 0.42);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+  /* The bar above the grid reacts to the width this pane really has. */
+  container: csresults / inline-size;
 }
 
-.charsearch-results-bar {
-  padding-right: 6px;
-}
-
+/* One line: the search's name and summary take what is left after the
+   controls and shorten with an ellipsis; they never push the controls
+   onto a second line. */
 .charsearch-results-bar {
   min-height: 34px;
   display: flex;
   align-items: center;
   gap: 8px;
+  padding-right: 6px;
 }
 
 .charsearch-results-title {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   display: grid;
   gap: 1px;
@@ -657,6 +700,36 @@
   gap: 6px;
 }
 
+/* Scenes per row: Scene Splitter's column ticks, small and inline. */
+.charsearch-perrow {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.charsearch-perrow > span {
+  margin-right: 5px;
+  color: #7f8f99;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.charsearch-perrow .clip-cols-tick {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.charsearch-perrow .clip-cols-tick:focus-visible {
+  outline: 2px solid rgb(var(--theme-accent-rgb) / 0.7);
+  outline-offset: 1px;
+}
+
 .charsearch-live-note {
   margin: 0;
   color: #93a3ad;
@@ -677,6 +750,35 @@
 .charsearch-grid-stage .clip-preview-grid-row {
   gap: 10px;
   padding-bottom: 10px;
+}
+
+/* Each tile measures itself: at five or six to a row in a narrow window a
+   tile gets too small for its caption, so the caption steps aside (the
+   preview shows the scene's facts) and the select circle shrinks and only
+   shows on hover or once selected. */
+.charsearch-tile {
+  container-type: inline-size;
+}
+
+@container (max-width: 124px) {
+  .charsearch-tile .clip-tile-meta,
+  .charsearch-tile .clip-tile-scrim {
+    display: none;
+  }
+
+  .charsearch-tile .clip-corner-select {
+    top: 4px;
+    right: 4px;
+    width: 20px;
+    height: 20px;
+    opacity: 0;
+  }
+
+  .charsearch-tile:hover .clip-corner-select,
+  .charsearch-tile .clip-corner-select:focus-visible,
+  .charsearch-tile .clip-corner-select.is-selected {
+    opacity: 1;
+  }
 }
 
 /* The scene playing in the preview gets a quiet outline, distinct from the
@@ -900,19 +1002,43 @@
   margin-top: 4px;
 }
 
+/* ---- Right column: preview, then the characters ------------- */
+
+/* The preview takes the height its content needs, as long as the
+   characters keep room for about two cards (and never more than ~44% of
+   the column, so short windows still show the scene's facts). Past that
+   the facts scroll inside their own pane, under the player that stays
+   put. The characters take everything else. */
+.charsearch-right {
+  grid-column: 3;
+  grid-row: 1;
+  display: grid;
+  grid-template-rows: minmax(0, max-content) minmax(min(320px, 44%), 1fr);
+  gap: 12px;
+}
+
 /* ---- Big preview ------------------------------------------- */
 
 .charsearch-preview {
-  grid-column: 3;
-  grid-row: 1;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  overflow-y: auto;
+  overflow: hidden;
 }
 
 .charsearch-preview .scene-viewer-stage {
   flex: 0 0 auto;
+}
+
+/* The facts keep their whole pane edge (border and bottom padding) and
+   scroll inside it, so on short windows they read as a scrolling pane
+   rather than text sliding under the Characters pane. */
+.charsearch-preview > .charsearch-preview-facts {
+  flex: 0 1 auto;
+  min-height: 64px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
 }
 
 .charsearch-preview-empty {
@@ -927,6 +1053,9 @@
 
 .charsearch-preview-facts {
   display: grid;
+  /* Every line keeps its own height and the pane scrolls: left to itself
+     the grid squeezes the file name (the one clipped line) to half height. */
+  grid-auto-rows: max-content;
   gap: 6px;
   padding: 13px 14px;
 }
@@ -1121,31 +1250,50 @@
 
 /* ---- Character cards --------------------------------------- */
 
+/* One pane: a small heading, the cards stacked (they scroll), and the
+   note plus Search pinned at the foot. */
 .charsearch-refs {
-  grid-column: 2 / 4;
-  grid-row: 2;
   min-width: 0;
+  min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: stretch;
-  gap: 12px;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.charsearch-refs-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 13px 8px;
+}
+
+.charsearch-refs-head strong {
+  color: #eef5fa;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 .charsearch-cards {
   min-width: 0;
+  min-height: 0;
   display: flex;
-  align-items: stretch;
-  gap: 10px;
-  overflow-x: auto;
-  padding-bottom: 2px;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding: 0 8px 8px;
+  scrollbar-width: thin;
 }
 
+/* Cards are rows inside the pane: a hairline edge, no second pane look. */
 .charsearch-card {
-  flex: 0 0 272px;
+  flex: 0 0 auto;
   min-width: 0;
   display: grid;
   gap: 8px;
-  padding: 8px 10px 10px 12px;
+  padding: 7px 8px 9px 11px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.02);
   cursor: pointer;
   transition: border-color 160ms ease, background-color 160ms ease;
 }
@@ -1161,11 +1309,16 @@
   box-shadow: inset 0 0 0 1px rgb(var(--theme-accent-rgb) / 0.35);
 }
 
+/* Name, Include / Exclude and remove share the card's top line. */
 .charsearch-card-head {
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.charsearch-card-head .charsearch-role {
+  margin-left: auto;
 }
 
 .charsearch-card-name {
@@ -1216,8 +1369,8 @@
   min-width: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+  margin-top: -2px;
 }
 
 /* Include / Exclude: the app's segment control, flat colours. */
@@ -1233,8 +1386,8 @@
 }
 
 .charsearch-role button {
-  min-height: 24px;
-  padding: 0 9px;
+  min-height: 22px;
+  padding: 0 6px;
   border: 0;
   border-radius: 5px;
   color: #a5b5bf;
@@ -1287,20 +1440,28 @@
 }
 
 .charsearch-card-add {
-  flex: 0 0 132px;
-  display: grid;
-  place-items: center;
-  align-content: center;
-  gap: 6px;
-  padding: 10px;
+  flex: 0 0 auto;
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 8px 10px;
   border: 1px dashed rgba(255, 255, 255, 0.16);
-  border-radius: 12px;
+  border-radius: 9px;
   color: #a5b5bf;
   background: transparent;
   font-size: 12px;
   font-weight: 750;
   cursor: pointer;
   transition: border-color 160ms ease, color 160ms ease;
+}
+
+/* No characters yet: the add row is the pane's whole content. */
+.charsearch-card-add:only-child {
+  min-height: 96px;
+  flex-direction: column;
 }
 
 .charsearch-card-add:hover {
@@ -1328,8 +1489,8 @@
 .charsearch-ref-add {
   position: relative;
   flex: 0 0 auto;
-  width: 56px;
-  height: 56px;
+  width: 52px;
+  height: 52px;
   margin: 0;
   overflow: hidden;
   border-radius: 8px;
@@ -1408,13 +1569,15 @@
 }
 
 .charsearch-refs-action {
-  width: 200px;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  justify-content: flex-end;
-  gap: 10px;
+  display: grid;
+  gap: 8px;
+  padding: 10px 13px 13px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.charsearch-search-btn {
+  width: 100%;
 }
 
 /* Who is in the previewed scene, one row per character. */
@@ -1496,33 +1659,48 @@
   min-height: 34px;
 }
 
-/* ---- Narrow windows ---------------------------------------- */
-/* Below ~1100px of page width the preview drops under the grid so the
-   three tile columns keep a usable size. */
-@container charsearch (max-width: 1100px) {
-  .charsearch-layout {
-    grid-template-columns: minmax(200px, 220px) minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) auto auto;
+/* ---- Short windows ----------------------------------------- */
+/* Under ~820px of window height the two switches' long explanations
+   would squeeze the Searches / Episodes list to nothing: they move to
+   the switches' hover text, and the list keeps room for a few rows. */
+@media (max-height: 820px) {
+  .charsearch-only-help {
+    display: none;
   }
 
   .charsearch-side {
-    grid-row: 1 / 4;
+    grid-template-rows: auto auto minmax(120px, 1fr) auto;
+  }
+}
+
+/* ---- Narrow windows ---------------------------------------- */
+/* Below ~1100px of page width the three columns stay, the outer two get
+   slimmer, and the grid keeps the rest (Per row lets a narrow grid drop
+   to two scenes a row). */
+@container charsearch (max-width: 1100px) {
+  .charsearch-layout {
+    grid-template-columns: minmax(200px, 220px) minmax(0, 1fr) minmax(260px, 300px);
+    gap: 12px;
+  }
+}
+
+/* The found-scenes pane under ~620px: the "Per row" word goes (the
+   buttons keep it as their name and hover text). */
+@container csresults (max-width: 620px) {
+  .charsearch-perrow > span {
+    display: none;
+  }
+}
+
+/* Under ~400px (the smallest windows) the title gets its own line and the
+   controls sit under it. */
+@container csresults (max-width: 400px) {
+  .charsearch-results-bar {
+    flex-wrap: wrap;
+    row-gap: 6px;
   }
 
-  .charsearch-preview {
-    grid-column: 2;
-    grid-row: 2;
-    flex-direction: row;
-    max-height: 210px;
-  }
-
-  .charsearch-preview .scene-viewer-stage {
-    width: auto;
-    height: 100%;
-  }
-
-  .charsearch-refs {
-    grid-column: 2;
-    grid-row: 3;
+  .charsearch-results-title {
+    flex-basis: 100%;
   }
 }

@@ -1,8 +1,8 @@
 import React from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { FilePlus2, Loader2, Pause, Play, Plus, Trash2, Upload, X } from "lucide-react";
-import { formatBytes } from "../../lib/format";
+import { FilePlus2, Loader2, Pause, Play, Plus, Upload, X } from "lucide-react";
+import { Toast } from "../../components/Toast";
 import { logFrontend, safeLogValue } from "../../lib/log";
 import { normalizeSelectedPaths } from "../../lib/paths";
 import { useFileDrop } from "../../lib/useFileDrop";
@@ -31,7 +31,7 @@ import { HeadGallery } from "./HeadGallery";
 import { galleryTiles, headId, hiddenCount, similarTiles, type GallerySort } from "./galleryTiles";
 import { HeadPreviewPane } from "./HeadPreviewPane";
 import { headPng } from "./headThumbs";
-import { ResultsGrid } from "./ResultsGrid";
+import { DEFAULT_PER_ROW, MAX_PER_ROW, MIN_PER_ROW, ResultsGrid } from "./ResultsGrid";
 import { SavedSearchList } from "./SavedSearchList";
 import { SceneExport } from "./SceneExport";
 import { ScenePreviewPane } from "./ScenePreviewPane";
@@ -61,6 +61,20 @@ const GALLERY_TIMEOUT_MESSAGE = "Reading the heads did not finish in time. Press
 const ONLY_KEY = "charsearch.onlyThese";
 const FACE_KEY = "charsearch.faceVisible";
 const GALLERY_SORT_KEY = "charsearch.gallerySort";
+const ONLY_HELP = "Best effort: hides scenes where anyone else is recognised. Tiny, unclear and cut-off heads, and heads with no face visible, are not counted.";
+const FACE_HELP = "Best effort: hides scenes where a character is matched only by the back of the head. Some very close or side-on shots get hidden too.";
+const PER_ROW_KEY = "charsearch.perRow";
+const PER_ROW_CHOICES = Array.from({ length: MAX_PER_ROW - MIN_PER_ROW + 1 }, (_, n) => MIN_PER_ROW + n);
+const PER_ROW_WORDS: Record<number, string> = { 2: "two", 3: "three", 4: "four", 5: "five", 6: "six" };
+
+function readPerRow(): number {
+  try {
+    const value = Number(window.localStorage.getItem(PER_ROW_KEY));
+    return Number.isInteger(value) && value >= MIN_PER_ROW && value <= MAX_PER_ROW ? value : DEFAULT_PER_ROW;
+  } catch {
+    return DEFAULT_PER_ROW;
+  }
+}
 
 function readGallerySort(): GallerySort {
   try {
@@ -149,7 +163,16 @@ export function CharacterSearchPanel({
     setFaceVisible(value);
     writeFlag(FACE_KEY, value);
   }, []);
-  // The character cards along the bottom (the search being edited).
+  const [perRow, setPerRow] = React.useState(readPerRow);
+  const changePerRow = React.useCallback((value: number) => {
+    setPerRow(value);
+    try {
+      window.localStorage.setItem(PER_ROW_KEY, String(value));
+    } catch {
+      // Not remembered; the grid still changes for this session.
+    }
+  }, []);
+  // The character cards in the right column (the search being edited).
   const [cards, setCards] = React.useState<CharCharacter[]>([]);
   const [targetId, setTargetId] = React.useState<string | null>(null);
   const [draftSearchId, setDraftSearchId] = React.useState<string | null>(null);
@@ -210,6 +233,14 @@ export function CharacterSearchPanel({
     setSelection(EMPTY_SELECTION);
     setPreviewKey(null);
   }, [shownSearchId]);
+
+  // The removed episode was added back: its saved scan is in use again, so
+  // the offer to delete it goes (the desktop side keeps offering it).
+  const removedName = snapshot?.removedScan?.name ?? null;
+  const removedIsBack = Boolean(removedName && episodes.some((episode) => episode.name === removedName));
+  React.useEffect(() => {
+    if (removedIsBack) void actions.keepScan();
+  }, [removedIsBack, actions]);
 
   // The first visit with episodes but no searches lands on the list that matters.
   const tabChosen = React.useRef(false);
@@ -617,8 +648,13 @@ export function CharacterSearchPanel({
     return () => window.clearInterval(timer);
   }, [ticking]);
 
-  let scanLine: string;
-  if (episodes.length === 0) scanLine = "No episodes yet";
+  // The queue's news, shown over the side list only while there is some: a
+  // scan running, waiting, paused or failed. An idle page shows no status
+  // (the Episodes tab already counts the ready ones).
+  const waiting = unscanned.filter((e) => e.status !== "error");
+  const canPause = waiting.length > 0 || unchecked.length > 0;
+  let scanLine: string | null = null;
+  if (episodes.length === 0) scanLine = null;
   else if (snapshot?.setupRunning) scanLine = "Waiting while the app installs or repairs its parts";
   else if (busyEpisode) {
     // "Recognising characters in E09 (episode 2 of 3), 56%, 1 min 05 s, on processor"
@@ -634,7 +670,8 @@ export function CharacterSearchPanel({
   } else if (snapshot?.paused && unscanned.length > 0) scanLine = `Scanning paused, ${unscanned.length} not scanned yet`;
   else if (snapshot?.paused && unchecked.length > 0) scanLine = `Paused, faces not checked yet in ${unchecked.length} episode${unchecked.length === 1 ? "" : "s"}`;
   else if (unscanned.some((e) => e.status === "error")) scanLine = `${episodes.filter((e) => e.ready).length} of ${episodes.length} episodes ready, some could not be scanned`;
-  else scanLine = `${episodes.length} episode${episodes.length === 1 ? "" : "s"} ready to search`;
+  else if (waiting.length > 0) scanLine = `${waiting.length} episode${waiting.length === 1 ? "" : "s"} waiting to be scanned`;
+  else if (unchecked.length > 0) scanLine = `Faces not checked yet in ${unchecked.length} episode${unchecked.length === 1 ? "" : "s"}`;
 
   const searchEpisodes = run ? Object.values(run.episodes) : [];
   const checked = searchEpisodes.reduce((sum, e) => sum + e.done, 0);
@@ -665,6 +702,7 @@ export function CharacterSearchPanel({
   return (
     <section
       ref={dropZone.ref}
+      aria-label="Character search"
       className={`conversion-panel charsearch-panel drop-zone${dropZone.hover ? " is-drop-target" : ""}`}
     >
       <div className="drop-zone-overlay">
@@ -673,47 +711,10 @@ export function CharacterSearchPanel({
         <small>Episodes: MP4 · MKV · MOV · WEBM. Pictures: PNG · JPG · WEBP</small>
       </div>
 
-      <header className="conversion-hero charsearch-hero">
-        <h2>Character search</h2>
-        <div className="charsearch-scan-status" role="status" aria-live="polite">
-          {busyEpisode && <Loader2 size={14} className="audio-spin" aria-hidden="true" />}
-          <span>{scanLine}</span>
-          {(unscanned.some((e) => e.status !== "error") || unchecked.length > 0) && (
-            <button
-              type="button"
-              className="conversion-pick-btn charsearch-pause"
-              onClick={() => void actions.setPaused(!snapshot?.paused)}
-            >
-              {snapshot?.paused ? <Play size={14} /> : <Pause size={14} />}
-              {snapshot?.paused ? "Resume" : "Pause"}
-            </button>
-          )}
-        </div>
-      </header>
-
-      {snapshot?.removedScan && (
-        <div className="charsearch-removed-scan" role="status">
-          <span>
-            {snapshot.removedScan.name} was removed. Its saved scan still uses {formatBytes(snapshot.removedScan.bytes) || "a little space"};
-            kept, adding the episode back needs no new scan.
-          </span>
-          <button type="button" className="conversion-pick-btn" onClick={() => void actions.deleteScan(snapshot.removedScan!.fingerprint)}>
-            <Trash2 size={14} /> Delete saved scan
-          </button>
-          <button type="button" className="conversion-pick-btn" onClick={() => void actions.keepScan()}>
-            Keep
-          </button>
-        </div>
-      )}
-
-      {error && (
-        <div className="interpolate-result is-error charsearch-error" role="alert">
-          <span>{error}</span>
-          <button type="button" className="interpolate-remove" aria-label="Dismiss" onClick={actions.clearError}>
-            <X size={14} />
-          </button>
-        </div>
-      )}
+      {/* One-off messages (a picture could not be added, a command failed)
+          float over the bottom of the page and fade; news about one episode
+          sits on its row in Episodes instead. */}
+      <Toast message={error} tone="error" onDismiss={actions.clearError} className="charsearch-toast" />
 
       <div className="charsearch-layout">
         <aside className="charsearch-side" aria-label="Searches and episodes">
@@ -743,9 +744,9 @@ export function CharacterSearchPanel({
                 : "Higher shows fewer scenes, with fewer mistakes."}
             </p>
             <div className="charsearch-only">
-              <div className="charsearch-only-text">
+              <div className="charsearch-only-text" title={ONLY_HELP}>
                 <span>Only these characters</span>
-                <small>Best effort: hides scenes where anyone else is recognised. Tiny, unclear and cut-off heads, and heads with no face visible, are not counted.</small>
+                <small className="charsearch-only-help">{ONLY_HELP}</small>
               </div>
               <button
                 type="button"
@@ -764,12 +765,12 @@ export function CharacterSearchPanel({
               </button>
             </div>
             <div className="charsearch-only">
-              <div className="charsearch-only-text">
+              <div className="charsearch-only-text" title={FACE_HELP}>
                 <span>Face must be visible</span>
                 <small>
-                  Best effort: hides scenes where a character is matched only by the back of the head. Some very close or side-on shots get hidden too.
+                  <span className="charsearch-only-help">{FACE_HELP} </span>
                   {facesPending > 0 &&
-                    ` Faces are not checked yet in ${facesPending} episode${facesPending === 1 ? "" : "s"}; ${facesPending === 1 ? "its" : "their"} scenes stay in.`}
+                    `Faces are not checked yet in ${facesPending} episode${facesPending === 1 ? "" : "s"}; ${facesPending === 1 ? "its" : "their"} scenes stay in.`}
                 </small>
               </div>
               <button
@@ -800,15 +801,34 @@ export function CharacterSearchPanel({
           </div>
 
           <div className="charsearch-side-list">
-            <div className="charsearch-side-toolbar">
-              {tab === "searches" ? (
-                <button type="button" className="conversion-pick-btn" onClick={() => void startNewSearch()}>
-                  <Plus size={14} /> New search
-                </button>
-              ) : (
-                <button type="button" className="conversion-pick-btn" onClick={() => void pickEpisodes()}>
-                  <FilePlus2 size={14} /> Add episodes
-                </button>
+            <div className="charsearch-side-head">
+              <div className="charsearch-side-toolbar">
+                {tab === "searches" ? (
+                  <button type="button" className="conversion-pick-btn" onClick={() => void startNewSearch()}>
+                    <Plus size={14} /> New search
+                  </button>
+                ) : (
+                  <button type="button" className="conversion-pick-btn" onClick={() => void pickEpisodes()}>
+                    <FilePlus2 size={14} /> Add episodes
+                  </button>
+                )}
+              </div>
+              {scanLine && (
+                <div className="charsearch-scan-status">
+                  {busyEpisode && <Loader2 size={13} className="audio-spin" aria-hidden="true" />}
+                  <span role="status" aria-live="polite" title={scanLine}>{scanLine}</span>
+                  {canPause && (
+                    <button
+                      type="button"
+                      className="conversion-pick-btn charsearch-pause"
+                      aria-label={snapshot?.paused ? "Resume" : "Pause"}
+                      title={snapshot?.paused ? "Resume scanning" : "Pause scanning"}
+                      onClick={() => void actions.setPaused(!snapshot?.paused)}
+                    >
+                      {snapshot?.paused ? <Play size={14} /> : <Pause size={14} />}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
             {tab === "searches" ? (
@@ -832,6 +852,9 @@ export function CharacterSearchPanel({
                 now={now}
                 onBrowseHeads={(id) => (id === galleryEpisodeId ? closeGallery() : openGallery(id))}
                 onToggleIncluded={(id, included) => shownSearch && void actions.setIncluded(shownSearch.id, id, included)}
+                removedScan={removedIsBack ? null : snapshot?.removedScan ?? null}
+                onDeleteScan={() => snapshot?.removedScan && void actions.deleteScan(snapshot.removedScan.fingerprint)}
+                onKeepScan={() => void actions.keepScan()}
               />
             )}
           </div>
@@ -885,7 +908,25 @@ export function CharacterSearchPanel({
           <div className="charsearch-results-bar">
             <div className="charsearch-results-title">
               <strong>{shownSearch ? shownSearch.name : "No search open"}</strong>
-              <span>{searchLine ?? (shownSearch ? "" : "Paste a picture of a character below, then press Search.")}</span>
+              <span>{searchLine ?? (shownSearch ? "" : snapshot && episodes.length === 0
+                ? "Add episodes under Episodes, then a picture under Characters."
+                : "Paste a picture of a character under Characters, then press Search.")}</span>
+            </div>
+            <div className="charsearch-perrow" role="radiogroup" aria-label="Scenes per row" title="Scenes per row">
+              <span aria-hidden="true">Per row</span>
+              {PER_ROW_CHOICES.map((count) => (
+                <button
+                  key={count}
+                  type="button"
+                  role="radio"
+                  aria-checked={perRow === count}
+                  aria-label={`${count} per row`}
+                  className={`clip-cols-tick${perRow === count ? " is-active" : ""}`}
+                  onClick={() => changePerRow(count)}
+                >
+                  {count}
+                </button>
+              ))}
             </div>
             {run?.running && (
               <button type="button" className="conversion-pick-btn" onClick={() => void actions.cancelSearch()}>
@@ -909,6 +950,7 @@ export function CharacterSearchPanel({
             {shown.length > 0 ? (
               <ResultsGrid
                 results={shown}
+                columns={perRow}
                 labels={foundLabels}
                 episodePaths={episodePaths}
                 selected={selection.selected}
@@ -919,7 +961,7 @@ export function CharacterSearchPanel({
             ) : (
               <div className="charsearch-grid-empty">
                 {!shownSearch ? (
-                  <span>Found scenes appear here, three to a row.</span>
+                  <span>Found scenes appear here, {PER_ROW_WORDS[perRow]} to a row.</span>
                 ) : run?.running ? (
                   <span><Loader2 size={16} className="audio-spin" aria-hidden="true" /> Looking for matches</span>
                 ) : scoredCount > 0 && cast && !cast.some((member) => member.role === "include") ? (
@@ -937,6 +979,9 @@ export function CharacterSearchPanel({
         </main>
         )}
 
+        {/* Right column: the preview on top, the characters under it, the
+            Search button at its foot. */}
+        <div className="charsearch-right">
         {galleryEpisode ? (
           <HeadPreviewPane
             head={galleryData && headFocus != null ? galleryData.heads[headFocus] ?? null : null}
@@ -987,6 +1032,7 @@ export function CharacterSearchPanel({
           onAddCard={addCard}
           onSearch={() => void runSearch()}
         />
+        </div>
       </div>
     </section>
   );

@@ -21,7 +21,7 @@ export function SavedSearchList({
     return (
       <div className="charsearch-list-empty">
         <Search size={20} aria-hidden="true" />
-        <span>Searches you run are kept here. Paste a picture of a character below to start one.</span>
+        <span>Searches you run are kept here. Paste a picture of a character under Characters to start one.</span>
       </div>
     );
   }

@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, CheckCircle2, Cpu, FolderOpen, Loader2, Zap } from "lucide-react";
 import { readBridgeError } from "./utils/bridge";
+import { FRESH_INSTALL_MB, formatDownloadSize } from "./lib/setupDownload";
 
 type SetupStep = "hardware" | "recommend" | "folder" | "install" | "complete";
 
@@ -185,8 +186,8 @@ export function SetupWizard({ onComplete }: Props) {
                   <span className="setup-mode-name">GPU mode (Faster)</span>
                   <span className="setup-mode-desc">
                     {hardware.hasNvidiaGpu
-                      ? `Uses ${hardware.gpuName ?? "your NVIDIA graphics card"} : faster, downloads about 3 GB`
-                      : "Requires an NVIDIA graphics card : not found on this computer"}
+                      ? `Uses ${hardware.gpuName ?? "your NVIDIA graphics card"}. Faster, downloads ${formatDownloadSize(FRESH_INSTALL_MB.gpu)}.`
+                      : "Needs an NVIDIA graphics card. None found on this computer."}
                   </span>
                 </div>
               </label>
@@ -202,7 +203,7 @@ export function SetupWizard({ onComplete }: Props) {
                 <div>
                   <span className="setup-mode-name">CPU mode</span>
                   <span className="setup-mode-desc">
-                    Works on any computer : slower, downloads about 200 MB
+                    Works on any computer. Slower, downloads {formatDownloadSize(FRESH_INSTALL_MB.cpu)}.
                   </span>
                 </div>
               </label>
@@ -251,13 +252,13 @@ export function SetupWizard({ onComplete }: Props) {
 
         {step === "install" && (
           <div className="setup-card">
-            <h2>Installing helper files</h2>
+            <h2>{installing ? "Installing AI Engine" : "Install AI Engine"}</h2>
             {!installing && !error && logLines.length === 0 && (
               <>
                 <p className="setup-desc">
                   {selectedMode === "gpu"
-                    ? "Will download graphics card support files and AI models (about 3 GB)."
-                    : "Will download universal files and AI models (about 200 MB)."}
+                    ? `Downloads the graphics card AI engine (${formatDownloadSize(FRESH_INSTALL_MB.gpu)}). This takes a while: a few minutes on a fast connection, much longer on a slow one. Keep the app open until it finishes.`
+                    : `Downloads the processor AI engine (${formatDownloadSize(FRESH_INSTALL_MB.cpu)}). It can take a few minutes on a slow connection.`}
                 </p>
                 <div className="setup-nav">
                   <button
@@ -280,7 +281,7 @@ export function SetupWizard({ onComplete }: Props) {
                     <Loader2 size={16} className="audio-spin" />
                     <span>
                       {progress
-                        ? `Step ${Math.min(progress.step, progress.total)} / ${progress.total} : ${progress.message}`
+                        ? `Step ${Math.min(progress.step, progress.total)} of ${progress.total}: ${progress.message}`
                         : "Starting..."}
                     </span>
                   </div>

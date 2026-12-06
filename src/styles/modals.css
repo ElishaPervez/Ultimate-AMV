@@ -831,30 +831,39 @@
     0 0 0 1px rgba(255, 255, 255, 0.4);
 }
 
+/* Pressed: the knob sinks a little in place. It never grows sideways, so it
+   cannot slide over the ON / OFF word. */
 .settings-toggle-switch:active:not(:disabled) .settings-toggle-knob {
-  width: 24px;
+  scale: 0.9;
 }
 
+/* Each word owns the half of the track the knob is NOT on, centred there:
+   OFF sits right of the knob's off spot, ON left of its on spot, with a few
+   pixels of air on both sides at every state. */
 .settings-toggle-track-on,
 .settings-toggle-track-off {
   position: absolute;
   top: 50%;
   font-size: 9px;
   font-weight: 800;
-  letter-spacing: 0.6px;
+  line-height: 1;
+  letter-spacing: 0.4px;
+  text-align: center;
   transform: translateY(-50%);
   transition: opacity 220ms ease;
   pointer-events: none;
 }
 
 .settings-toggle-track-on {
-  left: 8px;
+  left: 2px;
+  right: 25px;
   color: var(--theme-accent-contrast);
   opacity: 0;
 }
 
 .settings-toggle-track-off {
-  right: 8px;
+  left: 25px;
+  right: 2px;
   color: rgba(255, 255, 255, 0.55);
   opacity: 1;
 }

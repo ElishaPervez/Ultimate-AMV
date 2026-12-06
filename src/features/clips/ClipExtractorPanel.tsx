@@ -365,8 +365,9 @@ export function ClipExtractorPanel({ active }: { active: boolean }) {
   const [serverStatus, setServerStatus] = React.useState<"cold" | "warming" | "ready">("cold");
   const [gpuStatus, setGpuStatus] = React.useState<VideoGpuStatus | null>(null);
   // Export format, rate mode, bitrate, quality and motion smoothing (shared
-  // with Character Search, see useClipExportSettings).
-  const exportSettings = useClipExportSettings(clipMode, gpuStatus);
+  // with Character Search, see useClipExportSettings), remembered for this
+  // page separately from Character Search's.
+  const exportSettings = useClipExportSettings(clipMode, gpuStatus, "sceneSplitter.exportSettings");
   const {
     exportFormat,
     setExportFormat,

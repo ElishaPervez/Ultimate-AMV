@@ -7,7 +7,7 @@ import userEvent from '@testing-library/user-event'
 import { mockInvoke, dispatchTauriEvent, mockInvokeFn } from '../../../tests/setup/tauri'
 import { ToolsGate } from './ToolsGate'
 
-function makeToolsStatus(ok: boolean, binaries?: Array<{ name: string; present: boolean; valid: boolean; missingFiles: string[] }>) {
+function makeToolsStatus(ok: boolean, binaries?: Array<{ name: string; present: boolean; valid: boolean; missingFiles: string[]; size?: number }>) {
   return {
     ok,
     toolsDir: 'C:\\Users\\test\\AppData\\Local\\com.elishapervez.ultimateamv\\tools',
@@ -55,6 +55,35 @@ describe('ToolsGate', () => {
         screen.getByText(/com\.elishapervez\.ultimateamv/),
       ).toBeInTheDocument()
     })
+  })
+
+  it('says how much the missing tools download, from their sizes in tools.json', async () => {
+    // yt-dlp and the static FFmpeg build, with the sizes tools.json lists.
+    mockInvoke('tools_status', () => makeToolsStatus(false, [
+      { name: 'yt-dlp', present: false, valid: false, missingFiles: ['yt-dlp.exe'], size: 18448981 },
+      { name: 'ffmpeg-static', present: false, valid: false, missingFiles: ['ffmpeg.exe'], size: 252194496 },
+    ]))
+    render(<ToolsGate onReady={vi.fn()} />)
+    expect(
+      // 18.4 MB + 252.2 MB = 270.6 MB (1000-based, as download sites count).
+      await screen.findByText('Ultimate AMV needs to download video and audio tools (about 270 MB) to your computer. This only happens once.'),
+    ).toBeInTheDocument()
+  })
+
+  it('counts only the tools still missing, and leaves the size out when one is unknown', async () => {
+    mockInvoke('tools_status', () => makeToolsStatus(false, [
+      { name: 'yt-dlp', present: false, valid: false, missingFiles: ['yt-dlp.exe'], size: 18448981 },
+      { name: 'ffmpeg-static', present: true, valid: true, missingFiles: [], size: 252194496 },
+    ]))
+    const { unmount } = render(<ToolsGate onReady={vi.fn()} />)
+    expect(await screen.findByText(/video and audio tools \(about 20 MB\)/)).toBeInTheDocument()
+    unmount()
+
+    mockInvoke('tools_status', () => makeToolsStatus(false))
+    render(<ToolsGate onReady={vi.fn()} />)
+    expect(
+      await screen.findByText('Ultimate AMV needs to download video and audio tools to your computer. This only happens once.'),
+    ).toBeInTheDocument()
   })
 
   it('shows each binary name in the list', async () => {

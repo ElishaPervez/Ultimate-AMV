@@ -161,6 +161,69 @@ describe('Root', () => {
     })
   })
 
+  // The engine check's own words (backend/amv_audio/setup.py) on a computer
+  // with nothing installed yet, and the install steps it plans.
+  const GPU_TORCH = ['-m', 'pip', 'install', '--upgrade', 'torch==2.11.0+cu128', 'torchvision==0.26.0+cu128']
+  const GPU_STACK = ['-m', 'pip', 'install', '--upgrade', 'typing_extensions', 'audio-separator[gpu]', 'numpy==2.4.4']
+  function freshGpuPlan() {
+    return JSON.stringify({
+      type: 'setup-plan',
+      mode: 'gpu',
+      rows: [
+        { component: 'Detected GPU', status: 'NVIDIA GeForce RTX 4070' },
+        { component: 'Current Mode', status: 'NOT INSTALLED' },
+        { component: 'PyTorch', status: 'Missing' },
+      ],
+      issues: ['Install PyTorch with CUDA 12.8', 'Install audio-separator[gpu], typing_extensions, and pydub', 'Repair the NumPy/Numba audio runtime'],
+      installs: [GPU_TORCH, GPU_STACK],
+      success_mode: null,
+    })
+  }
+
+  it('calls a brand-new install first-time setup, with its download size, not a repair', async () => {
+    const user = userEvent.setup()
+    mockInvoke('tools_status', () => new Promise(() => {}))
+    mockInvoke('get_config', () => makeConfig({ setup_type: 'gpu' }))
+    mockInvoke('audio_setup_plan', freshGpuPlan)
+    mockInvoke('audio_setup', () => new Promise(() => {}))
+    render(<Root />)
+    await user.click(screen.getByRole('button', { name: 'Ready' }))
+
+    expect(await screen.findByRole('heading', { name: 'Set Up GPU AI Engine' })).toBeInTheDocument()
+    expect(screen.getByText(/^First-time setup:/)).toBeInTheDocument()
+    expect(screen.getByText('About 3.3 GB to download.')).toBeInTheDocument()
+    expect(screen.getByText(/This takes a while/)).toBeInTheDocument()
+    expect(screen.getByText('Install the NumPy/Numba audio runtime')).toBeInTheDocument()
+    expect(screen.queryByText(/Repair/)).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Install GPU AI Engine' }))
+    expect(await screen.findByRole('heading', { name: 'Installing GPU AI Engine' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Installing' })).toBeDisabled()
+    expect(screen.queryByText(/Repairing/)).toBeNull()
+  })
+
+  it('keeps the repair wording, with an "up to" size, when the engine is installed but broken', async () => {
+    const user = userEvent.setup()
+    mockInvoke('tools_status', () => new Promise(() => {}))
+    mockInvoke('get_config', () => makeConfig({ setup_type: 'gpu' }))
+    mockInvoke('audio_setup_plan', () => JSON.stringify({
+      type: 'setup-plan',
+      mode: 'gpu',
+      rows: [{ component: 'Current Mode', status: 'GPU' }],
+      issues: ['Install audio-separator[gpu], typing_extensions, and pydub'],
+      installs: [GPU_STACK],
+      success_mode: null,
+    }))
+    mockInvoke('audio_setup', () => new Promise(() => {}))
+    render(<Root />)
+    await user.click(screen.getByRole('button', { name: 'Ready' }))
+
+    expect(await screen.findByRole('heading', { name: 'GPU AI Engine Needs Setup' })).toBeInTheDocument()
+    expect(screen.getByText(/^Up to about 500 MB to download, usually much less/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Repair GPU AI Engine' }))
+    expect(await screen.findByRole('heading', { name: 'Repairing GPU AI Engine' })).toBeInTheDocument()
+  })
+
   it('"Continue Anyway" button on repair gate advances to App', async () => {
     const user = userEvent.setup()
     mockInvoke('tools_status', () => new Promise(() => {}))

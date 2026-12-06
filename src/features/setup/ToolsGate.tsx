@@ -10,6 +10,8 @@ type BinaryStatus = {
   present: boolean;
   valid: boolean;
   missingFiles: string[];
+  /** Download size in bytes from tools.json (missing from older builds). */
+  size?: number | null;
 };
 
 type ToolsStatus = {
@@ -52,14 +54,31 @@ const STAGE_LABEL: Record<BinaryProgress["state"], string> = {
 
 function formatBytes(value: number | null): string {
   if (value == null || !Number.isFinite(value) || value <= 0) return ":";
+  // 1000-based, like download sites and the AI engine setup screen.
   const units = ["B", "KB", "MB", "GB"];
   let v = value;
   let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
+  while (v >= 1000 && i < units.length - 1) {
+    v /= 1000;
     i += 1;
   }
   return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`;
+}
+
+/**
+ * "about 270 MB": what the tools still missing will download, in the same
+ * units as each row's progress. Worked out from the sizes in tools.json, so
+ * it stays right when a tool is added or dropped (with the 101 MB FFmpeg
+ * library pack still listed it reads "about 370 MB"). Tools fetched later on
+ * demand (uv, the RIFE models) are not on this screen and not counted. Null
+ * when a size is unknown.
+ */
+function missingToolsSize(binaries: BinaryStatus[]): string | null {
+  const missing = binaries.filter((binary) => !binary.present);
+  if (missing.length === 0 || missing.some((binary) => !binary.size)) return null;
+  const mb = missing.reduce((sum, binary) => sum + (binary.size ?? 0), 0) / 1_000_000;
+  if (mb >= 1000) return `about ${(mb / 1000).toFixed(1)} GB`;
+  return `about ${Math.max(10, Math.round(mb / 10) * 10)} MB`;
 }
 
 export function ToolsGate({ onReady }: { onReady: () => void }) {
@@ -300,6 +319,7 @@ export function ToolsGate({ onReady }: { onReady: () => void }) {
   );
 
   const isInstalling = phase === "installing";
+  const downloadSize = missingToolsSize(status.binaries);
 
   return (
     <div className="startup-gate">
@@ -320,10 +340,10 @@ export function ToolsGate({ onReady }: { onReady: () => void }) {
         </h2>
         <p>
           {isInstalling
-            ? "Downloading video and audio tools. This is a one-time setup — future updates will be much smaller."
+            ? "Downloading video and audio tools. This only happens once; future updates are much smaller."
             : phase === "error"
               ? "The download was interrupted. Check your network and try again. Partial files were cleaned up."
-              : "Ultimate AMV needs to download video and audio tools (about 200 MB) to your computer. This is a one-time setup."}
+              : `Ultimate AMV needs to download video and audio tools${downloadSize ? ` (${downloadSize})` : ""} to your computer. This only happens once.`}
         </p>
 
         <div className="tools-gate-list">

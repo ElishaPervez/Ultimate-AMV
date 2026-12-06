@@ -1,5 +1,6 @@
 import { AlertTriangle, Check, FilePlus2, Loader2, RotateCcw, ScanFace, Trash2 } from "lucide-react";
 import { episodeTag } from "../../lib/episode";
+import { formatBytes } from "../../lib/format";
 import type { CharEpisode } from "../../types/charsearch";
 import { deviceLabel, elapsedSeconds, formatDuration, formatElapsed, stepLabel } from "./charSearchResults";
 
@@ -35,9 +36,54 @@ function statusText(episode: CharEpisode, now: number, paused: boolean): string 
 
 const BUSY = new Set(["detecting", "preparing", "scanning", "faces"]);
 
+/** The episode just removed, whose saved scan is still on disk. */
+export type RemovedScan = { name: string; bytes: number };
+
+/**
+ * Its row stays at the top of the list until the user decides, with both
+ * choices spelled out: delete the saved scan to free the space, or keep it
+ * so adding the episode back needs no new scan. Either one hides the row.
+ */
+function RemovedScanRow({ scan, onDelete, onKeep }: { scan: RemovedScan; onDelete: () => void; onKeep: () => void }) {
+  const size = formatBytes(scan.bytes) || "a little space";
+  return (
+    <div className="charsearch-episode charsearch-removed" role="status">
+      <div className="charsearch-episode-copy">
+        <strong title={scan.name}>
+          <span className="charsearch-removed-tag">Removed</span>
+          {scan.name}
+        </strong>
+        <span className="charsearch-episode-status">
+          Its saved scan still uses {size}. Keep it to add the episode back without a new scan.
+        </span>
+        <div className="charsearch-removed-actions">
+          <button
+            type="button"
+            className="conversion-pick-btn charsearch-removed-delete"
+            aria-label={`Delete the saved scan of ${scan.name}`}
+            onClick={onDelete}
+          >
+            <Trash2 size={13} /> Delete scan
+          </button>
+          <button
+            type="button"
+            className="conversion-pick-btn charsearch-removed-keep"
+            aria-label={`Keep the saved scan of ${scan.name}`}
+            onClick={onKeep}
+          >
+            Keep
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /**
  * The page's one episode list. Each row shows where its background scan is;
  * with a search open, the tick says whether that search covers the episode.
+ * News about one episode (its scan failed, it was removed and its saved scan
+ * kept) sits on that episode's row, not in a banner over the page.
  */
 export function EpisodeList({
   episodes,
@@ -51,6 +97,9 @@ export function EpisodeList({
   galleryEpisodeId = null,
   onBrowseHeads,
   now = Date.now(),
+  removedScan = null,
+  onDeleteScan,
+  onKeepScan,
 }: {
   episodes: CharEpisode[];
   paused: boolean;
@@ -66,18 +115,34 @@ export function EpisodeList({
   onBrowseHeads?: (episodeId: string) => void;
   /** The clock for elapsed times (ms since 1970), ticking while work runs. */
   now?: number;
+  /** The episode just removed, while its saved scan is offered for deletion. */
+  removedScan?: RemovedScan | null;
+  onDeleteScan?: () => void;
+  onKeepScan?: () => void;
 }) {
+  const removedRow = removedScan && onDeleteScan && onKeepScan
+    ? <RemovedScanRow scan={removedScan} onDelete={onDeleteScan} onKeep={onKeepScan} />
+    : null;
   if (episodes.length === 0) {
-    return (
+    const empty = (
       <button type="button" className="interpolate-empty charsearch-empty-list" onClick={onAdd}>
         <FilePlus2 size={22} />
         <strong>Add the episodes to search</strong>
         <span>Drop episode files on the page, or click to browse. Each one is scanned in the background.</span>
       </button>
     );
+    if (!removedRow) return empty;
+    return (
+      <div className="charsearch-episode-list">
+        {removedRow}
+        {empty}
+      </div>
+    );
   }
   return (
-    <div className="charsearch-episode-list" role="list">
+    <div className="charsearch-episode-list">
+      {removedRow}
+      <div role="list">
       {episodes.map((episode) => {
         const busy = BUSY.has(episode.status);
         const facesFailed = episode.status === "ready" && Boolean(episode.facesError);
@@ -152,6 +217,7 @@ export function EpisodeList({
           </div>
         );
       })}
+      </div>
     </div>
   );
 }

@@ -92,6 +92,9 @@ function sendLines(lines: Array<Record<string, unknown>>) {
   });
 }
 
+/** The left column, where the scan queue's status sits. */
+const sideColumn = () => screen.getByRole("complementary", { name: "Searches and episodes" });
+
 describe("CharacterSearchPanel", () => {
   it("lists each episode with its live scan status", async () => {
     mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
@@ -101,8 +104,48 @@ describe("CharacterSearchPanel", () => {
     expect(await screen.findByText(/377 scenes, scanned in 1 min 40 s on graphics card/)).toBeInTheDocument();
     expect(screen.getByText(/Scanning 37%/)).toBeInTheDocument();
     expect(screen.getByText("Not scanned")).toBeInTheDocument();
-    expect(screen.getByText(/Scanning in E10 \(episode 2 of 3\), 37%, on processor/)).toBeInTheDocument();
+    expect(within(sideColumn()).getByText(/Scanning in E10 \(episode 2 of 3\), 37%, on processor/)).toBeInTheDocument();
     expect(state).toHaveBeenCalledWith({ clipMode: "cpu" });
+  });
+
+  it("has no header band, and no status row while the queue has nothing to say", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot({ scanningEpisodeId: null, episodes: [snapshot().episodes[0]] }));
+    render(<CharacterSearchPanel active />);
+    expect(await screen.findByText("Show - 09.mkv", { exact: false })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Character search" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Character search" })).toBeNull();
+    expect(screen.queryByText(/ready to search/)).toBeNull();
+    expect(document.querySelector(".charsearch-scan-status")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^(Pause|Resume)$/ })).toBeNull();
+  });
+
+  it("offers Resume over the side list while scanning is paused, on either tab", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    const base = snapshot().episodes;
+    const episodes = [base[0], base[2]];
+    mockInvoke("charsearch_state", () => snapshot({ paused: true, scanningEpisodeId: null, episodes, searches: [SEARCH] }));
+    const resume = vi.fn(() => snapshot({ paused: false, scanningEpisodeId: null, episodes, searches: [SEARCH] }));
+    mockInvoke("charsearch_set_paused", resume);
+    render(<CharacterSearchPanel active />);
+    expect(await within(sideColumn()).findByText("Scanning paused, 1 not scanned yet")).toBeInTheDocument();
+    // The page picks its opening tab just after the first state arrives.
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Searches" })).toHaveAttribute("aria-selected", "true"));
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(resume).toHaveBeenCalledWith({ paused: false }));
+    // Resumed, nothing running yet: the waiting episode is still named, with Pause.
+    expect(await screen.findByText("1 episode waiting to be scanned")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pause" })).toBeInTheDocument();
+  });
+
+  it("tells a page with saved searches and no episodes to add some", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot({ scanningEpisodeId: null, episodes: [], searches: [SEARCH] }));
+    render(<CharacterSearchPanel active />);
+    expect(
+      await screen.findByText("Add episodes under Episodes, then a picture under Characters."),
+    ).toBeInTheDocument();
+    expect(document.querySelector(".charsearch-scan-status")).toBeNull();
   });
 
   it("names the scan's current step with its elapsed time, and an interrupted scan as such", async () => {
@@ -171,7 +214,7 @@ describe("CharacterSearchPanel", () => {
       episodes: [base[0], { ...base[1], status: "waiting", percent: null }, base[2]],
     }));
     render(<CharacterSearchPanel active />);
-    expect(await screen.findByText("Waiting while the app installs or repairs its parts")).toBeInTheDocument();
+    expect(await within(sideColumn()).findByText("Waiting while the app installs or repairs its parts")).toBeInTheDocument();
   });
 
   it("offers to delete a removed episode's saved scan, with its size", async () => {
@@ -184,10 +227,54 @@ describe("CharacterSearchPanel", () => {
     mockInvoke("charsearch_delete_scan", deleteScan);
     render(<CharacterSearchPanel active />);
     fireEvent.click(await screen.findByRole("button", { name: "Remove Show - 09.mkv" }));
-    expect(await screen.findByText(/Show - 09\.mkv was removed\. Its saved scan still uses 152 MB/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Delete saved scan/ }));
+    // The offer sits on its own row at the top of Episodes, both choices spelled out.
+    expect(
+      await screen.findByText("Its saved scan still uses 152 MB. Keep it to add the episode back without a new scan."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Kept/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Keep the saved scan of Show - 09.mkv" })).toHaveTextContent("Keep");
+    fireEvent.click(screen.getByRole("button", { name: "Delete the saved scan of Show - 09.mkv" }));
     await waitFor(() => expect(deleteScan).toHaveBeenCalledWith({ fingerprint: "ab12" }));
-    await waitFor(() => expect(screen.queryByText(/was removed/)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/Its saved scan still uses/)).toBeNull());
+  });
+
+  it("keeps a removed episode's saved scan on Keep and hides the offer", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot());
+    const offer = { fingerprint: "ab12", name: "Show - 09.mkv", bytes: 152 * 1024 * 1024 };
+    mockInvoke("charsearch_remove_episode", () => snapshot({ episodes: snapshot().episodes.slice(1), removedScan: offer }));
+    const keep = vi.fn(() => snapshot({ episodes: snapshot().episodes.slice(1) }));
+    const deleteScan = vi.fn();
+    mockInvoke("charsearch_keep_scan", keep);
+    mockInvoke("charsearch_delete_scan", deleteScan);
+    render(<CharacterSearchPanel active />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove Show - 09.mkv" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Keep the saved scan of Show - 09.mkv" }));
+    await waitFor(() => expect(keep).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByText(/Its saved scan still uses/)).toBeNull());
+    expect(deleteScan).not.toHaveBeenCalled();
+  });
+
+  it("lets the user pick how many scenes sit on a row, and remembers it", async () => {
+    window.localStorage.removeItem("charsearch.perRow");
+    try {
+      mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+      mockInvoke("charsearch_state", () => snapshot());
+      const first = render(<CharacterSearchPanel active />);
+      expect(await screen.findByText("Found scenes appear here, three to a row.")).toBeInTheDocument();
+      expect(screen.getByRole("radio", { name: "3 per row" })).toHaveAttribute("aria-checked", "true");
+      fireEvent.click(screen.getByRole("radio", { name: "5 per row" }));
+      expect(screen.getByRole("radio", { name: "5 per row" })).toHaveAttribute("aria-checked", "true");
+      expect(screen.getByText("Found scenes appear here, five to a row.")).toBeInTheDocument();
+      expect(window.localStorage.getItem("charsearch.perRow")).toBe("5");
+      first.unmount();
+
+      render(<CharacterSearchPanel active />);
+      expect(await screen.findByText("Found scenes appear here, five to a row.")).toBeInTheDocument();
+      expect(screen.getByRole("radio", { name: "5 per row" })).toHaveAttribute("aria-checked", "true");
+    } finally {
+      window.localStorage.removeItem("charsearch.perRow");
+    }
   });
 
   it("starts a search with the picked picture, named after it", async () => {
@@ -404,7 +491,9 @@ describe("CharacterSearchPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add character" }));
     expect(cards()[1]).toHaveClass("is-target"); // a new card is the paste target
     expect(cards()[0]).not.toHaveClass("is-target");
-    expect(within(cards()[1]).getByText("pastes here", { exact: false })).toBeInTheDocument();
+    // The paste hint sits on the selected card only.
+    expect(within(cards()[1]).getByText("pastes into this character", { exact: false })).toBeInTheDocument();
+    expect(within(cards()[0]).queryByText("pastes into this character", { exact: false })).toBeNull();
     paste();
     await waitFor(() => expect(pictures(cards()[1])).toEqual(["2"]));
 

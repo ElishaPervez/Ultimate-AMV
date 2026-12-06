@@ -23,6 +23,8 @@ import { describeExportError, exportPlan, scenesToExport } from "./exportScenes"
 import { useExportHardware } from "./useExportHardware";
 
 const MERGE_KEY = "charsearch.exportMerge";
+/** This page's own remembered export choices (Scene Splitter keeps its own). */
+const EXPORT_SETTINGS_KEY = "charsearch.exportSettings";
 const SCENE_SPLITTER_BUSY = "Scene Splitter is finding scenes or exporting. Export here once it finishes.";
 
 function readFlag(key: string): boolean {
@@ -63,7 +65,7 @@ export function SceneExport({
   onError: (message: string) => void;
 }) {
   const { clipMode, gpuStatus } = useExportHardware();
-  const settings = useClipExportSettings(clipMode, gpuStatus);
+  const settings = useClipExportSettings(clipMode, gpuStatus, EXPORT_SETTINGS_KEY);
   const [merge, setMerge] = React.useState(() => readFlag(MERGE_KEY));
   const [session, setSession] = React.useState<ClipExportSession | null>(null);
   const [minimized, setMinimized] = React.useState(false);

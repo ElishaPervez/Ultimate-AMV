@@ -8,8 +8,9 @@ export const MAX_PICTURES = 10;
 export const MAX_CHARACTERS = 10;
 
 /**
- * The bottom row of the page: one card per character in the search, then an
- * "Add character" card, then the Search button. Each card holds the
+ * The Characters pane in the right column, under the preview: one card per
+ * character in the search, stacked, then "Add character", with the Search
+ * button kept at the pane's foot while the cards scroll. Each card holds the
  * character's pictures, its name and whether scenes must show it (Include)
  * or must not (Exclude). Clicking a card makes it the paste target: Ctrl+V
  * adds the copied picture to that card only.
@@ -62,6 +63,10 @@ export function CharacterCards({
 }) {
   return (
     <section className="charsearch-refs" aria-label="Characters to search for">
+      <header className="charsearch-refs-head">
+        <span className="conversion-field-label">Characters</span>
+        {cards.length > 0 && <strong>{cards.length}</strong>}
+      </header>
       <div className="charsearch-cards" role="list">
         {cards.map((card) => {
           const target = card.id === targetId;
@@ -89,6 +94,20 @@ export function CharacterCards({
                     if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur();
                   }}
                 />
+                <div className="charsearch-role" role="radiogroup" aria-label={`Scenes with ${label}`}>
+                  {(["include", "exclude"] as const).map((role) => (
+                    <button
+                      key={role}
+                      type="button"
+                      role="radio"
+                      aria-checked={card.role === role}
+                      className={card.role === role ? "is-active" : ""}
+                      onClick={() => onRole(card.id, role)}
+                    >
+                      {role === "include" ? "Include" : "Exclude"}
+                    </button>
+                  ))}
+                </div>
                 <button
                   type="button"
                   className="charsearch-card-remove"
@@ -140,33 +159,21 @@ export function CharacterCards({
                   </button>
                 )}
               </div>
-              <footer className="charsearch-card-foot">
-                <div className="charsearch-role" role="radiogroup" aria-label={`Scenes with ${label}`}>
-                  {(["include", "exclude"] as const).map((role) => (
-                    <button
-                      key={role}
-                      type="button"
-                      role="radio"
-                      aria-checked={card.role === role}
-                      className={card.role === role ? "is-active" : ""}
-                      onClick={() => onRole(card.id, role)}
-                    >
-                      {role === "include" ? "Include" : "Exclude"}
-                    </button>
-                  ))}
-                </div>
-                <span className="charsearch-card-hint" aria-hidden={!target}>
-                  {target ? <><kbd>Ctrl</kbd>+<kbd>V</kbd> pastes here</> : "Click to paste here"}
-                </span>
-              </footer>
+              {target && (
+                <footer className="charsearch-card-foot">
+                  <span className="charsearch-card-hint">
+                    <kbd>Ctrl</kbd>+<kbd>V</kbd> pastes into this character
+                  </span>
+                </footer>
+              )}
             </div>
           );
         })}
         {cards.length < MAX_CHARACTERS && (
           <button type="button" className="charsearch-card-add" aria-label="Add character" onClick={onAddCard}>
-            <UserPlus size={18} />
+            <UserPlus size={16} />
             <span>Add character</span>
-            {cards.length === 0 && <small><kbd>Ctrl</kbd>+<kbd>V</kbd> starts one</small>}
+            {cards.length === 0 && <small>or <kbd>Ctrl</kbd>+<kbd>V</kbd> a picture</small>}
           </button>
         )}
       </div>

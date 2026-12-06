@@ -1,14 +1,20 @@
 import React from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AlertTriangle, ArrowRight, Cpu, Loader2, RefreshCw, Zap } from "lucide-react";
+import { AlertTriangle, ArrowRight, Cpu, Download, Loader2, RefreshCw, Zap } from "lucide-react";
 import { SetupWizard } from "../SetupWizard";
 import { announceAiEngineChanged } from "../lib/aiEngineEvents";
+import { downloadSentence, estimateDownload } from "../lib/setupDownload";
 import { parseBridgePayload, readBridgeError } from "../utils/bridge";
 import type { AppConfig } from "../types/app";
 import type { AudioSetupPlan, AudioSetupProgress } from "../types/audio";
 import { ToolsGate } from "../features/setup/ToolsGate";
 import { App } from "./App";
+
+/** The engine check found nothing installed yet (no PyTorch of either kind). */
+function isFreshInstall(plan: AudioSetupPlan | null): boolean {
+  return Boolean(plan?.rows.some((row) => row.component === "Current Mode" && row.status === "NOT INSTALLED"));
+}
 
 export function Root() {
   // The tools gate runs before any other startup work : ffmpeg/ffprobe/yt-dlp
@@ -184,9 +190,17 @@ export function Root() {
 
   if (startupState === "needs-repair" || startupState === "repairing" || startupState === "error") {
     const mode = startupMode ?? "cpu";
+    const engine = `${mode.toUpperCase()} AI Engine`;
     const isRepairing = startupState === "repairing";
-    const issueRows = startupPlan?.issues ?? [];
+    // Nothing of the engine is on this computer yet (a brand-new install):
+    // this is first-time setup, not a repair.
+    const isFirstInstall = isFreshInstall(startupPlan);
+    const issueRows = (startupPlan?.issues ?? []).map((issue) =>
+      isFirstInstall ? issue.replace(/^Repair the /, "Install the ") : issue,
+    );
     const detailRows = startupPlan?.rows ?? [];
+    const download = estimateDownload(startupPlan?.installs ?? [], isFirstInstall);
+    const downloadText = downloadSentence(download);
 
     return (
       <div className="startup-gate">
@@ -200,16 +214,32 @@ export function Root() {
           )}
           <h2>
             {isRepairing
-              ? `Repairing ${mode.toUpperCase()} AI Engine`
+              ? isFirstInstall ? `Installing ${engine}` : `Repairing ${engine}`
               : startupState === "error"
                 ? "Engine Check Failed"
-                : `${mode.toUpperCase()} AI Engine Needs Setup`}
+                : isFirstInstall ? `Set Up ${engine}` : `${engine} Needs Setup`}
           </h2>
           <p>
-            {isRepairing
-              ? "Installing missing helper files."
-              : "We found some files that need repair before Ultimate AMV is ready to use."}
+            {isFirstInstall
+              ? isRepairing
+                ? "First-time setup: downloading and installing the AI engine. This only happens once."
+                : "First-time setup: Ultimate AMV's AI tools run on this engine. It downloads once and stays installed."
+              : isRepairing
+                ? "Installing missing helper files."
+                : "We found some files that need repair before Ultimate AMV is ready to use."}
           </p>
+
+          {downloadText && (
+            <div className="startup-gate-size">
+              <Download size={16} aria-hidden="true" />
+              <span>
+                <strong>{downloadText}</strong>{" "}
+                {download.mb >= 1000
+                  ? "This takes a while: a few minutes on a fast connection, much longer on a slow one. Keep the app open until it finishes."
+                  : "It can take a few minutes on a slow connection."}
+              </span>
+            </div>
+          )}
 
           {issueRows.length > 0 && (
             <div className="startup-gate-list">
@@ -255,7 +285,11 @@ export function Root() {
           <div className="startup-gate-actions">
             <button type="button" className="install-btn" onClick={repairStartupDependencies} disabled={isRepairing || !startupMode}>
               {isRepairing ? <Loader2 size={16} className="audio-spin" /> : mode === "gpu" ? <Zap size={16} /> : <Cpu size={16} />}
-              <span>{isRepairing ? "Repairing" : `Repair ${mode.toUpperCase()} AI Engine`}</span>
+              <span>
+                {isRepairing
+                  ? isFirstInstall ? "Installing" : "Repairing"
+                  : isFirstInstall ? `Install ${engine}` : `Repair ${engine}`}
+              </span>
             </button>
             <button type="button" className="install-btn is-secondary" onClick={() => void checkStartupDependencies()} disabled={isRepairing}>
               <RefreshCw size={16} />
