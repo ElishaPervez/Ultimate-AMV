@@ -1,13 +1,15 @@
 import React from "react";
 import { AlertTriangle, Info, X } from "lucide-react";
 
-const SHOWN_MS = { info: 6000, error: 10000 } as const;
+/** Only informational messages fade by themselves; an error stays until closed. */
+const INFO_SHOWN_MS = 6000;
 const FADE_MS = 200;
 
 /**
- * A one-off message that slides in, stays a few seconds and fades away by
- * itself. Pointing at it or tabbing into it holds it on screen; the cross
- * closes it at once. It uses the update notice's look (solid dark surface,
+ * A one-off message that slides in. An info message stays a few seconds and
+ * fades away by itself (pointing at it or tabbing into it holds it on
+ * screen). An error never fades: it stays until the cross closes it, so a
+ * failure that happens while the user looks away is still there. It uses the update notice's look (solid dark surface,
  * thin accent edge) so the app has one toast style. A new message replaces
  * the shown one and restarts its time.
  */
@@ -28,11 +30,17 @@ export function Toast({
   const dismissRef = React.useRef(onDismiss);
   dismissRef.current = onDismiss;
 
-  React.useEffect(() => setLeaving(false), [message]);
+  // A new message (or none) starts clean. Hold state is reset too: the toast
+  // stays mounted while empty, and a close by the cross under the pointer
+  // never sends a mouse-leave, which would keep the next info message from fading.
+  React.useEffect(() => {
+    setLeaving(false);
+    setHeld(false);
+  }, [message]);
 
   React.useEffect(() => {
-    if (!message || held || leaving) return undefined;
-    const timer = window.setTimeout(() => setLeaving(true), SHOWN_MS[tone]);
+    if (!message || tone === "error" || held || leaving) return undefined;
+    const timer = window.setTimeout(() => setLeaving(true), INFO_SHOWN_MS);
     return () => window.clearTimeout(timer);
   }, [message, tone, held, leaving]);
 

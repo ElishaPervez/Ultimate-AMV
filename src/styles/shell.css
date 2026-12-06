@@ -643,8 +643,8 @@
 
 /* ---- One-off page messages (src/components/Toast.tsx) ----------
    The update notice's surface and edge, sized for a sentence. Where it
-   sits is up to the page (a modifier class); it fades in and out on its
-   own and holds while pointed at. */
+   sits is up to the page (a modifier class). Info fades out on its own and
+   holds while pointed at; an error stays until the cross closes it. */
 
 .app-toast {
   z-index: 30;
