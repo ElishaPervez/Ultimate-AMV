@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] : 2026-12-19
+
+### Added
+- Added Character Search. Pick a character from a batch of episodes and it finds every scene they appear in. It runs on your own PC, nothing is uploaded.
+- Character Search shows a gallery of the faces it found so you can pick the right character, scene cards with previews, and filters to narrow the results.
+- Scenes you find in Character Search export through the same export as Scene Splitter.
+- Added a "Repair graphics card engine" button in Settings > AI Engine. The engine check at startup offers the same repair. It downloads about 333 MB, and you don't need to restart.
+
+### Changed
+- The graphics card engine is now locked to one version that is known to work. On some PCs the wrong version had been installed, and vocal separation and BG Remover were quietly running on the processor instead of the graphics card. The app now spots this and offers the repair.
+- If the graphics card engine fails to load, the rest of that session uses the processor right away instead of trying again on every job. BG Remover checks the graphics card again after a repair.
+- First launch now downloads about 271 MB of tools instead of about 372 MB.
+- Setup screens show clearer download sizes: about 270 MB of tools on first launch, about 3.3 GB for the graphics card engine and about 330 MB for the processor engine, counted only for what is still missing.
+- Scene Splitter's scene player and export settings are now shared with Character Search. Export settings are remembered separately for each page, and opening a Scene Splitter project makes its export settings the remembered ones.
+- When a graphics card export format can't be used, Scene Splitter picks the matching processor format or ProRes LT instead, never Lossless cut.
+- Added credits for the character recognition and detection models, and the installed app now includes the Practical-RIFE license used by Frame Interpolation.
+
+### Fixed
+- Fixed vocal separation failing to start.
+- Fixed Kim Vocal 2 naming both of its output files as vocals, so the instrumental overwrote the vocals. You now get a vocal file and an instrumental file.
+- The progress line now says correctly whether vocal separation runs on the graphics card or the processor.
+
+### Removed
+- Removed NeLux, a graphics card video decoder the app no longer needs. Existing installs keep their files.
+
 ## [0.17.0] : 2026-10-30
 
 ### Changed
@@ -385,6 +410,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-rendered after a filter change; they now cross-fade
   cleanly.
 
+[0.18.0]: https://github.com/ElishaPervez/Ultimate-AMV/releases/tag/v0.18.0
 [0.17.0]: https://github.com/ElishaPervez/Ultimate-AMV/releases/tag/v0.17.0
 [0.16.0]: https://github.com/ElishaPervez/Ultimate-AMV/releases/tag/v0.16.0
 [0.15.2]: https://github.com/ElishaPervez/Ultimate-AMV/releases/tag/v0.15.2
