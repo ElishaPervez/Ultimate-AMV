@@ -1231,7 +1231,8 @@ def test_the_job_program_searches_with_its_input_left_open(tmp_path):
     request["episodes"][0].update(scenes=scene_list(2), fps=24.0)
     request_file = tmp_path / "gemini-request.json"
     request_file.write_text(json.dumps(request), encoding="utf-8")
-    env = dict(os.environ, NO_PROXY="127.0.0.1", **{gemini_api.KEY_ENV: KEY})
+    # No graphics card for this run: a test must not depend on (or disturb) the PC's own.
+    env = dict(os.environ, NO_PROXY="127.0.0.1", CUDA_VISIBLE_DEVICES="-1", **{gemini_api.KEY_ENV: KEY})
     try:
         child = start_with_open_input([launcher, BACKEND / "charsearch_cli.py", "gemini", "--request", request_file], env)
         output, errors = finish(child, 60, "The Gemini search")
