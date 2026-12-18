@@ -12,7 +12,10 @@ Per episode:
    second with an 80 pixel black band on top that reads "CLIP <number>".
    The caption is drawn BEFORE the fps filter: drawn after it, the pictures
    ran up to half a second ahead of the captions and wrong picks went from
-   2 to 22. Software decode and libx264 only, so every PC can do it.
+   2 to 22. The episode is read with the NVIDIA card when that works for the
+   file and in software otherwise, libx264 always (PieceBuilder). Finished
+   pieces are kept and used again by later searches (PieceStore). The scenes'
+   pictures for the grid are made in the same pass.
 3. A search is a list of up to 6 questions in any mix: characters (reference
    pictures, up to 4) and typed words. One request per piece carries every
    question the piece still needs: the reference pictures, the piece and one
@@ -70,6 +73,9 @@ MAX_PICTURES = 3                 # pictures sent per character
 STILL_FLOOR = 0.05               # the slider's lowest value: scenes under it can never show
 STILL_HEIGHT = 360
 PROMPT_VERSION = "1"
+PIECE_VERSION = 1                # raise it when pieces are made differently (only kept pieces, never saved answers)
+PIECES_LIMIT_BYTES = 500 * 1024 * 1024   # kept pieces of all episodes: about 40 episodes of 12.5 MB
+STALLED = "The video tool stopped responding."
 LABELS = "ABCD"
 
 INTRO = "Anime episode. The caption above the picture names the clip that is playing.\n"
@@ -215,25 +221,93 @@ def captions(piece):
     return ASS_HEAD + "\n".join(lines) + "\n"
 
 
-def piece_filter(ass_name):
+FIT = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+# The same size worked out on the graphics card, so only small frames are
+# copied back from it (copying whole 1080p frames costs more than scaling).
+# Written out, because scale_cuda's own "decrease" rounds 853 up to 854 where
+# the software chain gives 852. Bilinear came closest to the software picture
+# (43.4 dB; bicubic 41.9 and lanczos 41.5 leave small text too sharp).
+GPU_FIT = (f"scale_cuda=w='trunc(min({WIDTH},round({HEIGHT}*iw/ih))/2)*2':h='trunc(min({HEIGHT},round({WIDTH}*ih/iw))/2)*2'"
+           ":interp_algo=bilinear:format=nv12,hwdownload,format=nv12")
+# "-hwaccel_output_format cuda" makes a card that cannot read the file an
+# error (scale_cuda gets no card frames) instead of a silent software read.
+GPU_READ = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+STILL_NAME = "still-%05d.jpg"
+
+
+def piece_filter(ass_name, fit=FIT):
     """Letterboxed to 854x480 (4:3 episodes are not stretched), the band on
     top, the caption, THEN one frame per second."""
-    return (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,"
+    return (f"{fit},setsar=1,"
             f"pad={WIDTH}:{HEIGHT + BAND}:({WIDTH}-iw)/2:{BAND}+({HEIGHT}-ih)/2:black,format=yuv420p,"
             f"subtitles={ass_name},fps={PIECE_FPS}")
 
 
-def piece_command(ffmpeg, episode, piece, ass_name, out_name, crf=DEFAULT_CRF):
+def still_time(scene):
+    return (scene["start"] + scene["end"]) / 2
+
+
+def stills_filter(times):
+    """The first frame at or after each time (seconds into the piece): the
+    same frame still_command gives."""
+    picks = "+".join(f"gte(t,{t:.4f})*not(gte(prev_t,{t:.4f}))" for t in times)
+    return f"select='{picks}',scale=-2:{STILL_HEIGHT}"
+
+
+def piece_command(ffmpeg, episode, piece, ass_name, out_name, crf=DEFAULT_CRF, gpu=False, stills=()):
     """ffmpeg arguments for one piece. Run with cwd = the piece folder: the
     caption file is named without a path, because a Windows path inside the
-    subtitles filter breaks on its colon."""
+    subtitles filter breaks on its colon.
+
+    gpu=True reads the episode with the NVIDIA card's video decoder. This is
+    an exception to the project's software-only seeking and cutting (AGENTS.md)
+    for these throwaway pieces only, asked for by the user and checked on a
+    whole episode (2026-12-19): the same source frame and the same clip number
+    on every frame as the software read.
+
+    stills: scenes of the piece whose picture is wanted too (STILL_NAME files,
+    in order). The piece reads every frame anyway, so they cost almost nothing
+    here, against one more ffmpeg with its own seek for each."""
     start = piece[0]["sourceStart"]
     length = piece[-1]["sourceEnd"] - start
-    return [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", "-threads", str(decode_threads()),
-            "-ss", f"{start:.4f}", "-i", str(episode), "-t", f"{length:.4f}",
-            "-map", "0:v:0", "-an", "-sn", "-dn",
-            "-vf", piece_filter(ass_name),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(int(crf)), "-movflags", "+faststart", out_name]
+    if gpu:
+        read, fit = ["-threads", "1", "-filter_threads", "1", *GPU_READ], GPU_FIT
+    else:
+        read, fit = ["-threads", str(decode_threads())], FIT
+    # Reading stops just after the piece. The pictures' output gets no frame
+    # after the last picture, so its own "-t" never ends it, and ffmpeg read on
+    # to the end of the episode (measured: 190 against 34 processor seconds).
+    command = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", *read,
+               "-ss", f"{start:.4f}", "-t", f"{length + 2:.4f}", "-i", str(episode)]
+    if not stills:
+        picture = ["-map", "0:v:0", "-vf", piece_filter(ass_name, fit)]
+    else:
+        pick = stills_filter([still_time(scene) - start for scene in stills])
+        # On the card both outputs share the small frames; in software the
+        # pictures come from the full frame.
+        graph = (f"[0:v:0]{fit},split=2[a][b];[a]{piece_filter(ass_name, 'null')}[piece];[b]{pick}[stills]" if gpu else
+                 f"[0:v:0]split=2[a][b];[a]{piece_filter(ass_name)}[piece];[b]{pick}[stills]")
+        command += ["-filter_complex", graph]
+        picture = ["-map", "[piece]"]
+    command += ["-t", f"{length:.4f}", *picture, "-an", "-sn", "-dn",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(int(crf)), "-threads", str(min(4, decode_threads())),
+                "-movflags", "+faststart", out_name]
+    if stills:
+        command += ["-t", f"{length:.4f}", "-map", "[stills]", "-fps_mode", "passthrough", "-q:v", "4", "-f", "image2",
+                    STILL_NAME]
+    return command
+
+
+PROBE_FRAMES, PROBE_SIZE = 12, (64, 36)
+
+
+def probe_command(ffmpeg, episode, at, out_name):
+    """A short real read of this file with the card: PROBE_FRAMES tiny frames."""
+    width, height = PROBE_SIZE
+    return [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", "-threads", "1", *GPU_READ,
+            "-ss", f"{max(0.0, at):.4f}", "-i", str(episode), "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-vf", f"scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12",
+            "-frames:v", str(PROBE_FRAMES), "-f", "rawvideo", out_name]
 
 
 def still_command(ffmpeg, episode, at, out_path):
@@ -293,7 +367,7 @@ def _run_tool(command, token, cwd, timeout, stopping):
                 raise gemini_api.Cancelled()
             if time.monotonic() - started > timeout:
                 process.kill()
-                return "The video tool stopped responding."
+                return STALLED
             time.sleep(0.05)
     finally:
         token.processes.discard(process)
@@ -301,6 +375,178 @@ def _run_tool(command, token, cwd, timeout, stopping):
     if stopping():
         raise gemini_api.Cancelled()
     return None if process.returncode == 0 else ("".join(tail).strip() or f"exit code {process.returncode}")
+
+
+def mp4_frames(data):
+    """How many frames an mp4 (one video track) holds, from its sample table;
+    0 when it has none."""
+    at = data.rfind(b"stsz")
+    return int.from_bytes(data[at + 12:at + 16], "big") if at >= 0 else 0
+
+
+class PieceBuilder:
+    """Builds pieces one at a time. Reads the episode with the NVIDIA card's
+    video decoder when a short real read of that file works, and in software
+    otherwise. A card that fails or hangs on a piece costs that piece nothing
+    but time: the same piece is read again in software, into another file, and
+    the episode stays on software after that. Two failed pieces, or one hang,
+    and the card is left alone for the rest of the search."""
+
+    PROBE_TIMEOUT = 20.0
+
+    def __init__(self, ffmpeg, token, halted=None, log=lambda message: None, crf=DEFAULT_CRF):
+        self.ffmpeg, self.token, self.halted, self.log, self.crf = ffmpeg, token, halted, log, crf
+        self.episodes = {}          # episode path -> can the card read it
+        self.gpu_off = False
+        self.gpu_failures = 0
+        self.built = self.on_gpu = 0
+
+    def _run(self, command, folder, timeout):
+        return run_tool(command, self.token, cwd=str(folder), timeout=timeout, halted=self.halted)
+
+    def gpu_reads(self, episode, at, folder):
+        if self.gpu_off:
+            return False
+        if episode not in self.episodes:
+            out = Path(folder) / "probe.raw"
+            problem = self._run(probe_command(self.ffmpeg, episode, at, out.name), folder, self.PROBE_TIMEOUT)
+            width, height = PROBE_SIZE
+            whole = out.is_file() and out.stat().st_size == PROBE_FRAMES * width * height * 3 // 2
+            cache.remove_file(out)
+            self.episodes[episode] = whole and problem is None
+            self.gpu_off = problem == STALLED
+            if problem:
+                self.log(f"The graphics card can't read {episode}, using the processor: {problem[:300]}")
+        return self.episodes[episode]
+
+    def _gpu_problem(self, episode, piece, folder, stills, length):
+        """None, or why the card's version of the piece must not be used. Any
+        error text counts: after a decoder error ffmpeg can carry on with
+        frames missing and still report success."""
+        try:
+            problem = self._run(piece_command(self.ffmpeg, episode, piece, "clips.ass", "piece-gpu.mp4", self.crf,
+                                              gpu=True, stills=stills), folder, max(45.0, length / 2))
+            if problem:
+                return problem
+            frames = mp4_frames((folder / "piece-gpu.mp4").read_bytes())
+            return None if frames >= length * PIECE_FPS - 1.5 else f"only {frames} frames for {length:.1f} s"
+        except OSError as error:
+            return str(error)
+
+    def build(self, episode, piece, folder, stills=()):
+        """(the piece's bytes, {scene index: picture bytes}) or raises
+        ValueError with ffmpeg's message."""
+        folder = Path(folder)
+        (folder / "clips.ass").write_text(captions(piece), encoding="utf-8")
+        start = piece[0]["sourceStart"]
+        length = piece[-1]["sourceEnd"] - start
+        out = None
+        if self.gpu_reads(episode, start, folder):
+            problem = self._gpu_problem(episode, piece, folder, stills, length)
+            if problem is None:
+                out = folder / "piece-gpu.mp4"
+                self.on_gpu += 1
+            else:
+                self.episodes[episode] = False
+                self.gpu_failures += 1
+                self.gpu_off = problem == STALLED or self.gpu_failures >= 2
+                self.log(f"The graphics card failed at {start:.0f} s of {episode}, "
+                         f"reading it with the processor: {problem[-300:]}")
+                for path in folder.glob("still-*.jpg"):
+                    cache.remove_file(path)
+        if out is None:
+            out = folder / "piece.mp4"
+            problem = self._run(piece_command(self.ffmpeg, episode, piece, "clips.ass", out.name, self.crf,
+                                              stills=stills), folder, 900.0)
+            if problem:
+                raise ValueError(problem)
+        self.built += 1
+        files = sorted(folder.glob("still-*.jpg"))
+        pictures = {}
+        # One picture per scene, in order; any other number cannot be matched
+        # to scenes, so those pictures are made one by one instead (still_for).
+        if len(files) == len(stills):
+            pictures = {scene["index"]: path.read_bytes() for scene, path in zip(stills, files)
+                        if cache.is_complete_jpeg(path)}
+        return out.read_bytes(), pictures
+
+
+class PieceStore:
+    """Finished pieces, kept so another search on the same episode builds
+    nothing: <scans root>\\<episode fingerprint>\\gemini-pieces\\<key>.<hash>.mp4
+
+    That is inside the episode's saved scan folder, so the app's Clear cache
+    and the offer after removing an episode delete them too. The key covers
+    everything that shapes the video (never the questions); the hash in the
+    name is the content's, so a damaged file is noticed and built again. The
+    least recently used go first once all episodes' pieces pass `limit`."""
+
+    def __init__(self, scans_root, limit=PIECES_LIMIT_BYTES):
+        self.root = Path(scans_root)
+        self.limit = limit
+        self.lock = threading.Lock()
+        self.in_use = set()         # keys being built, read or sent now
+
+    @staticmethod
+    def key(piece, crf):
+        payload = json.dumps({
+            "version": PIECE_VERSION, "scenes": [[w["index"], w["sourceStart"], w["sourceEnd"]] for w in piece],
+            "video": video_settings_for(crf), "filter": piece_filter("clips.ass"), "captions": captions(piece),
+        }, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+    def folder(self, fingerprint):
+        return self.root / fingerprint / "gemini-pieces"
+
+    def load(self, fingerprint, key):
+        """The piece's bytes, or None when it is missing or damaged."""
+        for path in self.folder(fingerprint).glob(f"{key}.*.mp4"):
+            try:
+                data = path.read_bytes()
+                if path.name == self._name(key, data):
+                    os.utime(path)
+                    return data
+            except OSError:
+                continue
+            cache.remove_file(path)
+        return None
+
+    @staticmethod
+    def _name(key, data):
+        return f"{key}.{hashlib.sha256(data).hexdigest()[:16]}.mp4"
+
+    def save(self, fingerprint, key, data):
+        """Written under a temporary name, then renamed. A full disk is no
+        problem for the search: the piece is simply not kept."""
+        folder = self.folder(fingerprint)
+        target = folder / self._name(key, data)
+        with self.lock:
+            try:
+                cache.atomic_write_bytes(target, data, durable=True)
+                cache.remove_leftovers(folder)
+            except OSError:
+                cache.remove_file(target.with_name(f"{target.name}.{os.getpid()}.part"))
+            self._trim()
+
+    def _trim(self):
+        files = []
+        for path in self.root.glob("*/gemini-pieces/*.mp4"):
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            files.append((info.st_mtime, info.st_size, path))
+        total = sum(size for _used, size, _path in files)
+        for _used, size, path in sorted(files, key=lambda item: item[0]):
+            if total <= self.limit:
+                return
+            if path.name.split(".")[0] in self.in_use:
+                continue
+            try:
+                path.unlink()       # Windows refuses while another search reads it
+                total -= size
+            except OSError:
+                continue
 
 
 # -- questions -------------------------------------------------------------------
@@ -535,7 +781,7 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
     started = clock()
     token = token or JobToken()
     search_id = request.get("searchId") if isinstance(request, dict) else None
-    counts = {"scored": 0, "matches": 0, "pieces": 0, "replayed": 0, "failed": 0, "unanswered": 0}
+    counts = {"scored": 0, "matches": 0, "pieces": 0, "replayed": 0, "failed": 0, "unanswered": 0, "reused": 0}
     counts_lock = threading.Lock()
     stop = {"error": None}
     work = None
@@ -591,16 +837,19 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                 tool = find_tool("ffmpeg")
             return tool
 
+        def still_path(episode, scene):
+            return (scans_root / episode.fingerprint / "gemini-stills"
+                    / f"{cache.clip_key(scene['start'], scene['end'])}.jpg")
+
         def still_for(episode, scene):
-            """The scene's still (made once, kept with the episode's saved scan)."""
-            folder = scans_root / episode.fingerprint / "gemini-stills"
-            out = folder / f"{cache.clip_key(scene['start'], scene['end'])}.jpg"
+            """The scene's still (made once, kept with the episode's saved
+            scan, whatever the search). Normally it was made with the piece."""
+            out = still_path(episode, scene)
             if cache.is_complete_jpeg(out):
                 return str(out)
-            folder.mkdir(parents=True, exist_ok=True)
+            out.parent.mkdir(parents=True, exist_ok=True)
             temp = out.with_name(f"{out.stem}.{os.getpid()}.{threading.get_ident()}.part.jpg")
-            middle = (scene["start"] + scene["end"]) / 2
-            problem = run_tool(still_command(find_ffmpeg(), episode.path, middle, temp), token, timeout=120)
+            problem = run_tool(still_command(find_ffmpeg(), episode.path, still_time(scene), temp), token, timeout=120)
             if problem or not cache.is_complete_jpeg(temp):
                 cache.remove_file(temp)
                 return ""
@@ -681,7 +930,7 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
 
         # 2. The rest: build, ask, save, show. Building runs a few pieces ahead
         # of the answers; the token window sets the pace.
-        client = None
+        client = builder = None
         if todo:
             if not key:
                 raise gemini_api.DecisionError("no-key", gemini_api.MESSAGES["no-key"])
@@ -713,8 +962,35 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
             window = gemini_api.TokenWindow(gemini_api.TOKEN_BUDGET[tier], root / "minute-window.json", clock=wall)
             client = gemini_api.DecisionClient(key, window, cancelled=halted, post=post, sleep=sleep,
                                                clock=clock, on_wait=on_wait)
-            builders = threading.Semaphore(1)   # one piece at a time: ffmpeg spreads it over the job's threads itself
+            # One piece at a time: in software ffmpeg spreads it over the job's
+            # threads itself, and the card never gets more than one read.
+            builders = threading.Lock()
+            builder = PieceBuilder(find_ffmpeg(), token, halted, lambda message: emit({"type": "log", "message": message}),
+                                   crf)
+            pieces_kept = PieceStore(scans_root)
             senders = 6 if tier == "paid" else 4
+
+            def piece_video(episode, piece, folder, kept_key):
+                """The piece's video: kept from an earlier search, or built now
+                (with the pictures its scenes do not have yet) and kept."""
+                video = pieces_kept.load(episode.fingerprint, kept_key)
+                if video is not None:
+                    with counts_lock:
+                        counts["reused"] += 1
+                    return video
+                with builders:
+                    if halted():
+                        raise Stopped()
+                    wanted = [scene for scene in piece if not cache.is_complete_jpeg(still_path(episode, scene))]
+                    video, pictures = builder.build(episode.path, piece, folder, wanted)
+                pieces_kept.save(episode.fingerprint, kept_key, video)
+                for scene in wanted:
+                    if scene["index"] in pictures:
+                        try:
+                            cache.atomic_write_bytes(still_path(episode, scene), pictures[scene["index"]])
+                        except OSError:
+                            break   # still_for tries again, and the scene shows without a picture if it can't
+                return video
 
             def one_piece(task):
                 try:
@@ -733,17 +1009,14 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                     raise Stopped()
                 folder = work / f"{episode.fingerprint[:12]}-{index:03d}"
                 folder.mkdir(parents=True, exist_ok=True)
+                kept_key = pieces_kept.key(piece, crf)
+                pieces_kept.in_use.add(kept_key)    # never removed for space while it is read or sent
                 try:
-                    with builders:
-                        if stop["error"] is not None:
-                            raise Stopped()
-                        (folder / "clips.ass").write_text(captions(piece), encoding="utf-8")
-                        problem = run_tool(piece_command(find_ffmpeg(), episode.path, piece, "clips.ass", "piece.mp4", crf),
-                                           token, cwd=str(folder), halted=halted)
-                    if problem:
-                        emit({"type": "log", "message": f"Piece {index + 1} of {episode.path}: {problem[-600:]}"})
-                        raise gemini_api.DecisionError("refused", "This part of the episode could not be read.")
-                    video = (folder / "piece.mp4").read_bytes()
+                    try:
+                        video = piece_video(episode, piece, folder, kept_key)
+                    except ValueError as problem:
+                        emit({"type": "log", "message": f"Piece {index + 1} of {episode.path}: {str(problem)[-600:]}"})
+                        raise gemini_api.DecisionError("refused", "This part of the episode could not be read.") from None
                     if stop["error"] is not None:
                         raise Stopped()
                     length = piece[-1]["sourceEnd"] - piece[0]["sourceStart"]
@@ -765,6 +1038,7 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                         by_question[asked_key] = {**(saved.get(asked_key) or {}), **scenes}
                         store.save(episode.fingerprint, saved_key, asked_key, by_question[asked_key], share)
                 finally:
+                    pieces_kept.in_use.discard(kept_key)
                     shutil.rmtree(folder, ignore_errors=True)
                 report(episode, index, by_question, False)
 
@@ -812,6 +1086,8 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
               "pieces": total_pieces, "replayedPieces": counts["replayed"],
               "failedPieces": counts["failed"], "unanswered": counts["unanswered"],
               "requests": client.requests if client else 0, "tokens": client.tokens if client else 0,
+              "builtPieces": builder.built if builder else 0, "gpuPieces": builder.on_gpu if builder else 0,
+              "reusedPieces": counts["reused"],
               "elapsedSeconds": elapsed()})
         return 0
     except gemini_api.Cancelled:

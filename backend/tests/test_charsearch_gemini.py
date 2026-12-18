@@ -97,21 +97,71 @@ class FakePost:
 
 @pytest.fixture
 def fake_tools(monkeypatch):
-    """ffmpeg stand-in: a piece is a few bytes, a still is a tiny whole JPEG."""
+    """ffmpeg stand-in on a PC with no NVIDIA card: a piece is a few bytes, a
+    still is a tiny whole JPEG. The list holds the pieces built."""
     built = []
 
     def run_tool(command, token, cwd=None, timeout=900.0, halted=None):
         if token.cancelled():
             raise gemini_api.Cancelled()
+        if "-hwaccel" in command:
+            return "no CUDA-capable device is detected"
         if "-frames:v" in command:
             Path(command[-1]).write_bytes(JPEG)
         else:
             built.append(command)
-            Path(cwd, command[-1]).write_bytes(b"fake mp4 " + str(len(built)).encode())
+            write_piece(command, cwd, b"fake mp4 " + str(len(built)).encode())
         return None
 
     monkeypatch.setattr(gemini_video, "run_tool", run_tool)
     return built
+
+
+def write_piece(command, cwd, data):
+    """What a finished piece command leaves behind: the mp4 and the pictures."""
+    Path(cwd, command[command.index("+faststart") + 1]).write_bytes(data)
+    wanted = next((part.count("not(gte(prev_t") for part in command if "select=" in part), 0)
+    for number in range(wanted):
+        Path(cwd, gemini_video.STILL_NAME % (number + 1)).write_bytes(JPEG)
+
+
+def fake_mp4(frames, note=b""):
+    """Bytes with a sample table that says `frames`, as PieceBuilder reads it."""
+    return b"mp4 " + note + b"stsz" + bytes(8) + frames.to_bytes(4, "big") + bytes(16)
+
+
+class FakeCard:
+    """ffmpeg stand-in on a PC with an NVIDIA card. `plan` says how the card's
+    pieces go, in order: None is a good one, a string is ffmpeg's error, an int
+    is a piece with that many frames. `cannot` names files it can't read."""
+
+    def __init__(self, plan=(), cannot=(), probe=None):
+        self.plan, self.cannot, self.probe = list(plan), cannot, probe
+        self.probes, self.gpu, self.software, self.singles = [], [], [], []
+
+    def __call__(self, command, token, cwd=None, timeout=900.0, halted=None):
+        if halted is not None and halted():
+            raise gemini_api.Cancelled()
+        source = command[command.index("-i") + 1]
+        if command[-2] == "rawvideo":
+            self.probes.append((source, timeout))
+            if self.probe or Path(source).name in self.cannot:
+                return self.probe or "Function not implemented"
+            width, height = gemini_video.PROBE_SIZE
+            Path(cwd, command[-1]).write_bytes(bytes(width * height * 3 // 2 * gemini_video.PROBE_FRAMES))
+        elif "-hwaccel" in command:
+            self.gpu.append((command, timeout))
+            result = self.plan.pop(0) if self.plan else None
+            write_piece(command, cwd, fake_mp4(result if isinstance(result, int) else 20, b"card"))
+            return result if isinstance(result, str) else None
+        elif "-frames:v" in command:
+            self.singles.append(command)
+            Path(command[-1]).write_bytes(JPEG)
+        else:
+            assert not list(Path(cwd).glob("still-*.jpg"))      # nothing left from a failed card read
+            self.software.append(command)
+            write_piece(command, cwd, fake_mp4(20, b"software"))
+        return None
 
 
 @pytest.fixture
@@ -531,8 +581,9 @@ def test_adding_a_question_asks_only_the_new_one(tmp_path, episode, fake_tools):
     post = FakePost(score_for=per_question)
     code, lines = run(mixed_request(tmp_path, episode, questions), post)
     assert code == 0
-    # Still one request per piece, carrying only the typed question and no reference picture.
-    assert len(post.calls) == 6 and len(fake_tools) == built + 6
+    # Still one request per piece, carrying only the typed question and no reference picture;
+    # the pieces themselves are the ones kept from the first search.
+    assert len(post.calls) == 6 and len(fake_tools) == built == 6
     assert all(qid.startswith("t0_") for call in post.calls for qid in call["questions"])
     assert all(part["type"] != "image" for call in post.calls for part in call["body"]["input"])
     clips = of_type(lines, "clip")
@@ -549,7 +600,7 @@ def test_adding_a_question_asks_only_the_new_one(tmp_path, episode, fake_tools):
     # Asked again: nothing new, so no piece is built or sent.
     again = FakePost()
     code, lines = run(mixed_request(tmp_path, episode, questions), again)
-    assert code == 0 and again.calls == [] and len(fake_tools) == built + 6
+    assert code == 0 and again.calls == [] and len(fake_tools) == 6
     assert of_type(lines, "done")[0]["replayedPieces"] == 6
     # The same typed question in another search is already answered too.
     words_only = FakePost()
@@ -794,6 +845,261 @@ def test_saved_answers_keep_their_keys(tmp_path):
     assert gemini_video.piece_key("f" * 64, windows, settings) == "9cde13eb4e7556d4fa7e1de401ec9b0f"
     assert gemini_video.question_key("text", {"text": "rain"}, False) == "5060ccf1725acea6e9e9bdc2"
     assert gemini_video.question_key("character", {"pictures": ["a" * 64]}, True) == "61f48b414694014cb4ecee8b"
+
+
+# -- reading with the graphics card, software when it can't ----------------------
+
+def two_scenes():
+    return scene_windows([{"index": 0, "start": 100.0, "end": 105.0}, {"index": 1, "start": 105.0, "end": 112.0}], 23.976)
+
+
+def test_both_reads_draw_the_caption_before_the_one_frame_per_second():
+    piece = two_scenes()
+    software = gemini_video.piece_command("ffmpeg", "ep.mkv", piece, "clips.ass", "p.mp4")
+    card = gemini_video.piece_command("ffmpeg", "ep.mkv", piece, "clips.ass", "p.mp4", gpu=True)
+    for command in (software, card):
+        before, after = command[:command.index("-i")], command[command.index("-i"):]
+        assert before[before.index("-ss") + 1] == "100.0000" and after[after.index("-t") + 1] == "12.0000"
+        # Reading ends just after the piece, never at the end of the episode.
+        assert before[before.index("-t") + 1] == "14.0000"
+        chain = command[command.index("-vf") + 1]
+        assert chain.endswith("subtitles=clips.ass,fps=1")
+        assert command[command.index("-c:v") + 1] == "libx264"      # never the card's encoder
+    assert "-hwaccel" not in software and "cuda" not in " ".join(software)
+    at = card.index("-hwaccel")
+    assert at < card.index("-i") and card[at:at + 4] == ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    # Scaled on the card, then copied back.
+    chain = card[card.index("-vf") + 1]
+    assert chain.index("scale_cuda=w='trunc(min(854,") < chain.index("hwdownload") < chain.index("pad=")
+
+
+def test_pictures_of_the_wanted_scenes_come_with_the_piece():
+    piece = two_scenes()
+    for gpu in (False, True):
+        command = gemini_video.piece_command("ffmpeg", "ep.mkv", piece, "clips.ass", "p.mp4", gpu=gpu, stills=piece[1:])
+        graph = command[command.index("-filter_complex") + 1]
+        middle = (piece[1]["start"] + piece[1]["end"]) / 2 - 100.0
+        assert graph.count("select=") == 1 and f"gte(t,{middle:.4f})" in graph
+        assert "subtitles=clips.ass,fps=1[piece]" in graph
+        assert command[-1] == gemini_video.STILL_NAME and "p.mp4" in command
+
+
+def test_the_card_reads_every_piece_when_it_can(tmp_path, episode, reference, monkeypatch):
+    card = FakeCard()
+    monkeypatch.setattr(gemini_video, "run_tool", card)
+    code, lines = run(request_for(tmp_path, episode, reference), FakePost())
+    assert code == 0
+    # One short real read of the file, then one read per piece, and no picture made on its own.
+    assert len(card.probes) == 1 and len(card.gpu) == 6 and card.software == [] and card.singles == []
+    assert card.probes[0][1] <= 20 and all(timeout <= 60 for _command, timeout in card.gpu)
+    done = of_type(lines, "done")[0]
+    assert (done["builtPieces"], done["gpuPieces"], done["reusedPieces"]) == (6, 6, 0)
+    assert all(bool(clip["still"]) == (clip["score"] >= gemini_video.STILL_FLOOR) for clip in of_type(lines, "clip"))
+
+
+def test_a_pc_without_the_card_reads_everything_in_software(tmp_path, episode, reference, monkeypatch):
+    card = FakeCard(probe="no CUDA-capable device is detected")
+    monkeypatch.setattr(gemini_video, "run_tool", card)
+    code, lines = run(request_for(tmp_path, episode, reference), FakePost())
+    assert code == 0 and len(card.probes) == 1 and card.gpu == [] and len(card.software) == 6
+    assert len(of_type(lines, "clip")) == 30 and of_type(lines, "piece-error") == []
+
+
+def test_a_file_the_card_cannot_read_does_not_hold_back_the_others(tmp_path, episode, reference, monkeypatch):
+    other = tmp_path / "hi10p.mkv"
+    other.write_bytes(b"another episode " * 99)
+    request = request_for(tmp_path, episode, reference)
+    request["episodes"].insert(0, {**request["episodes"][0], "episodeId": "ep-0", "episode": str(other)})
+    card = FakeCard(cannot=("hi10p.mkv",))
+    monkeypatch.setattr(gemini_video, "run_tool", card)
+    code, _lines = run(request, FakePost())
+    assert code == 0 and len(card.probes) == 2 and len(card.software) == 6 and len(card.gpu) == 6
+
+
+@pytest.mark.parametrize("trouble", ["CUDA_ERROR_UNKNOWN: unknown error", gemini_video.STALLED, 3],
+                         ids=["error", "hang", "frames missing"])
+def test_a_piece_the_card_fails_on_is_read_in_software_once(tmp_path, episode, reference, monkeypatch, trouble):
+    card = FakeCard(plan=[None, trouble])
+    monkeypatch.setattr(gemini_video, "run_tool", card)
+    post = FakePost()
+    code, lines = run(request_for(tmp_path, episode, reference), post)
+    assert code == 0 and of_type(lines, "piece-error") == []
+    # The second piece is read again in software, and so is the rest of that episode.
+    assert len(card.gpu) == 2 and len(card.software) == 5
+    again = card.gpu[1][0]
+    assert again[again.index("-ss") + 1] == card.software[0][card.software[0].index("-ss") + 1]
+    # No piece lost or asked twice, and the failed file is never what is sent or kept.
+    assert len(post.calls) == 6
+    assert sorted(clip["sceneIndex"] for clip in of_type(lines, "clip")) == list(range(30))
+    kept = [path.read_bytes() for path in (tmp_path / "scans").rglob("*.mp4")]
+    assert len(kept) == 6 and sum(b"card" in data for data in kept) == 1
+
+
+def test_a_hang_or_two_failures_leave_the_card_alone_for_good(tmp_path):
+    piece = two_scenes()
+
+    def builder_after(card):
+        made = gemini_video.PieceBuilder("ffmpeg", gemini_video.JobToken())
+        for number in range(4):
+            folder = tmp_path / f"{id(card)}-{number}"
+            folder.mkdir()
+            made.build(f"episode-{number}.mkv", piece, folder)
+        return made
+
+    for plan, reads in (([gemini_video.STALLED], 1), (["error", "error"], 2), (["error", None, None, None], 4)):
+        card = FakeCard(plan=plan)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(gemini_video, "run_tool", card)
+            assert builder_after(card).built == 4
+        assert len(card.gpu) == reads
+
+
+def test_stopping_the_search_is_not_taken_for_a_card_failure(tmp_path, monkeypatch):
+    stop = threading.Event()
+    card = FakeCard()
+
+    def run_tool(command, *args, **kwargs):
+        if "-hwaccel" in command and command[-2] != "rawvideo":
+            stop.set()
+            raise gemini_api.Cancelled()
+        return card(command, *args, **kwargs)
+
+    monkeypatch.setattr(gemini_video, "run_tool", run_tool)
+    builder = gemini_video.PieceBuilder("ffmpeg", gemini_video.JobToken(), halted=stop.is_set)
+    with pytest.raises(gemini_api.Cancelled):
+        builder.build("episode.mkv", two_scenes(), tmp_path)
+    assert card.software == [] and not builder.gpu_off
+
+
+def test_a_tool_that_hangs_is_stopped_at_its_time_limit():
+    started = time.monotonic()
+    problem = gemini_video.run_tool([sys.executable, "-I", "-c", "import time; time.sleep(30)"], gemini_video.JobToken(),
+                                    timeout=0.3)
+    assert problem == gemini_video.STALLED and time.monotonic() - started < 5
+
+
+# -- pieces kept for the next search ---------------------------------------------
+
+def kept_pieces(tmp_path):
+    return sorted((tmp_path / "scans").glob("*/gemini-pieces/*.mp4"))
+
+
+def test_a_second_search_with_other_questions_builds_no_piece(tmp_path, episode, reference, fake_tools):
+    first = FakePost()
+    run(request_for(tmp_path, episode, reference), first)
+    assert len(fake_tools) == 6 and len(kept_pieces(tmp_path)) == 6
+    second = FakePost()
+    code, lines = run(request_for(tmp_path, episode, kind="text"), second)
+    assert code == 0 and len(second.calls) == 6 and len(fake_tools) == 6
+    done = of_type(lines, "done")[0]
+    assert done["builtPieces"] == 0 and done["reusedPieces"] == 6
+
+    def videos(post):
+        return sorted(part["data"] for call in post.calls for part in call["body"]["input"] if part["type"] == "video")
+
+    assert videos(second) == videos(first)
+
+
+def test_other_scenes_or_quality_build_new_pieces(tmp_path, episode, reference, fake_tools):
+    request = request_for(tmp_path, episode, reference)
+    run(request, FakePost())
+    run({**request, "crf": 30}, FakePost())
+    assert len(fake_tools) == 12
+    moved = scene_list(30)
+    moved[2]["end"] = moved[3]["start"] = 12.5      # inside the first piece only
+    code, lines = run({**request, "episodes": [{**request["episodes"][0], "scenes": moved}]}, FakePost())
+    done = of_type(lines, "done")[0]
+    assert code == 0 and done["builtPieces"] == 1 and len(fake_tools) == 13
+
+
+def test_the_kept_pieces_key_follows_everything_that_shapes_the_video(monkeypatch):
+    piece = two_scenes()
+    key = gemini_video.PieceStore.key(piece, 34)
+    assert key == gemini_video.PieceStore.key(two_scenes(), 34)
+    others = {gemini_video.PieceStore.key(piece, 30), gemini_video.PieceStore.key(piece[:1], 34),
+              gemini_video.PieceStore.key([piece[0], {**piece[1], "index": 7}], 34)}
+    monkeypatch.setattr(gemini_video, "ASS_HEAD", gemini_video.ASS_HEAD.replace("Arial,78", "Arial,60"))
+    others.add(gemini_video.PieceStore.key(piece, 34))
+    monkeypatch.setattr(gemini_video, "PIECE_FPS", 2)
+    others.add(gemini_video.PieceStore.key(piece, 34))
+    assert len(others) == 5 and key not in others
+
+
+def test_an_interrupted_or_damaged_piece_is_never_used(tmp_path, episode, reference, fake_tools, monkeypatch):
+    request = request_for(tmp_path, episode, reference)
+    # Cancelled while the first piece is being built: nothing is kept.
+    token = gemini_video.JobToken()
+    real = gemini_video.run_tool
+
+    def half_built(command, *args, **kwargs):
+        if "+faststart" in command and "-hwaccel" not in command:
+            Path(kwargs["cwd"], "piece.mp4").write_bytes(b"half a pie")
+            token.cancel()
+            raise gemini_api.Cancelled()
+        return real(command, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gemini_video, "run_tool", half_built)
+        code, _lines = run(request, FakePost(), token=token)
+    assert code == 2 and kept_pieces(tmp_path) == []
+    # The disk fills up while a piece is kept: the search goes on without keeping it.
+    with monkeypatch.context() as patch:
+        def full(source, target, _replace=os.replace):
+            if "gemini-pieces" in str(target):
+                raise OSError(28, "No space left on device")
+            return _replace(source, target)
+
+        patch.setattr(os, "replace", full)
+        code, _lines = run(request, FakePost())
+    assert code == 0 and kept_pieces(tmp_path) == []
+    assert not list((tmp_path / "scans").rglob("*.part"))
+    # Cut short, or other bytes: built again quietly, the bad files gone.
+    run(request_for(tmp_path, episode, kind="text"), FakePost())
+    built = len(fake_tools)
+    files = kept_pieces(tmp_path)
+    files[0].write_bytes(files[0].read_bytes()[:5])
+    files[1].write_bytes(b"x" * files[1].stat().st_size)
+    files[2].unlink()
+    code, lines = run(request_for(tmp_path, episode, questions=[{"kind": "text", "text": "rain"}]), FakePost())
+    assert code == 0 and len(fake_tools) == built + 3 and of_type(lines, "piece-error") == []
+    assert of_type(lines, "done")[0]["reusedPieces"] == 3
+    assert len(kept_pieces(tmp_path)) == 6 and b"x" * 5 not in b"".join(p.read_bytes() for p in kept_pieces(tmp_path))
+
+
+def test_the_least_recently_used_pieces_go_first(tmp_path):
+    store = gemini_video.PieceStore(tmp_path, limit=3500)
+    for number, fingerprint in enumerate(("aa", "aa", "bb")):
+        store.save(fingerprint, f"key{number}", bytes([number]) * 1000)
+        path = next(store.folder(fingerprint).glob(f"key{number}.*"))
+        os.utime(path, (1000 + number, 1000 + number))
+    assert store.load("aa", "key0") == b"\x00" * 1000       # used now, so key1 is the oldest
+    store.in_use.add("key1")                                # but key1 is being sent
+    store.save("cc", "key3", b"\x03" * 1000)
+    assert store.load("bb", "key2") is None
+    assert [store.load(f, k) is not None for f, k in (("aa", "key0"), ("aa", "key1"), ("cc", "key3"))] == [True] * 3
+
+
+def test_pieces_are_kept_inside_the_episodes_saved_scan(tmp_path):
+    """Where Clear cache (the whole folder) and the offer after removing an
+    episode (its fingerprint's folder) already delete."""
+    store = gemini_video.PieceStore(tmp_path)
+    store.save("ab12", "key", b"data")
+    (path,) = (tmp_path / "ab12" / "gemini-pieces").iterdir()
+    assert path.name.startswith("key.") and path.suffix == ".mp4"
+
+
+def test_pictures_are_made_once_for_every_search(tmp_path, episode, reference, monkeypatch):
+    card = FakeCard()
+    monkeypatch.setattr(gemini_video, "run_tool", card)
+    run(request_for(tmp_path, episode, reference), FakePost())
+    # Other questions match other scenes: their pictures came with the pieces.
+    code, lines = run(request_for(tmp_path, episode, kind="text"), FakePost(score_for=lambda _qid: 0.9))
+    assert code == 0 and card.singles == [] and all(clip["still"] for clip in of_type(lines, "clip"))
+    # Pictures lost while the pieces stayed: made one by one, as before.
+    for path in (tmp_path / "scans").glob("*/gemini-stills/*.jpg"):
+        path.unlink()
+    code, lines = run(request_for(tmp_path, episode, kind="text"), FakePost())
+    assert code == 0 and len(card.singles) == 30 and all(clip["still"] for clip in of_type(lines, "clip"))
 
 
 # -- one real piece --------------------------------------------------------------
