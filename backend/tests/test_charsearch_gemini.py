@@ -303,6 +303,10 @@ def test_question_limits_and_the_same_question_twice(tmp_path):
     twice = gemini_video.prepare_questions([{"kind": "text", "text": "rain"}, {"kind": "text", "text": "rain"}], False)
     assert twice[0]["key"] == twice[1]["key"]
     assert len(gemini_video.ask_plan(twice)) == 1
+    # Asked once, but each copy keeps its own slot, so the page's filters stay in step.
+    piece = scene_windows(scene_list(2), 24.0)
+    results = gemini_video.scene_results(piece, twice, {twice[0]["key"]: {"1": 0.7, "2": 0.1}})
+    assert [scores for _scene, scores in results] == [[0.7, 0.7], [0.1, 0.1]]
 
 
 def test_question_keys_follow_the_content_not_the_order(tmp_path):
@@ -535,6 +539,11 @@ def test_adding_a_question_asks_only_the_new_one(tmp_path, episode, fake_tools):
     assert len(early) == 30 and all(clip["characters"][1]["score"] is None for clip in early)
     final = {clip["sceneIndex"]: clip for clip in clips if not clip["cached"]}
     assert len(final) == 30 and all(clip["characters"][1]["score"] is not None for clip in final.values())
+    # A scene only the new question matched had no still (0.04 is under the floor); now it has one.
+    floor = gemini_video.STILL_FLOOR
+    only_new = [clip for clip in final.values() if clip["characters"][0]["score"] < floor <= clip["characters"][1]["score"]]
+    assert only_new and all(clip["still"] for clip in only_new)
+    assert not any(clip["still"] for clip in early if clip["characters"][0]["score"] < floor)
     # Asked again: nothing new, so no piece is built or sent.
     again = FakePost()
     code, lines = run(mixed_request(tmp_path, episode, questions), again)
