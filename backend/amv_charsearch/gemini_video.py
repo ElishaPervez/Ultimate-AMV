@@ -322,9 +322,10 @@ def child_env():
             if name not in (gemini_api.KEY_ENV, "GEMINI_API_KEY", "GOOGLE_API_KEY")}
 
 
-def run_tool(command, token, cwd=None, timeout=900.0, halted=None):
+def run_tool(command, token, cwd=None, timeout=900.0, halted=None, strict=False):
     """Run ffmpeg below normal priority, in one of the job's slots; returns
-    stderr text on failure, None on success. Raises gemini_api.Cancelled on
+    stderr text on failure, None on success. strict: any error text is a
+    failure, even when ffmpeg reports success. Raises gemini_api.Cancelled on
     cancel, and when `halted` says the search is stopping; both are looked at
     while it waits for a slot too."""
     stopping = halted or token.cancelled
@@ -334,12 +335,12 @@ def run_tool(command, token, cwd=None, timeout=900.0, halted=None):
     try:
         if stopping():
             raise gemini_api.Cancelled()
-        return _run_tool(command, token, cwd, timeout, stopping)
+        return _run_tool(command, token, cwd, timeout, stopping, strict)
     finally:
         token.slots.release()
 
 
-def _run_tool(command, token, cwd, timeout, stopping):
+def _run_tool(command, token, cwd, timeout, stopping, strict):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | (BELOW_NORMAL_PRIORITY if os.name == "nt" else 0)
     process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.PIPE, env=child_env(), creationflags=flags)
@@ -374,7 +375,10 @@ def _run_tool(command, token, cwd, timeout, stopping):
         reader.join(2)
     if stopping():
         raise gemini_api.Cancelled()
-    return None if process.returncode == 0 else ("".join(tail).strip() or f"exit code {process.returncode}")
+    message = "".join(tail).strip()
+    if process.returncode == 0:
+        return (message or None) if strict else None
+    return message or f"exit code {process.returncode}"
 
 
 def mp4_frames(data):
@@ -405,15 +409,15 @@ class PieceBuilder:
         self.gpu_failures = 0
         self.built = self.on_gpu = 0
 
-    def _run(self, command, folder, timeout):
-        return run_tool(command, self.token, cwd=str(folder), timeout=timeout, halted=self.halted)
+    def _run(self, command, folder, timeout, strict=False):
+        return run_tool(command, self.token, cwd=str(folder), timeout=timeout, halted=self.halted, strict=strict)
 
     def gpu_reads(self, episode, at, folder):
         if self.gpu_off:
             return False
         if episode not in self.episodes:
             out = Path(folder) / "probe.raw"
-            problem = self._run(probe_command(self.ffmpeg, episode, at, out.name), folder, self.PROBE_TIMEOUT)
+            problem = self._run(probe_command(self.ffmpeg, episode, at, out.name), folder, self.PROBE_TIMEOUT, strict=True)
             width, height = PROBE_SIZE
             whole = out.is_file() and out.stat().st_size == PROBE_FRAMES * width * height * 3 // 2
             cache.remove_file(out)
@@ -429,7 +433,7 @@ class PieceBuilder:
         frames missing and still report success."""
         try:
             problem = self._run(piece_command(self.ffmpeg, episode, piece, "clips.ass", "piece-gpu.mp4", self.crf,
-                                              gpu=True, stills=stills), folder, max(45.0, length / 2))
+                                              gpu=True, stills=stills), folder, max(45.0, length / 2), strict=True)
             if problem:
                 return problem
             frames = mp4_frames((folder / "piece-gpu.mp4").read_bytes())

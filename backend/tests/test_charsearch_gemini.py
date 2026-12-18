@@ -101,7 +101,7 @@ def fake_tools(monkeypatch):
     still is a tiny whole JPEG. The list holds the pieces built."""
     built = []
 
-    def run_tool(command, token, cwd=None, timeout=900.0, halted=None):
+    def run_tool(command, token, cwd=None, timeout=900.0, halted=None, strict=False):
         if token.cancelled():
             raise gemini_api.Cancelled()
         if "-hwaccel" in command:
@@ -141,9 +141,10 @@ class FakeCard:
         self.plan, self.cannot, self.probe = list(plan), cannot, probe
         self.probes, self.gpu, self.software, self.singles = [], [], [], []
 
-    def __call__(self, command, token, cwd=None, timeout=900.0, halted=None):
+    def __call__(self, command, token, cwd=None, timeout=900.0, halted=None, strict=False):
         if halted is not None and halted():
             raise gemini_api.Cancelled()
+        assert strict == ("-hwaccel" in command)      # error text alone fails a card read, never a software one
         source = command[command.index("-i") + 1]
         if command[-2] == "rawvideo":
             self.probes.append((source, timeout))
@@ -971,6 +972,14 @@ def test_stopping_the_search_is_not_taken_for_a_card_failure(tmp_path, monkeypat
     with pytest.raises(gemini_api.Cancelled):
         builder.build("episode.mkv", two_scenes(), tmp_path)
     assert card.software == [] and not builder.gpu_off
+
+
+def test_error_text_with_a_success_code_fails_only_a_strict_run():
+    """What ffmpeg does when the card loses frames midway: it complains and exits 0."""
+    command = [sys.executable, "-I", "-c", "import sys; sys.stderr.write('Could not find ref')"]
+    assert gemini_video.run_tool(command, gemini_video.JobToken()) is None
+    assert gemini_video.run_tool(command, gemini_video.JobToken(), strict=True) == "Could not find ref"
+    assert gemini_video.run_tool([sys.executable, "-I", "-c", ""], gemini_video.JobToken(), strict=True) is None
 
 
 def test_a_tool_that_hangs_is_stopped_at_its_time_limit():
