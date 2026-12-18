@@ -8,6 +8,7 @@ import type {
   CharCharacter,
   CharClipLine,
   CharLineEvent,
+  CharRoute,
   CharSearchSnapshot,
 } from "../../types/charsearch";
 import {
@@ -36,14 +37,19 @@ async function readClipMode(): Promise<"cpu" | "gpu" | undefined> {
  * saved searches (state events), and every scored scene of every search
  * (line events), kept per search so switching back to a search shows its
  * scenes at once while its saved scores are replayed.
+ *
+ * `route`: the page's route. It goes out with every call that can start the
+ * queue, so the queue never begins work the route does not need.
  */
-export function useCharSearchState() {
+export function useCharSearchState(route: CharRoute) {
   const [snapshot, setSnapshot] = React.useState<CharSearchSnapshot | null>(null);
   const [shownSearchId, setShownSearchId] = React.useState<string | null>(null);
   const [results, setResults] = React.useState<Map<string, SceneResult>>(() => new Map());
   const [run, setRun] = React.useState<SearchRun | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
+  const routeRef = React.useRef(route);
+  routeRef.current = route;
   const shownRef = React.useRef<string | null>(null);
   const resultsBySearch = React.useRef(new Map<string, Map<string, SceneResult>>());
   const runsBySearch = React.useRef(new Map<string, SearchRun>());
@@ -106,7 +112,7 @@ export function useCharSearchState() {
     const load = async () => {
       const clipMode = await readClipMode();
       try {
-        const state = await invoke<CharSearchSnapshot>("charsearch_state", { clipMode });
+        const state = await invoke<CharSearchSnapshot>("charsearch_state", { clipMode, route: routeRef.current });
         if (!disposed) {
           setSnapshot(state);
           // The saved list was damaged (a power cut) and restored, or lost.
@@ -152,8 +158,11 @@ export function useCharSearchState() {
   const actions = React.useMemo(() => ({
     addEpisodes: async (paths: string[]) => {
       if (paths.length === 0) return;
-      await call("charsearch_add_episodes", { paths, clipMode: await readClipMode() });
+      const clipMode = await readClipMode();
+      await call("charsearch_add_episodes", { paths, clipMode, route: routeRef.current });
     },
+    /** The route switch: the queue does only what that route needs. */
+    setRoute: (route: CharRoute) => call("charsearch_set_route", { route }),
     removeEpisode: (episodeId: string) => call("charsearch_remove_episode", { episodeId }),
     /** The removed episode's saved scan: delete it, or keep it (no rescan if added back). */
     deleteScan: (fingerprint: string) => call("charsearch_delete_scan", { fingerprint }),

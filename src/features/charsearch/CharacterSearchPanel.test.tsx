@@ -105,7 +105,9 @@ describe("CharacterSearchPanel", () => {
     expect(screen.getByText(/Scanning 37%/)).toBeInTheDocument();
     expect(screen.getByText("Not scanned")).toBeInTheDocument();
     expect(within(sideColumn()).getByText(/Scanning in E10 \(episode 2 of 3\), 37%, on processor/)).toBeInTheDocument();
-    expect(state).toHaveBeenCalledWith({ clipMode: "cpu" });
+    // A first-time user opens on On this PC, and the queue is told so.
+    expect(state).toHaveBeenCalledWith({ clipMode: "cpu", route: "local" });
+    expect(screen.getByRole("radio", { name: "On this PC" })).toHaveAttribute("aria-checked", "true");
   });
 
   it("has no header band, and no status row while the queue has nothing to say", async () => {
@@ -871,6 +873,79 @@ describe("CharacterSearchPanel, Gemini route", () => {
   afterEach(() => {
     window.localStorage.removeItem("charsearch.geminiCharacterStrictness");
     window.localStorage.removeItem("charsearch.geminiWordsStrictness");
+    window.localStorage.removeItem("charsearch.route");
+  });
+
+  beforeEach(() => {
+    mockInvoke("charsearch_set_route", () => snapshot({ gemini: GEMINI }));
+  });
+
+  it("shows episodes with only their scenes as ready for Gemini, and as not scanned on this PC", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "gpu" }));
+    const base = snapshot().episodes;
+    const episodes = [
+      { ...base[0], scenesFound: 377, facesDone: false, facesError: "Face check failed: offline" },
+      { ...base[1], status: "waiting" as const, percent: null, scenesFound: 407 },
+      { ...base[2], status: "detecting" as const, step: "scenes", percent: 30, scenesFound: null },
+    ];
+    const state = snapshot({ gemini: GEMINI, episodes });
+    mockInvoke("charsearch_state", () => state);
+    const setRoute = vi.fn(() => state);
+    mockInvoke("charsearch_set_route", setRoute);
+    render(<CharacterSearchPanel active />);
+    expect(await screen.findByText("Not scanned")).toBeInTheDocument();
+    expect(screen.getByText("Face check failed: offline")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Gemini (your key)" }));
+    expect(setRoute).toHaveBeenCalledWith({ route: "gemini" });
+    expect(await screen.findByText("407 scenes, ready for Gemini")).toBeInTheDocument();
+    expect(screen.getByText("377 scenes, ready for Gemini")).toBeInTheDocument();
+    expect(screen.queryByText("Face check failed: offline")).toBeNull();
+    expect(screen.getByRole("tab", { name: "Episodes 2/3" })).toBeInTheDocument();
+    expect(within(sideColumn()).getByText("Finding scenes in E11 (episode 3 of 3), 30%")).toBeInTheDocument();
+
+    // Every episode has its scenes: the queue has nothing left to say.
+    act(() => dispatchTauriEvent("charsearch-state", snapshot({
+      gemini: GEMINI, scanningEpisodeId: null, episodes: [episodes[0], episodes[1]],
+    })));
+    expect(document.querySelector(".charsearch-scan-status")).toBeNull();
+
+    fireEvent.click(screen.getByRole("radio", { name: "On this PC" }));
+    await waitFor(() => expect(setRoute).toHaveBeenLastCalledWith({ route: "local" }));
+    expect(screen.queryByText("407 scenes, ready for Gemini")).toBeNull();
+  });
+
+  it("remembers the picked route and tells the queue before anything is scanned", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "gpu" }));
+    const state = vi.fn(() => snapshot({ gemini: GEMINI }));
+    mockInvoke("charsearch_state", state);
+    const add = vi.fn(() => snapshot({ gemini: GEMINI }));
+    mockInvoke("charsearch_add_episodes", add);
+    const first = render(<CharacterSearchPanel active />);
+    await screen.findByText("Show - 09.mkv", { exact: false });
+    fireEvent.click(screen.getByRole("radio", { name: "Gemini (your key)" }));
+    first.unmount();
+
+    render(<CharacterSearchPanel active />);
+    expect(await screen.findByRole("radio", { name: "Gemini (your key)" })).toHaveAttribute("aria-checked", "true");
+    await waitFor(() => expect(state).toHaveBeenLastCalledWith({ clipMode: "gpu", route: "gemini" }));
+    mockDialogOpen.mockResolvedValueOnce(["C:\\anime\\Show - 12.mkv"]);
+    fireEvent.click(screen.getByRole("button", { name: "Add episodes" }));
+    await waitFor(() => expect(add).toHaveBeenCalledWith({
+      paths: ["C:\\anime\\Show - 12.mkv"], clipMode: "gpu", route: "gemini",
+    }));
+  });
+
+  it("opens a saved On this PC search on its own route without changing the remembered one", async () => {
+    window.localStorage.setItem("charsearch.route", "gemini");
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "gpu" }));
+    const state = snapshot({ gemini: GEMINI, searches: [SEARCH] });
+    mockInvoke("charsearch_state", () => state);
+    mockInvoke("charsearch_open_search", () => ({ ...state, activeSearchId: "s1" }));
+    render(<CharacterSearchPanel active />);
+    fireEvent.click(await screen.findByText("Kaguya 2"));
+    await waitFor(() => expect(screen.getByRole("radio", { name: "On this PC" })).toHaveAttribute("aria-checked", "true"));
+    expect(window.localStorage.getItem("charsearch.route")).toBe("gemini");
   });
 
   it("asks a character and typed words in one search, then filters the answers per question", async () => {

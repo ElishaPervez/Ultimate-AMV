@@ -29,6 +29,12 @@
 //!   (`charsearch_cli.py gemini`, backend amv_charsearch/gemini_video.py). A
 //!   Gemini search uses the scan queue's scene lists only: the scan job never
 //!   scores it, and it runs in the same search slot as an On this PC search.
+//! - The queue follows the route chosen on the page (State::gemini_route).
+//!   With Gemini chosen an episode needs its scenes and nothing else: no
+//!   character scan, no face check. "Scenes only" is never saved as a state:
+//!   such an episode is simply not `ready`, its scene list is in Scene
+//!   Splitter's saved lists, and State::scenes remembers it was seen there.
+//!   Back on On this PC the queue scans it from that saved list.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -78,7 +84,8 @@ struct Episode {
     path: String,
     added_at: u64,
     ready: bool,
-    /// Scene Splitter mode ("cpu" / "gpu") whose saved scene list the scan used.
+    /// Scene Splitter mode ("cpu" / "gpu") whose saved scene list the scan
+    /// used, or, for an episode not scanned yet, the one found for it.
     scene_mode: Option<String>,
     scene_count: Option<u64>,
     scan_seconds: Option<f64>,
@@ -440,6 +447,15 @@ struct State {
     /// More episodes got their scenes while the Gemini run was going: run
     /// again when it ends (saved answers are not sent again).
     gemini_pending: bool,
+    /// The page's route is Gemini (your key): the queue only finds scenes.
+    /// The page sends its route before anything is queued and on every change.
+    gemini_route: bool,
+    /// Episodes whose saved scene list was seen this session, with its scene
+    /// count. Not saved: worked out again from the saved lists.
+    scenes: HashMap<String, u64>,
+    /// The episode being worked on is past finding its scenes (character scan
+    /// or face check): work the Gemini route does not need.
+    local_steps: bool,
 }
 
 /// A removed episode's saved scan, which the page offers to delete (about
@@ -744,6 +760,10 @@ fn upgrade_episode_paths(library: &mut Library, full: impl Fn(&str) -> String) -
     changed
 }
 
+fn scenes_found(state: &State, episode: &Episode) -> Option<u64> {
+    if episode.ready { episode.scene_count } else { state.scenes.get(&episode.id).copied() }
+}
+
 fn snapshot(state: &State) -> Value {
     let episodes: Vec<Value> = state
         .library
@@ -758,6 +778,8 @@ fn snapshot(state: &State) -> Value {
                 "addedAt": episode.added_at,
                 "ready": episode.ready,
                 "sceneCount": episode.scene_count,
+                // How many scenes a Gemini search can use now (null: not found yet).
+                "scenesFound": scenes_found(state, episode),
                 "scanSeconds": episode.scan_seconds,
                 "scanDevice": episode.scan_device,
                 "facesDone": episode.faces_done,
@@ -993,6 +1015,20 @@ fn saved_scene_list_in(app_data: &Path, path: &str, mode: &str) -> Option<Value>
     let payload = read_scene_cache(&scene_cache_path(app_data, &key))?;
     payload.get("scenes").and_then(Value::as_array).filter(|s| !s.is_empty())?;
     Some(payload)
+}
+
+/// An episode's saved scene list and the mode it was found in: the list this
+/// episode used before comes first, so changing the engine setting between a
+/// Gemini search and a scan never finds the scenes twice. An episode not
+/// scanned yet also takes the list of the mode set now.
+fn episode_scene_list_in(app_data: &Path, episode: &Episode, clip_mode: &str) -> Option<(String, Value)> {
+    let list = |mode: &str| saved_scene_list_in(app_data, &episode.path, mode).map(|payload| (mode.to_string(), payload));
+    let used = episode.scene_mode.as_deref().unwrap_or(clip_mode);
+    let found = list(used);
+    if found.is_some() || episode.ready || used == clip_mode {
+        return found;
+    }
+    list(clip_mode)
 }
 
 /// How a detection's output ended.
@@ -1341,6 +1377,10 @@ fn scenes_for_job(payload: &Value) -> (Value, f64) {
     (Value::Array(scenes), fps)
 }
 
+fn scene_total(payload: &Value) -> u64 {
+    payload.get("scenes").and_then(Value::as_array).map(|scenes| scenes.len() as u64).unwrap_or(0)
+}
+
 // -- the scan queue -------------------------------------------------------------
 
 /// The search the scan job scores live: the active On this PC search only
@@ -1363,12 +1403,126 @@ enum Work {
     Faces(Episode),
 }
 
+/// On this PC: every episode not scanned yet. Gemini: only those whose scenes
+/// are not found yet.
 fn needs_scan(state: &State, episode: &Episode) -> bool {
-    !episode.ready && state.live.get(&episode.id).map(|l| l.stage != "error").unwrap_or(true)
+    !episode.ready
+        && !(state.gemini_route && state.scenes.contains_key(&episode.id))
+        && state.live.get(&episode.id).map(|l| l.stage != "error").unwrap_or(true)
 }
 
 fn needs_faces(state: &State, episode: &Episode) -> bool {
-    episode.ready && !episode.faces_done && !state.faces_failed.contains_key(&episode.id)
+    !state.gemini_route && episode.ready && !episode.faces_done && !state.faces_failed.contains_key(&episode.id)
+}
+
+/// An episode's saved scene list was seen: a Gemini search can use it, and a
+/// later scan starts from it. The caller saves the list.
+fn note_scenes(state: &mut State, episode_id: &str, mode: &str, count: u64) {
+    let Some(episode) = state.library.episodes.iter_mut().find(|e| e.id == episode_id) else { return };
+    if !episode.ready {
+        episode.scene_mode = Some(mode.to_string());
+    }
+    state.scenes.insert(episode_id.to_string(), count);
+}
+
+/// An episode's saved scene list is gone (or its file changed): it goes back
+/// to the queue. The caller saves the list.
+fn forget_scenes(state: &mut State, episode_id: &str) {
+    state.scenes.remove(episode_id);
+    if let Some(saved) = state.library.episodes.iter_mut().find(|e| e.id == episode_id) {
+        saved.ready = false;
+        saved.faces_done = false;
+        state.live.insert(episode_id.to_string(), Live::stage("waiting"));
+    }
+}
+
+/// The scenes of the episode being worked on are known. True when the work
+/// goes on with the local steps (character scan); false on the Gemini route,
+/// which needs nothing more. `saved`: the list can be read back later.
+fn scenes_known(state: &mut State, episode_id: &str, mode: &str, count: u64, saved: bool) -> bool {
+    if saved {
+        note_scenes(state, episode_id, mode, count);
+    }
+    state.local_steps = !state.gemini_route;
+    state.local_steps
+}
+
+/// The page's route changed. True when the work in progress must be stopped:
+/// a character scan or face check once Gemini is chosen (what it saved is
+/// kept). Finding scenes goes on either way, since both routes need them.
+fn switch_route(state: &mut State, gemini: bool) -> bool {
+    if state.gemini_route == gemini {
+        return false;
+    }
+    state.gemini_route = gemini;
+    if gemini {
+        // A failed character scan does not matter to Gemini. It is tried
+        // again when the route goes back to On this PC.
+        for episode in state.library.episodes.iter().filter(|e| !e.ready && state.scenes.contains_key(&e.id)) {
+            if let Some(live) = state.live.get_mut(&episode.id).filter(|l| l.stage == "error") {
+                *live = Live::stage("waiting");
+            }
+        }
+    }
+    gemini && state.scanning.is_some() && state.local_steps
+}
+
+/// Puts the queue on the page's route ("local" / "gemini"; anything else
+/// changes nothing). The caller starts the queue.
+fn apply_route(route: Option<&str>) {
+    let gemini = match route {
+        Some(GEMINI_ROUTE) => true,
+        Some("local") => false,
+        _ => return,
+    };
+    let (changed, stop) = with_state(|state| {
+        ensure_loaded(state);
+        let changed = state.gemini_route != gemini;
+        (changed, switch_route(state, gemini))
+    });
+    if changed {
+        log_info("charsearch.route", "Character search route changed", json!({ "gemini": gemini, "stoppedScan": stop }));
+    }
+    if stop {
+        stop_current_scan();
+    }
+}
+
+/// Gemini route: episodes whose scenes are already saved (found before, or by
+/// Scene Splitter) are ready at once, also while the queue is paused.
+fn find_saved_scenes(app: &AppHandle) {
+    let (episodes, clip_mode) = with_state(|state| {
+        let wanted = state.gemini_route && !state.setup_running;
+        let episodes: Vec<Episode> = state
+            .library
+            .episodes
+            .iter()
+            .filter(|e| wanted && needs_scan(state, e) && state.scanning.as_ref() != Some(&e.id))
+            .cloned()
+            .collect();
+        (episodes, state.clip_mode.clone())
+    });
+    let Some(app_data) = app_data_dir(app) else { return };
+    let found: Vec<(String, String, u64)> = episodes
+        .iter()
+        .filter_map(|episode| {
+            let (mode, payload) = episode_scene_list_in(&app_data, episode, &clip_mode)?;
+            Some((episode.id.clone(), mode, scene_total(&payload)))
+        })
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    with_state(|state| {
+        for (id, mode, count) in &found {
+            note_scenes(state, id, mode, *count);
+        }
+        save_library(&state.library);
+    });
+    emit_state(app);
+    for (id, _, _) in &found {
+        gemini_scenes_found(app, id);
+    }
 }
 
 /// Every episode still to scan comes first (new episodes become searchable
@@ -1391,6 +1545,7 @@ fn kick_worker(app: &AppHandle) {
     }
     let app = app.clone();
     thread::spawn(move || {
+        find_saved_scenes(&app);
         loop {
             match with_state(|state| next_work(state)) {
                 Some(Work::Scan(episode)) => scan_episode(&app, episode),
@@ -1438,6 +1593,7 @@ fn begin_work(episode_id: &str, work: &str) -> Live {
     let resumed = with_state(|state| {
         state.scanning = Some(episode_id.to_string());
         state.scan_cancel = false;
+        state.local_steps = work == "faces";
         let interrupted = state.live.get(episode_id).map(|l| l.interrupted).unwrap_or(false);
         let resumed = mark_running(&mut state.library, episode_id, work);
         save_library(&state.library);
@@ -1473,7 +1629,7 @@ fn finish_scan(app: &AppHandle, episode_id: &str, live: Live) {
 
 fn scan_episode(app: &AppHandle, episode: Episode) {
     let base = begin_work(&episode.id, "scan");
-    let mode = with_state(|state| state.clip_mode.clone());
+    let clip_mode = with_state(|state| state.clip_mode.clone());
     set_live(app, &episode.id, Live { percent: Some(0.0), step: Some("scenes".to_string()), ..base.clone() });
     if !Path::new(&episode.path).is_file() {
         let live = Live { error: Some("The episode file is missing. Was it moved or renamed?".to_string()), ..Live::stage("error") };
@@ -1490,10 +1646,12 @@ fn scan_episode(app: &AppHandle, episode: Episode) {
             });
         }
     }
-    let payload = match saved_scene_list(app, &episode.path, &mode) {
-        Some(payload) => payload,
-        None => match detect_scenes(app, &episode.id, &tool_path(&episode.path), &mode) {
-            Ok(payload) => payload,
+    let saved = app_data_dir(app).and_then(|dir| episode_scene_list_in(&dir, &episode, &clip_mode));
+    let reused = saved.is_some();
+    let (mode, payload) = match saved {
+        Some(found) => found,
+        None => match detect_scenes(app, &episode.id, &tool_path(&episode.path), &clip_mode) {
+            Ok(payload) => (clip_mode, payload),
             Err(error) => {
                 if scan_cancelled() {
                     return finish_scan(app, &episode.id, Live::stage("waiting"));
@@ -1512,9 +1670,32 @@ fn scan_episode(app: &AppHandle, episode: Episode) {
         return finish_scan(app, &episode.id, Live::stage("waiting"));
     }
     // The scenes are known now: a Gemini search needs nothing more.
+    let scene_count = scene_total(&payload);
+    let list_saved = reused || saved_scene_list(app, &episode.path, &mode).is_some();
+    let local_steps = with_state(|state| {
+        let local_steps = scenes_known(state, &episode.id, &mode, scene_count, list_saved);
+        save_library(&state.library);
+        local_steps
+    });
+    if !local_steps {
+        // A Gemini search reads the saved list, so a list that could not be
+        // saved is an error here (and is not looked for again and again).
+        let live = if list_saved {
+            Live::stage("waiting")
+        } else if scene_count == 0 {
+            Live { error: Some("No scenes were found in this episode.".to_string()), ..Live::stage("error") }
+        } else {
+            let message = "The scenes of this episode could not be saved. Check the free space on the drive, then try again.";
+            Live { error: Some(message.to_string()), ..Live::stage("error") }
+        };
+        finish_scan(app, &episode.id, live);
+        if list_saved {
+            gemini_scenes_found(app, &episode.id);
+        }
+        return;
+    }
     gemini_scenes_found(app, &episode.id);
     let (scenes, fps) = scenes_for_job(&payload);
-    let scene_count = scenes.as_array().map(|a| a.len() as u64).unwrap_or(0);
     let search = with_state(|state| active_search_payload(state));
     let request = json!({
         "episodeId": episode.id,
@@ -1662,10 +1843,7 @@ fn check_faces(app: &AppHandle, episode: Episode) {
     let Some(payload) = saved_scene_list(app, &episode.path, &mode) else {
         // The saved scene list is gone (or the file changed): scan again.
         with_state(|state| {
-            if let Some(saved) = state.library.episodes.iter_mut().find(|e| e.id == episode.id) {
-                saved.ready = false;
-                saved.faces_done = false;
-            }
+            forget_scenes(state, &episode.id);
             save_library(&state.library);
         });
         return finish_scan(app, &episode.id, Live::stage("waiting"));
@@ -1980,11 +2158,7 @@ fn start_search_job(app: &AppHandle, search_id: &str) {
                 // The saved scene list is gone (or the file changed): scan again.
                 lost = true;
                 with_state(|state| {
-                    if let Some(saved) = state.library.episodes.iter_mut().find(|e| e.id == episode.id) {
-                        saved.ready = false;
-                        saved.faces_done = false;
-                    }
-                    state.live.insert(episode.id.clone(), Live::stage("waiting"));
+                    forget_scenes(state, &episode.id);
                     save_library(&state.library);
                 });
             }
@@ -2120,6 +2294,28 @@ fn disarm_gemini(search_id: &str) {
     });
 }
 
+/// The episodes a Gemini search can ask about now, as job items: every one
+/// with a saved scene list, scanned on this PC or not. Also returns the ids
+/// whose file is there but whose scene list, once known, is gone.
+fn gemini_items(
+    app_data: &Path,
+    episodes: &[Episode],
+    clip_mode: &str,
+    known: &HashMap<String, u64>,
+) -> (Vec<Value>, Vec<String>) {
+    let mut items = Vec::new();
+    let mut gone = Vec::new();
+    for episode in episodes {
+        if let Some((_, payload)) = episode_scene_list_in(app_data, episode, clip_mode) {
+            let (scenes, fps) = scenes_for_job(&payload);
+            items.push(json!({ "episodeId": episode.id, "episode": tool_path(&episode.path), "scenes": scenes, "fps": fps }));
+        } else if (episode.ready || known.contains_key(&episode.id)) && Path::new(&episode.path).is_file() {
+            gone.push(episode.id.clone());
+        }
+    }
+    (items, gone)
+}
+
 /// Run a Gemini search over every episode it covers whose scenes are known
 /// (the scan queue finds them; Scene Splitter's saved lists count too).
 /// `full`: ask Google for every piece without a saved answer (the user
@@ -2147,22 +2343,27 @@ fn start_gemini_job(app: &AppHandle, search_id: &str, full: bool) {
             .filter(|e| !search.excluded_episodes.contains(&e.id))
             .cloned()
             .collect();
-        Some((search, episodes, state.search_gen, state.scanning.is_some(), state.clip_mode.clone()))
+        Some((search, episodes, state.search_gen, state.scanning.is_some(), state.clip_mode.clone(), state.scenes.clone()))
     });
-    let Some((search, episodes, generation, scanning, clip_mode)) = prepared else { return };
+    let Some((search, episodes, generation, scanning, clip_mode, known)) = prepared else { return };
     if scanning {
         // The scan job scores On this PC searches only.
         write_to_scan(&json!({ "type": "set-search", "searchId": Value::Null }).to_string());
     }
-    let mut items = Vec::new();
-    let mut covered = HashSet::new();
-    for episode in &episodes {
-        let mode = episode.scene_mode.clone().unwrap_or_else(|| clip_mode.clone());
-        if let Some(payload) = saved_scene_list(app, &episode.path, &mode) {
-            let (scenes, fps) = scenes_for_job(&payload);
-            items.push(json!({ "episodeId": episode.id, "episode": tool_path(&episode.path), "scenes": scenes, "fps": fps }));
-            covered.insert(episode.id.clone());
-        }
+    let (items, gone) = match app_data_dir(app) {
+        Some(dir) => gemini_items(&dir, &episodes, &clip_mode, &known),
+        None => (Vec::new(), Vec::new()),
+    };
+    let covered: HashSet<String> =
+        items.iter().filter_map(|item| item["episodeId"].as_str().map(str::to_string)).collect();
+    if !gone.is_empty() {
+        with_state(|state| {
+            for id in gone.iter().filter(|id| state.scanning.as_ref() != Some(*id)).cloned().collect::<Vec<_>>() {
+                forget_scenes(state, &id);
+            }
+            save_library(&state.library);
+        });
+        kick_worker(app);
     }
     // Episodes whose scenes are not found yet: the scan queue finds them,
     // and a Search press of this session picks them up then.
@@ -2249,8 +2450,11 @@ fn remember_mode(state: &mut State, clip_mode: Option<String>) {
 
 /// The page's first call: loads the saved list and resumes any episode that
 /// was not scanned yet (the user added it on purpose; nothing else is warmed).
+/// `route`: the route the page opened on, known here before the queue starts,
+/// so a Gemini user's episodes never begin a local scan.
 #[tauri::command]
-pub(crate) fn charsearch_state(app: AppHandle, clip_mode: Option<String>) -> Value {
+pub(crate) fn charsearch_state(app: AppHandle, clip_mode: Option<String>, route: Option<String>) -> Value {
+    apply_route(route.as_deref());
     let value = with_state(|state| {
         ensure_loaded(state);
         remember_mode(state, clip_mode);
@@ -2265,8 +2469,24 @@ pub(crate) fn charsearch_state(app: AppHandle, clip_mode: Option<String>) -> Val
     value
 }
 
+/// The page's route switch: "local" (On this PC) or "gemini". The queue
+/// follows it at once (see `switch_route`).
 #[tauri::command]
-pub(crate) fn charsearch_add_episodes(app: AppHandle, paths: Vec<String>, clip_mode: Option<String>) -> Value {
+pub(crate) fn charsearch_set_route(app: AppHandle, route: String) -> Value {
+    apply_route(Some(&route));
+    kick_worker(&app);
+    emit_state(&app);
+    with_state(|state| snapshot(state))
+}
+
+#[tauri::command]
+pub(crate) fn charsearch_add_episodes(
+    app: AppHandle,
+    paths: Vec<String>,
+    clip_mode: Option<String>,
+    route: Option<String>,
+) -> Value {
+    apply_route(route.as_deref());
     let added = with_state(|state| {
         ensure_loaded(state);
         remember_mode(state, clip_mode);
@@ -2306,6 +2526,7 @@ pub(crate) fn charsearch_remove_episode(app: AppHandle, episode_id: String) -> V
     let (was_scanning, remaining) = with_state(|state| {
         state.library.episodes.retain(|e| e.id != episode_id);
         state.faces_failed.remove(&episode_id);
+        state.scenes.remove(&episode_id);
         for search in &mut state.library.searches {
             search.excluded_episodes.retain(|id| id != &episode_id);
         }
@@ -2447,6 +2668,9 @@ pub(crate) fn clear_saved_scans(app: &AppHandle) -> Result<(u64, u64), String> {
             save_library(&state.library);
         }
     });
+    // Gemini route: the scene lists are still saved, so the episodes are
+    // still ready for Gemini (the paused queue itself starts nothing).
+    kick_worker(app);
     emit_state(app);
     result.map(|_| (files, bytes)).map_err(|e| format!("Could not remove the Character Search scans: {e}"))
 }
@@ -2785,7 +3009,10 @@ pub(crate) fn charsearch_start_search(
         save_library(&state.library);
         id
     });
+    // Episodes that only have scenes get their character scan now.
+    apply_route(Some("local"));
     start_search_job(&app, &id);
+    kick_worker(&app);
     emit_state(&app);
     Ok(with_state(|state| snapshot(state)))
 }
@@ -2821,14 +3048,20 @@ pub(crate) fn charsearch_update_characters(
 
 /// Shows a saved search's results. A Gemini search only replays its saved
 /// answers here (nothing is sent to Google until the user presses Search).
+/// The page's route switch moves to the search's own route, and the queue
+/// follows the switch.
 #[tauri::command]
 pub(crate) fn charsearch_open_search(app: AppHandle, search_id: String) -> Value {
-    with_state(|state| {
+    let route = with_state(|state| {
         ensure_loaded(state);
         state.gemini_armed = None;
         state.gemini_pending = false;
+        let search = state.library.searches.iter().find(|s| s.id == search_id)?;
+        Some(if search.is_gemini() { GEMINI_ROUTE } else { "local" })
     });
+    apply_route(route);
     start_search_job(&app, &search_id);
+    kick_worker(&app);
     emit_state(&app);
     with_state(|state| snapshot(state))
 }
@@ -2976,7 +3209,9 @@ pub(crate) fn charsearch_start_gemini_search(
         id
     });
     log_info("charsearch.gemini.start", "Gemini search started", json!({ "searchId": &id, "questions": counts }));
+    apply_route(Some(GEMINI_ROUTE));
     start_gemini_job(&app, &id, true);
+    kick_worker(&app);
     emit_state(&app);
     Ok(with_state(|state| snapshot(state)))
 }
@@ -3738,6 +3973,137 @@ mod tests {
         assert!(saved_scene_list_in(&app_data, &other_episode.to_string_lossy(), "gpu").is_none());
         // A missing file has no key.
         assert!(saved_scene_list_in(&app_data, &root.join("gone.mkv").to_string_lossy(), "gpu").is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn new_episode(id: &str, path: &str) -> Episode {
+        Episode { id: id.into(), path: path.into(), ..Episode::default() }
+    }
+
+    /// A queue on the Gemini route with one scanned episode (faces not
+    /// checked) and two new ones.
+    fn gemini_queue() -> State {
+        let mut state = State { gemini_route: true, ..State::default() };
+        let scanned = Episode { ready: true, scene_count: Some(300), ..new_episode("scanned", r"C:\0.mkv") };
+        state.library.episodes = vec![scanned, new_episode("one", r"C:\1.mkv"), new_episode("two", r"C:\2.mkv")];
+        state
+    }
+
+    #[test]
+    fn the_gemini_route_queues_scenes_only() {
+        let mut state = gemini_queue();
+        assert_eq!(work_name(&state).as_deref(), Some("scan one"));
+        // Its scenes are found: no character scan, and the next episode is up.
+        assert!(!scenes_known(&mut state, "one", "gpu", 407, true));
+        assert!(!state.library.episodes[1].ready);
+        assert_eq!(work_name(&state).as_deref(), Some("scan two"));
+        assert!(!scenes_known(&mut state, "two", "gpu", 12, true));
+        // No face check for the scanned episode either.
+        assert_eq!(work_name(&state), None);
+        // A list that could not be saved is never taken as found.
+        state.library.episodes.push(new_episode("three", r"C:\3.mkv"));
+        assert!(!scenes_known(&mut state, "three", "gpu", 9, false));
+        assert_eq!(work_name(&state).as_deref(), Some("scan three"));
+    }
+
+    #[test]
+    fn choosing_on_this_pc_gives_scenes_only_episodes_the_rest_of_the_scan() {
+        let mut state = gemini_queue();
+        scenes_known(&mut state, "one", "gpu", 407, true);
+        // Episode two is finding its scenes when the route changes: it goes on.
+        state.scanning = Some("two".into());
+        assert!(!switch_route(&mut state, false));
+        assert!(scenes_known(&mut state, "two", "gpu", 12, true), "the scan goes on past the scenes");
+        state.scanning = None;
+        assert_eq!(work_name(&state).as_deref(), Some("scan one"));
+        for episode in &mut state.library.episodes {
+            episode.ready = true;
+        }
+        assert_eq!(work_name(&state).as_deref(), Some("faces scanned"));
+    }
+
+    #[test]
+    fn choosing_gemini_stops_the_local_steps_and_keeps_the_scenes() {
+        let mut state = gemini_queue();
+        state.gemini_route = false;
+        // Still finding scenes: both routes need them, nothing is stopped.
+        state.scanning = Some("one".into());
+        assert!(!switch_route(&mut state, true));
+        switch_route(&mut state, false);
+        // In the character scan: stopped, and it counts as ready for Gemini.
+        assert!(scenes_known(&mut state, "one", "cpu", 407, true));
+        assert!(switch_route(&mut state, true));
+        assert!(!switch_route(&mut state, true), "stopped once");
+        state.scanning = None;
+        assert_eq!(work_name(&state).as_deref(), Some("scan two"));
+        // A character scan that failed does not hold an episode back from
+        // Gemini, and is tried again on this PC.
+        switch_route(&mut state, false);
+        state.live.insert("one".into(), Live { error: Some("offline".into()), ..Live::stage("error") });
+        assert!(!needs_scan(&state, &state.library.episodes[1]));
+        switch_route(&mut state, true);
+        assert_eq!(state.live["one"].stage, "waiting");
+        switch_route(&mut state, false);
+        assert_eq!(work_name(&state).as_deref(), Some("scan one"));
+    }
+
+    #[test]
+    fn a_scenes_only_episode_is_saved_as_not_scanned_for_older_versions() {
+        let mut state = gemini_queue();
+        scenes_known(&mut state, "one", "gpu", 407, true);
+        let counts: Vec<_> = state.library.episodes.iter().map(|e| scenes_found(&state, e)).collect();
+        assert_eq!(counts, [Some(300), Some(407), None]);
+        let plain = serde_json::to_value(new_episode("x", "x")).unwrap();
+        let saved = serde_json::to_value(&state.library.episodes[1]).unwrap();
+        assert_eq!(saved["ready"], false);
+        assert_eq!(saved["sceneMode"], "gpu");
+        let keys = |value: &Value| value.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&saved), keys(&plain), "no new saved fields");
+        // Scanned episodes keep everything they had.
+        assert!(state.library.episodes[0].ready && state.library.episodes[0].scene_count == Some(300));
+    }
+
+    #[test]
+    fn a_scenes_only_episode_is_searched_by_gemini_and_its_scenes_are_reused_by_the_scan() {
+        let root = scratch("scenes-only");
+        let app_data = root.join("app data");
+        let found = root.join("Show - 01.mkv");
+        let waiting = root.join("Show - 02.mkv");
+        fake_episode(&found, 1);
+        fake_episode(&waiting, 2);
+        let input = found.to_string_lossy().to_string();
+        try_persist_scene_cache(
+            &app_data,
+            &json!({
+                "type": "done", "mode": "gpu", "input": &input, "fps": 23.976,
+                "scenes": [{ "index": 0, "start": 0.0, "end": 4.2 }, { "index": 1, "start": 4.2, "end": 9.0 }],
+            }),
+        );
+        let mut state = State { gemini_route: true, ..State::default() };
+        state.library.episodes = vec![new_episode("one", &input), new_episode("two", &waiting.to_string_lossy())];
+        scenes_known(&mut state, "one", "gpu", 2, true);
+
+        let (items, gone) = gemini_items(&app_data, &state.library.episodes, "gpu", &state.scenes);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["episodeId"], "one");
+        assert_eq!(items[0]["scenes"][1], json!({ "index": 1, "start": 4.2, "end": 9.0 }));
+        assert!(gone.is_empty(), "an episode still waiting for its scenes is not lost");
+
+        // On this PC: the scan starts from the same list, also after the
+        // engine setting changed in between.
+        for clip_mode in ["gpu", "cpu"] {
+            let (mode, payload) = episode_scene_list_in(&app_data, &state.library.episodes[0], clip_mode).unwrap();
+            assert_eq!((mode.as_str(), scene_total(&payload)), ("gpu", 2));
+        }
+        assert!(episode_scene_list_in(&app_data, &state.library.episodes[1], "gpu").is_none());
+
+        // The saved list was deleted: the episode goes back to the queue.
+        fs::remove_dir_all(&app_data).unwrap();
+        let (items, gone) = gemini_items(&app_data, &state.library.episodes, "gpu", &state.scenes);
+        assert!(items.is_empty());
+        assert_eq!(gone, ["one"]);
+        forget_scenes(&mut state, "one");
+        assert_eq!(work_name(&state).as_deref(), Some("scan one"));
         fs::remove_dir_all(&root).unwrap();
     }
 

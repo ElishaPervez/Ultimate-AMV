@@ -1,11 +1,18 @@
 import { AlertTriangle, Check, FilePlus2, Loader2, RotateCcw, ScanFace, Trash2 } from "lucide-react";
 import { episodeTag } from "../../lib/episode";
 import { formatBytes } from "../../lib/format";
-import type { CharEpisode } from "../../types/charsearch";
-import { deviceLabel, elapsedSeconds, formatDuration, formatElapsed, stepLabel } from "./charSearchResults";
+import type { CharEpisode, CharRoute } from "../../types/charsearch";
+import { deviceLabel, elapsedSeconds, episodeUsable, formatDuration, formatElapsed, stepLabel } from "./charSearchResults";
 
-function statusText(episode: CharEpisode, now: number, paused: boolean): string {
+function statusText(episode: CharEpisode, now: number, paused: boolean, route: CharRoute): string {
   const percent = episode.percent == null ? "" : ` ${Math.floor(episode.percent)}%`;
+  // Gemini needs the episode's scenes and nothing else, scanned or not.
+  if (route === "gemini" && !BUSY.has(episode.status) && episode.status !== "error") {
+    if (episodeUsable(episode, route)) {
+      return episode.scenesFound != null ? `${episode.scenesFound} scenes, ready for Gemini` : "Ready for Gemini";
+    }
+    if (!episode.interrupted) return paused ? "Waiting for its scenes (paused)" : "Waiting for its scenes";
+  }
   switch (episode.status) {
     case "detecting":
     case "preparing":
@@ -88,6 +95,7 @@ function RemovedScanRow({ scan, onDelete, onKeep }: { scan: RemovedScan; onDelet
 export function EpisodeList({
   episodes,
   paused,
+  route = "local",
   searchOpen,
   excluded,
   onAdd,
@@ -103,6 +111,8 @@ export function EpisodeList({
 }: {
   episodes: CharEpisode[];
   paused: boolean;
+  /** The page's route: it decides what "ready" means for an episode. */
+  route?: CharRoute;
   searchOpen: boolean;
   excluded: Set<string>;
   onAdd: () => void;
@@ -145,8 +155,10 @@ export function EpisodeList({
       <div role="list">
       {episodes.map((episode) => {
         const busy = BUSY.has(episode.status);
-        const facesFailed = episode.status === "ready" && Boolean(episode.facesError);
+        // The face check is part of the local scan; Gemini does not use it.
+        const facesFailed = route === "local" && episode.status === "ready" && Boolean(episode.facesError);
         const failed = episode.status === "error" || facesFailed;
+        const usable = !busy && !failed && episodeUsable(episode, route);
         const included = !excluded.has(episode.id);
         const tag = episodeTag(episode.path);
         const showTag = !episode.name.toUpperCase().startsWith(tag.toUpperCase());
@@ -154,7 +166,7 @@ export function EpisodeList({
           <div
             key={episode.id}
             role="listitem"
-            className={`charsearch-episode is-${episode.status}${facesFailed ? " is-faces-failed" : ""}${searchOpen && !included ? " is-excluded" : ""}${galleryEpisodeId === episode.id ? " is-browsing" : ""}`}
+            className={`charsearch-episode is-${usable ? "ready" : episode.status}${facesFailed ? " is-faces-failed" : ""}${searchOpen && !included ? " is-excluded" : ""}${galleryEpisodeId === episode.id ? " is-browsing" : ""}`}
           >
             {searchOpen && (
               <input
@@ -170,11 +182,11 @@ export function EpisodeList({
                 {showTag && <span className="charsearch-episode-tag">{tag}</span>}
                 {episode.name}
               </strong>
-              <span className="charsearch-episode-status" title={episode.error ?? episode.facesError ?? undefined}>
+              <span className="charsearch-episode-status" title={episode.error ?? (facesFailed ? episode.facesError : null) ?? undefined}>
                 {busy && <Loader2 size={12} className="audio-spin" aria-hidden="true" />}
-                {episode.status === "ready" && !facesFailed && <Check size={12} aria-hidden="true" />}
+                {usable && <Check size={12} aria-hidden="true" />}
                 {failed && <AlertTriangle size={12} aria-hidden="true" />}
-                {statusText(episode, now, paused)}
+                {statusText(episode, now, paused, route)}
               </span>
               {busy && (
                 <span className="audio-progress-track charsearch-episode-progress" aria-hidden="true">

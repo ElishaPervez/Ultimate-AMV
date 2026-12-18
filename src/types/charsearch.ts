@@ -10,6 +10,9 @@ export type CharEpisode = {
   addedAt: number;
   ready: boolean;
   sceneCount: number | null;
+  /** How many scenes a Gemini search can use now; null while they are not
+   * found yet. Set without `ready` for an episode that only has its scenes. */
+  scenesFound?: number | null;
   scanSeconds: number | null;
   /** "gpu" / "cpu": what the finished scan really ran on. */
   scanDevice: string | null;

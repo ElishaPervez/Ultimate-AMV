@@ -21,6 +21,7 @@ import {
 import {
   deviceLabel,
   elapsedSeconds,
+  episodeUsable,
   foundLabel,
   formatDuration,
   formatElapsed,
@@ -168,6 +169,25 @@ function writeFlag(key: string, value: boolean) {
   }
 }
 
+const ROUTE_KEY = "charsearch.route";
+
+/** The route picked last; On this PC until the user has picked Gemini. */
+function readRoute(): CharRoute {
+  try {
+    return window.localStorage.getItem(ROUTE_KEY) === "gemini" ? "gemini" : "local";
+  } catch {
+    return "local";
+  }
+}
+
+function saveRoute(route: CharRoute) {
+  try {
+    window.localStorage.setItem(ROUTE_KEY, route);
+  } catch {
+    // Not remembered; the switch still works for this session.
+  }
+}
+
 function isPicturePath(path: string): boolean {
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
   return PICTURE_EXTENSIONS.includes(ext);
@@ -218,15 +238,22 @@ export function CharacterSearchPanel({
   /** Tests only: a shorter page-side limit for reading the heads. */
   galleryLimitMs?: number;
 }) {
-  const { snapshot, shownSearchId, results, run, error, actions } = useCharSearchState();
+  // Where the next search runs, as picked last time (On this PC at first:
+  // a Gemini search sends pieces of episodes to Google, so it is never on
+  // unless the user chose it). The scan queue follows it.
+  const [route, setRoute] = React.useState<CharRoute>(readRoute);
+  const { snapshot, shownSearchId, results, run, error, actions } = useCharSearchState(route);
   const [tab, setTab] = React.useState<"searches" | "episodes">("episodes");
   const [localThreshold, setLocalThreshold] = React.useState(readStrictness);
   const [geminiThreshold, setGeminiThreshold] = React.useState(readGeminiStrictness);
   const [geminiWordsThreshold, setGeminiWordsThreshold] = React.useState(readGeminiWordsStrictness);
-  // Where the next search runs. On this PC every time the page opens: a
-  // Gemini search sends pieces of episodes to Google, so it is never the
-  // default.
-  const [route, setRoute] = React.useState<CharRoute>("local");
+  /** The route switch: remembered, unlike the route of an opened saved search. */
+  function pickRoute(next: CharRoute) {
+    if (next === route) return;
+    setRoute(next);
+    saveRoute(next);
+    void actions.setRoute(next);
+  }
   // Gemini: the typed questions, next to the character cards.
   const [queries, setQueries] = React.useState<string[]>([]);
   // The Words row just added takes the typing focus.
@@ -793,7 +820,8 @@ export function CharacterSearchPanel({
       setCards(search.characters.map((card) => ({ ...card, references: [...card.references] })));
       setTargetId(search.characters[0]?.id ?? null);
       setDraftSearchId(search.id);
-      // The search's own route comes back with it.
+      // The search's own route comes back with it (the shell moves the scan
+      // queue to it too), without changing the route the page opens on.
       if (isGeminiSearch(search)) {
         setRoute("gemini");
         setQueries([...(search.queries ?? [])]);
@@ -835,13 +863,17 @@ export function CharacterSearchPanel({
   // -- status -----------------------------------------------------------------
 
   const busyEpisode = episodes.find((e) => e.status === "detecting" || e.status === "preparing" || e.status === "scanning" || e.status === "faces") ?? null;
-  const unscanned = episodes.filter((e) => !e.ready);
-  // Scanned episodes still waiting for their one-time face check.
-  const unchecked = episodes.filter((e) => e.ready && e.facesDone === false && !e.facesError);
+  // Episodes a search on this route can use now: scanned, or with their
+  // scenes found when Gemini does the searching.
+  const readyCount = episodes.filter((e) => episodeUsable(e, route)).length;
+  const unscanned = episodes.filter((e) => !episodeUsable(e, route));
+  // Scanned episodes still waiting for their one-time face check (not a
+  // Gemini matter).
+  const unchecked = geminiRoute ? [] : episodes.filter((e) => e.ready && e.facesDone === false && !e.facesError);
   // Scanned episodes the shown results cover whose faces are not checked yet
   // (waiting, running or failed): "Face must be visible" cannot judge them.
   const facesPending = episodes.filter((e) => e.ready && !e.facesDone && !excluded.has(e.id)).length;
-  const queuePosition = busyEpisode ? episodes.filter((e) => e.ready).length + 1 : 0;
+  const queuePosition = busyEpisode ? Math.min(readyCount + 1, episodes.length) : 0;
   const scanDevice = deviceLabel(busyEpisode?.device ?? null);
 
   // A clock for the elapsed time, ticking only while something runs.
@@ -873,9 +905,11 @@ export function CharacterSearchPanel({
     const linker = busyEpisode.status === "preparing" || (faces && busyEpisode.message) ? "for" : "in";
     const resumed = busyEpisode.resumed ? "Resuming: " : "";
     scanLine = `${resumed}${stepLabel(busyEpisode)} ${linker} ${episodeTag(busyEpisode.path)} (episode ${position} of ${count})${percent}${elapsed != null ? `, ${formatElapsed(elapsed)}` : ""}${scanDevice ? `, ${scanDevice}` : ""}`;
+  } else if (geminiRoute && waiting.length > 0) {
+    scanLine = `${snapshot?.paused ? "Paused, " : ""}${waiting.length} episode${waiting.length === 1 ? "" : "s"} waiting for ${waiting.length === 1 ? "its" : "their"} scenes`;
   } else if (snapshot?.paused && unscanned.length > 0) scanLine = `Scanning paused, ${unscanned.length} not scanned yet`;
   else if (snapshot?.paused && unchecked.length > 0) scanLine = `Paused, faces not checked yet in ${unchecked.length} episode${unchecked.length === 1 ? "" : "s"}`;
-  else if (unscanned.some((e) => e.status === "error")) scanLine = `${episodes.filter((e) => e.ready).length} of ${episodes.length} episodes ready, some could not be scanned`;
+  else if (unscanned.some((e) => e.status === "error")) scanLine = `${readyCount} of ${episodes.length} episodes ready, some could not be scanned`;
   else if (waiting.length > 0) scanLine = `${waiting.length} episode${waiting.length === 1 ? "" : "s"} waiting to be scanned`;
   else if (unchecked.length > 0) scanLine = `Faces not checked yet in ${unchecked.length} episode${unchecked.length === 1 ? "" : "s"}`;
 
@@ -899,14 +933,16 @@ export function CharacterSearchPanel({
     } else if (run.error) {
       searchLine = null;
     } else if (run.noReadyEpisodes) {
-      searchLine = "No episode is scanned yet. Matches appear here as episodes finish scanning.";
+      searchLine = geminiRoute
+        ? "No episode is scanned yet. Choose On this PC to scan them."
+        : "No episode is scanned yet. Matches appear here as episodes finish scanning.";
     } else if (run.elapsedSeconds != null) {
       // The search's own time; scenes scored live by a running scan are
       // counted with the rest but did not take part in that time.
       searchLine = `${scoredCount} scenes checked. The search took ${formatDuration(run.elapsedSeconds)}${runDevice ? ` ${runDevice}` : ""}.`;
     }
   }
-  const liveNote = shownSearch && !shownIsGemini && busyEpisode && !excluded.has(busyEpisode.id)
+  const liveNote = shownSearch && !shownIsGemini && !geminiRoute && busyEpisode && !excluded.has(busyEpisode.id)
     ? `${episodeTag(busyEpisode.path)} is still scanning; its matches appear as it goes.`
     : null;
   const geminiNotes = shownIsGemini && run
@@ -1021,7 +1057,7 @@ export function CharacterSearchPanel({
               Searches
             </button>
             <button type="button" role="tab" aria-selected={tab === "episodes"} className={tab === "episodes" ? "is-active" : ""} onClick={() => setTab("episodes")}>
-              Episodes {episodes.length > 0 ? `${episodes.filter((e) => e.ready).length}/${episodes.length}` : ""}
+              Episodes {episodes.length > 0 ? `${readyCount}/${episodes.length}` : ""}
             </button>
           </div>
 
@@ -1068,6 +1104,7 @@ export function CharacterSearchPanel({
               <EpisodeList
                 episodes={episodes}
                 paused={Boolean(snapshot?.paused)}
+                route={route}
                 searchOpen={Boolean(shownSearch)}
                 excluded={excluded}
                 onAdd={() => void pickEpisodes()}
@@ -1274,7 +1311,7 @@ export function CharacterSearchPanel({
             : Boolean(run?.running && draftMatchesShown))}
           searchLabel={(geminiRoute ? geminiDraftMatches : draftMatchesShown) ? "Search again" : "Search"}
           title={geminiRoute ? "Questions" : "Characters"}
-          route={<RouteSwitch route={route} onRoute={setRoute} />}
+          route={<RouteSwitch route={route} onRoute={pickRoute} />}
           headExtra={geminiRoute && questionRows > 0
             ? <strong>{questionRows} of {GEMINI_MAX_QUESTIONS}</strong>
             : undefined}

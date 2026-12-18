@@ -4,6 +4,7 @@ import type {
   CharHead,
   CharJunkReason,
   CharRole,
+  CharRoute,
   CharSavedSearch,
 } from "../../types/charsearch";
 
@@ -641,6 +642,12 @@ export function stepLabel(episode: Pick<CharEpisode, "status" | "step" | "messag
     default:
       return "";
   }
+}
+
+/** Whether a search on this route can use the episode now. On this PC needs
+ * the finished scan; Gemini needs only the episode's scenes. */
+export function episodeUsable(episode: Pick<CharEpisode, "ready" | "scenesFound">, route: CharRoute): boolean {
+  return episode.ready || (route === "gemini" && episode.scenesFound != null);
 }
 
 /** Seconds since the episode's scan or face check began, or null. */

@@ -583,6 +583,7 @@ pub fn run() {
             charsearch_cmds::charsearch_remove_episode,
             charsearch_cmds::charsearch_retry_episode,
             charsearch_cmds::charsearch_set_paused,
+            charsearch_cmds::charsearch_set_route,
             charsearch_cmds::charsearch_gallery,
             charsearch_cmds::charsearch_save_pasted_reference,
             charsearch_cmds::charsearch_save_head_reference,
