@@ -378,10 +378,14 @@ def _run_tool(command, token, cwd, timeout, stopping):
 
 
 def mp4_frames(data):
-    """How many frames an mp4 (one video track) holds, from its sample table;
-    0 when it has none."""
-    at = data.rfind(b"stsz")
-    return int.from_bytes(data[at + 12:at + 16], "big") if at >= 0 else 0
+    """How many frames an mp4 holds, from its sample tables; 0 when it has
+    none. The longest table is the video's: an episode with chapters gives its
+    pieces a second, tiny track for them."""
+    most, at = 0, data.find(b"stsz")
+    while at >= 0:
+        most = max(most, int.from_bytes(data[at + 12:at + 16], "big"))
+        at = data.find(b"stsz", at + 4, data.find(b"mdat", at))    # the tables come before the pictures (faststart)
+    return most
 
 
 class PieceBuilder:

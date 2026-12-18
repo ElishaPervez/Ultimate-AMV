@@ -126,8 +126,10 @@ def write_piece(command, cwd, data):
 
 
 def fake_mp4(frames, note=b""):
-    """Bytes with a sample table that says `frames`, as PieceBuilder reads it."""
-    return b"mp4 " + note + b"stsz" + bytes(8) + frames.to_bytes(4, "big") + bytes(16)
+    """Bytes with a sample table that says `frames`, and the one-entry table
+    of a chapter track, as PieceBuilder reads them."""
+    return b"".join([b"mp4 ", note, b"stsz", bytes(8), frames.to_bytes(4, "big"), bytes(16),
+                     b"stsz", bytes(8), (1).to_bytes(4, "big"), b"mdat", bytes(16)])
 
 
 class FakeCard:
@@ -1124,9 +1126,13 @@ def test_a_real_piece_is_854_by_560_at_one_frame_per_second(tmp_path, monkeypatc
     stub._tie_to_this_process = lambda process: None
     monkeypatch.setitem(sys.modules, "clip_cli", stub)
     source = tmp_path / "source.mkv"
+    # With chapters, as most episodes have: they become a second track of the piece.
+    chapters = tmp_path / "chapters.txt"
+    chapters.write_text(";FFMETADATA1\n" + "".join(
+        f"[CHAPTER]\nTIMEBASE=1/1\nSTART={start}\nEND={start + 6}\ntitle=Part\n" for start in (0, 6)), encoding="utf-8")
     subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i",
-                    "testsrc=size=640x480:rate=24000/1001:duration=12", "-c:v", "mpeg4", "-q:v", "4", str(source)],
-                   check=True, timeout=120)
+                    "testsrc=size=640x480:rate=24000/1001:duration=12", "-i", str(chapters), "-map_chapters", "1",
+                    "-c:v", "mpeg4", "-q:v", "4", str(source)], check=True, timeout=120)
     windows = scene_windows([{"index": 0, "start": 0.0, "end": 5.0}, {"index": 1, "start": 5.0, "end": 12.0}], 23.976)
     folder = tmp_path / "piece"
     folder.mkdir()
@@ -1142,6 +1148,20 @@ def test_a_real_piece_is_854_by_560_at_one_frame_per_second(tmp_path, monkeypatc
                                       capture_output=True, text=True, timeout=60).stdout)["streams"][0]
     assert (probe["width"], probe["height"]) == (854, 560)
     assert int(probe["nb_read_frames"]) == 12
+    data = (folder / "piece.mp4").read_bytes()
+    assert data.count(b"stsz") == 2 and gemini_video.mp4_frames(data) == 12
+    # With pictures: the same video, frame for frame, and one whole picture per scene.
+    problem = gemini_video.run_tool(gemini_video.piece_command(ffmpeg, source, windows, "clips.ass", "both.mp4",
+                                                               stills=windows), gemini_video.JobToken(), cwd=str(folder))
+    assert problem is None
+    pictures = sorted(folder.glob("still-*.jpg"))
+    assert len(pictures) == 2 and all(gemini_video.cache.is_complete_jpeg(path) for path in pictures)
+
+    def frame_hashes(name):
+        return subprocess.run([ffmpeg, "-v", "error", "-i", str(folder / name), "-map", "0:v", "-f", "framemd5", "-"],
+                              capture_output=True, text=True, timeout=60).stdout
+
+    assert frame_hashes("both.mp4") == frame_hashes("piece.mp4")
 
 
 # -- the job program, started the way the desktop shell starts it ----------------
