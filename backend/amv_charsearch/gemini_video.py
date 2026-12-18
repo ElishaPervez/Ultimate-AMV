@@ -93,13 +93,68 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
 
+# -- light on the PC -------------------------------------------------------------
+# The search runs while the user records or edits, so it never takes the whole
+# processor: every ffmpeg runs below normal priority, at most TOOLS_AT_ONCE of
+# them (pieces and scene pictures together), and only on half of the threads.
+
+BELOW_NORMAL_PRIORITY = 0x0000_4000   # Windows BELOW_NORMAL_PRIORITY_CLASS
+TOOLS_AT_ONCE = 2                     # one piece and one scene picture
+
+
+def _own_process_mask():
+    """(kernel32, this process, the threads it may run on as a bit mask)."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
+                                                ctypes.POINTER(ctypes.c_size_t)]
+    kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+    process = kernel32.GetCurrentProcess()
+    allowed, system = ctypes.c_size_t(0), ctypes.c_size_t(0)
+    if not kernel32.GetProcessAffinityMask(process, ctypes.byref(allowed), ctypes.byref(system)):
+        raise OSError(ctypes.get_last_error(), "GetProcessAffinityMask failed")
+    return kernel32, process, allowed.value
+
+
+def light_mask(mask):
+    """Half of the threads in `mask`, at least one. The highest numbered ones:
+    whole cores stay free, and on processors with big and small cores the free
+    ones are the big ones."""
+    threads = [bit for bit in range(mask.bit_length()) if mask >> bit & 1]
+    return sum(1 << bit for bit in threads[-max(1, len(threads) // 2):])
+
+
+def keep_job_light():
+    """Keep this process, and every ffmpeg it starts from now on (they inherit
+    it), on half of the threads. Called once by the job program. Best effort:
+    without it the priority and the thread counts below still apply."""
+    if os.name != "nt":
+        return
+    try:
+        kernel32, process, mask = _own_process_mask()
+        if mask:
+            kernel32.SetProcessAffinityMask(process, light_mask(mask))
+    except (OSError, AttributeError):
+        pass
+
+
+def decode_threads():
+    """Decoder threads for one ffmpeg: half of the PC's, at most 8."""
+    return max(1, min(8, (os.cpu_count() or 4) // 2))
+
+
 class JobToken:
     """Set once by Cancel; kills every live ffmpeg at once (the same shape as
-    pipeline.CancelToken, without pulling in the local search's libraries)."""
+    pipeline.CancelToken, without pulling in the local search's libraries).
+    `slots` keeps pieces and scene pictures together within TOOLS_AT_ONCE."""
 
     def __init__(self):
         self._event = threading.Event()
         self.processes = set()
+        self.slots = threading.Semaphore(TOOLS_AT_ONCE)
 
     def cancel(self):
         self._event.set()
@@ -174,7 +229,7 @@ def piece_command(ffmpeg, episode, piece, ass_name, out_name, crf=DEFAULT_CRF):
     subtitles filter breaks on its colon."""
     start = piece[0]["sourceStart"]
     length = piece[-1]["sourceEnd"] - start
-    return [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y",
+    return [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", "-threads", str(decode_threads()),
             "-ss", f"{start:.4f}", "-i", str(episode), "-t", f"{length:.4f}",
             "-map", "0:v:0", "-an", "-sn", "-dn",
             "-vf", piece_filter(ass_name),
@@ -182,7 +237,8 @@ def piece_command(ffmpeg, episode, piece, ass_name, out_name, crf=DEFAULT_CRF):
 
 
 def still_command(ffmpeg, episode, at, out_path):
-    return [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", "-ss", f"{max(0.0, at):.4f}", "-i", str(episode),
+    return [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", "-threads", str(min(4, decode_threads())),
+            "-ss", f"{max(0.0, at):.4f}", "-i", str(episode),
             "-map", "0:v:0", "-frames:v", "1", "-vf", f"scale=-2:{STILL_HEIGHT}", "-q:v", "4", str(out_path)]
 
 
@@ -192,12 +248,27 @@ def child_env():
             if name not in (gemini_api.KEY_ENV, "GEMINI_API_KEY", "GOOGLE_API_KEY")}
 
 
-def run_tool(command, token, cwd=None, timeout=900.0):
-    """Run ffmpeg; returns stderr text on failure, None on success. Raises
-    gemini_api.Cancelled on cancel."""
+def run_tool(command, token, cwd=None, timeout=900.0, halted=None):
+    """Run ffmpeg below normal priority, in one of the job's slots; returns
+    stderr text on failure, None on success. Raises gemini_api.Cancelled on
+    cancel, and when `halted` says the search is stopping; both are looked at
+    while it waits for a slot too."""
+    stopping = halted or token.cancelled
+    while not token.slots.acquire(timeout=0.05):
+        if stopping():
+            raise gemini_api.Cancelled()
+    try:
+        if stopping():
+            raise gemini_api.Cancelled()
+        return _run_tool(command, token, cwd, timeout, stopping)
+    finally:
+        token.slots.release()
+
+
+def _run_tool(command, token, cwd, timeout, stopping):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | (BELOW_NORMAL_PRIORITY if os.name == "nt" else 0)
     process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.PIPE, env=child_env(),
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                               stderr=subprocess.PIPE, env=child_env(), creationflags=flags)
     try:
         from clip_cli import _tie_to_this_process
 
@@ -217,7 +288,7 @@ def run_tool(command, token, cwd=None, timeout=900.0):
     started = time.monotonic()
     try:
         while process.poll() is None:
-            if token.cancelled():
+            if stopping():
                 process.kill()
                 raise gemini_api.Cancelled()
             if time.monotonic() - started > timeout:
@@ -227,7 +298,7 @@ def run_tool(command, token, cwd=None, timeout=900.0):
     finally:
         token.processes.discard(process)
         reader.join(2)
-    if token.cancelled():
+    if stopping():
         raise gemini_api.Cancelled()
     return None if process.returncode == 0 else ("".join(tail).strip() or f"exit code {process.returncode}")
 
@@ -346,6 +417,14 @@ def build_parts(video, plan, clear=False):
     if rules:
         parts.append(gemini_api.text_part(rules))
     return parts
+
+
+def video_settings_for(crf):
+    """What a piece looks like. Part of every saved answer's name: never add
+    how it was made (which decoder, how many threads), or every answer already
+    saved is asked and paid for again."""
+    return {"width": WIDTH, "height": HEIGHT, "band": BAND, "fps": PIECE_FPS, "crf": crf,
+            "detail": "low", "codec": "libx264"}
 
 
 def piece_key(fingerprint, piece, video_settings):
@@ -476,8 +555,7 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
         root = Path(request.get("stateRoot") or default_root())
         scans_root = Path(request.get("cacheRoot") or cache.default_root())
         store = AnswerStore(root)
-        video_settings = {"width": WIDTH, "height": HEIGHT, "band": BAND, "fps": PIECE_FPS, "crf": crf,
-                          "detail": "low", "codec": "libx264"}
+        video_settings = video_settings_for(crf)
         key = gemini_api.read_api_key(environ)
 
         episodes = []
@@ -625,22 +703,17 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                 return token.cancelled() or stop["error"] is not None
 
             def halt(error):
-                """A problem every piece would hit: stop the others now."""
+                """A problem every piece would hit: stop the others now (a
+                piece being built sees it through `halted`). Scene pictures of
+                pieces already answered are still finished."""
                 with counts_lock:
-                    if isinstance(stop["error"], gemini_api.DecisionError):
-                        return
-                    stop["error"] = error
-                for process in list(token.processes):
-                    try:
-                        process.kill()
-                    except OSError:
-                        pass
+                    if not isinstance(stop["error"], gemini_api.DecisionError):
+                        stop["error"] = error
 
             window = gemini_api.TokenWindow(gemini_api.TOKEN_BUDGET[tier], root / "minute-window.json", clock=wall)
             client = gemini_api.DecisionClient(key, window, cancelled=halted, post=post, sleep=sleep,
                                                clock=clock, on_wait=on_wait)
-            cpu = os.cpu_count() or 4
-            builders = threading.Semaphore(max(1, min(3, cpu // 4)))
+            builders = threading.Semaphore(1)   # one piece at a time: ffmpeg spreads it over the job's threads itself
             senders = 6 if tier == "paid" else 4
 
             def one_piece(task):
@@ -666,7 +739,7 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                             raise Stopped()
                         (folder / "clips.ass").write_text(captions(piece), encoding="utf-8")
                         problem = run_tool(piece_command(find_ffmpeg(), episode.path, piece, "clips.ass", "piece.mp4", crf),
-                                           token, cwd=str(folder))
+                                           token, cwd=str(folder), halted=halted)
                     if problem:
                         emit({"type": "log", "message": f"Piece {index + 1} of {episode.path}: {problem[-600:]}"})
                         raise gemini_api.DecisionError("refused", "This part of the episode could not be read.")

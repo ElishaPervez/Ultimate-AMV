@@ -100,7 +100,7 @@ def fake_tools(monkeypatch):
     """ffmpeg stand-in: a piece is a few bytes, a still is a tiny whole JPEG."""
     built = []
 
-    def run_tool(command, token, cwd=None, timeout=900.0):
+    def run_tool(command, token, cwd=None, timeout=900.0, halted=None):
         if token.cancelled():
             raise gemini_api.Cancelled()
         if "-frames:v" in command:
@@ -690,6 +690,110 @@ def test_ffmpeg_never_sees_the_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", KEY)
     env = gemini_video.child_env()
     assert KEY not in env.values()
+
+
+# -- light on the PC -------------------------------------------------------------
+
+def test_half_of_the_threads_stay_free():
+    assert gemini_video.light_mask(0xFFF) == 0xFC0          # 12 threads: the last 6, whole cores
+    assert gemini_video.light_mask(0xF) == 0xC
+    assert gemini_video.light_mask(0b1) == 0b1              # never none
+    assert gemini_video.light_mask(0b10110) == 0b10000      # only threads the job was given
+    assert 1 <= gemini_video.decode_threads() <= 8
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows priorities and thread masks")
+def test_the_job_runs_ffmpeg_below_normal_on_half_of_the_threads(tmp_path):
+    """The job program's own steps in a process of its own: what its ffmpeg
+    children really get."""
+    child = ("import sys; sys.path.insert(0, {0!r})\n"
+             "import ctypes\nfrom amv_charsearch import gemini_video as g\n"
+             "k, process, mask = g._own_process_mask()\n"
+             "open('seen.txt', 'w').write(f'{{k.GetPriorityClass(ctypes.c_void_p(process))}} {{mask}}')\n").format(str(BACKEND))
+    (tmp_path / "child.py").write_text(child, encoding="utf-8")
+    job = (f"import sys; sys.path.insert(0, {str(BACKEND)!r})\n"
+           "from amv_charsearch import gemini_video as g\n"
+           "before = g._own_process_mask()[2]\n"
+           "g.keep_job_light()\n"
+           f"print(before, g.run_tool([sys.executable, 'child.py'], g.JobToken(), cwd={str(tmp_path)!r}))\n")
+    out = subprocess.run([sys.executable, "-I", "-c", job], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    before, problem = out.stdout.strip().split(" ", 1)
+    assert problem == "None", problem
+    priority, mask = map(int, (tmp_path / "seen.txt").read_text().split())
+    assert priority == gemini_video.BELOW_NORMAL_PRIORITY
+    assert mask == gemini_video.light_mask(int(before))
+
+
+def test_the_job_program_makes_itself_light(monkeypatch, tmp_path):
+    import charsearch_cli
+
+    order = []
+    monkeypatch.setattr(gemini_video, "keep_job_light", lambda: order.append("light"))
+    monkeypatch.setattr(charsearch_cli, "watch_stdin_for_cancel", lambda token, poll=False: None)
+    monkeypatch.setattr(gemini_video, "run_gemini_search", lambda *a, **k: order.append("search") or 0)
+    monkeypatch.setattr(os, "_exit", lambda code: order.append(code))
+    request = tmp_path / "request.json"
+    request.write_text("{}", encoding="utf-8")
+    charsearch_cli.main(["gemini", "--request", str(request)])
+    assert order == ["light", "search", 0]
+
+
+def test_pieces_and_pictures_together_stay_within_the_slots(tmp_path):
+    token = gemini_video.JobToken()
+    log = tmp_path / "log.txt"
+    program = ("import sys, time\n"
+               f"f = open({str(log)!r}, 'a')\nf.write('+'); f.close()\ntime.sleep(0.4)\n"
+               f"f = open({str(log)!r}, 'a')\nf.write('-'); f.close()\n")
+    threads = [threading.Thread(target=gemini_video.run_tool, args=([sys.executable, "-I", "-c", program], token))
+               for _ in range(5)]
+    most = 0
+    for thread in threads:
+        thread.start()
+    while any(thread.is_alive() for thread in threads):
+        most = max(most, len(token.processes))
+        time.sleep(0.01)
+    assert log.read_text().count("-") == 5
+    assert most == gemini_video.TOOLS_AT_ONCE
+
+
+def test_cancel_and_halt_reach_a_running_tool_and_a_waiting_one():
+    for use_cancel in (True, False):
+        token = gemini_video.JobToken()
+        token.slots = threading.Semaphore(1)
+        stop = threading.Event()
+        ended = []
+
+        def job():
+            try:
+                gemini_video.run_tool([sys.executable, "-I", "-c", "import time; time.sleep(30)"], token,
+                                      halted=lambda: token.cancelled() or stop.is_set())
+            except gemini_api.Cancelled:
+                ended.append(time.monotonic())
+
+        threads = [threading.Thread(target=job) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        while not token.processes:
+            time.sleep(0.01)
+        asked = time.monotonic()
+        token.cancel() if use_cancel else stop.set()
+        for thread in threads:
+            thread.join(10)
+        assert len(ended) == 2 and max(ended) - asked < 2.0
+        assert not token.processes
+
+
+def test_saved_answers_keep_their_keys(tmp_path):
+    """The exact names saved answers had before pieces could be read by the
+    graphics card (2026-12-19). A change here means every answer people paid
+    for is asked again."""
+    windows = scene_windows([{"index": 0, "start": 0.0, "end": 5.0}, {"index": 1, "start": 5.0, "end": 12.0}], 23.976)
+    settings = {"width": 854, "height": 480, "band": 80, "fps": 1, "crf": 34, "detail": "low", "codec": "libx264"}
+    assert gemini_video.video_settings_for(34) == settings
+    assert gemini_video.piece_key("f" * 64, windows, settings) == "9cde13eb4e7556d4fa7e1de401ec9b0f"
+    assert gemini_video.question_key("text", {"text": "rain"}, False) == "5060ccf1725acea6e9e9bdc2"
+    assert gemini_video.question_key("character", {"pictures": ["a" * 64]}, True) == "61f48b414694014cb4ecee8b"
 
 
 # -- one real piece --------------------------------------------------------------

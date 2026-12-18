@@ -209,6 +209,7 @@ def run_gemini_command(args):
     except Exception:  # noqa: BLE001 - the job reports a missing part itself
         pass
     token = gemini_video.JobToken()
+    gemini_video.keep_job_light()
     watch_stdin_for_cancel(token, poll=True)
     code = gemini_video.run_gemini_search(request, emit, token, environ=environ)
     token.cancel()
