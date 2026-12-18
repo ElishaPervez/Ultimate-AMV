@@ -195,6 +195,10 @@ export function ScenePreviewPane({
   const item = sceneItem(result, episodePath);
   const score = typeof result.score === "number" ? result.score : null;
   const length = Math.max(0, result.sourceEnd - result.sourceStart);
+  // A Gemini scene has no heads (Gemini answers per scene), and a words
+  // search has no characters.
+  const fromGemini = result.detail?.route === "gemini";
+  const wordsOnly = fromGemini && !(cast && cast.length > 0);
   return (
     <section className="charsearch-preview" aria-label="Scene preview">
       <ScenePlayer key={result.key} clip={item} posterSrc={stillSrc(result)} spaceToggles={active} visible={active} />
@@ -220,13 +224,19 @@ export function ScenePreviewPane({
             })}
           </ul>
         )}
-        <SceneHeads result={result} cast={cast} threshold={threshold} cards={cards} adding={adding} onAddHead={onAddHead} />
+        {!fromGemini && (
+          <SceneHeads result={result} cast={cast} threshold={threshold} cards={cards} adding={adding} onAddHead={onAddHead} />
+        )}
         <dl>
           <div>
             <dt>Strictness</dt>
             <dd>
               {score == null ? "Not scored" : threshold.toFixed(2)}
-              {score != null && <span className="charsearch-fact-note"> (each character needs this score)</span>}
+              {score != null && (
+                <span className="charsearch-fact-note">
+                  {wordsOnly ? ` (Gemini's answer is ${score.toFixed(2)})` : " (each character needs this score)"}
+                </span>
+              )}
             </dd>
           </div>
           <div>

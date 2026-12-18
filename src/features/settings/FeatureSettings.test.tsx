@@ -68,6 +68,7 @@ describe('FeatureSettings', () => {
     // Non-account tests leave the initial account check pending.
     mockInvoke('tsukyio_get_auth_state', () => new Promise(() => {}))
     mockInvoke('frontend_log', async () => {})
+    mockInvoke('charsearch_gemini_settings', async () => ({ keySaved: false, tier: 'free' }))
   })
 
   it('keeps Disconnect available when the profile could not be loaded', async () => {

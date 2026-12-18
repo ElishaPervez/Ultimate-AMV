@@ -10,13 +10,23 @@ import { isSupportedVideoPath, VIDEO_EXTENSIONS } from "../../lib/videoPaths";
 import { applySelectionClick, toggleOne, type GridSelection, type SelectionModifiers } from "../../lib/gridSelection";
 import { readBridgeError } from "../../utils/bridge";
 import { episodeTag } from "../../lib/episode";
-import type { CharCharacter, CharHead, CharRole, HeadGalleryData } from "../../types/charsearch";
+import {
+  isGeminiSearch,
+  type CharCharacter,
+  type CharGeminiKind,
+  type CharHead,
+  type CharRole,
+  type CharRoute,
+  type HeadGalleryData,
+} from "../../types/charsearch";
 import {
   deviceLabel,
   elapsedSeconds,
   foundLabel,
   formatDuration,
   formatElapsed,
+  geminiRunNotes,
+  geminiSearchLine,
   stepLabel,
   pictureProblems,
   sceneVerdict,
@@ -27,6 +37,14 @@ import {
 } from "./charSearchResults";
 import { CharacterCards, MAX_CHARACTERS, MAX_PICTURES } from "./CharacterCards";
 import { EpisodeList } from "./EpisodeList";
+import {
+  GEMINI_MAX_CHARACTERS,
+  GEMINI_PICTURES_SENT,
+  GeminiFoot,
+  KindSwitch,
+  RouteSwitch,
+  WordsBox,
+} from "./GeminiRoute";
 import { HeadGallery } from "./HeadGallery";
 import { galleryTiles, headId, hiddenCount, similarTiles, type GallerySort } from "./galleryTiles";
 import { HeadPreviewPane } from "./HeadPreviewPane";
@@ -40,15 +58,29 @@ import { useCharSearchState } from "./useCharSearchState";
 const PICTURE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "bmp"];
 const STRICTNESS_KEY = "charsearch.strictness";
 const DEFAULT_STRICTNESS = 0.5; // CCIP's published cutoff
+/** Gemini's answers are yes-probabilities, not CCIP scores: their own cutoff,
+ * 0.50 by default (about 99 percent of a character's scenes found in the
+ * Blue Box test, experiments\decision2-video). */
+const GEMINI_STRICTNESS_KEY = "charsearch.geminiStrictness";
+const DEFAULT_GEMINI_STRICTNESS = 0.5;
 const EMPTY_SELECTION: GridSelection = { selected: new Set(), anchor: null };
 
-function readStrictness(): number {
+function readStrictness(key = STRICTNESS_KEY, fallback = DEFAULT_STRICTNESS): number {
   try {
-    const value = Number(window.localStorage.getItem(STRICTNESS_KEY));
-    return Number.isFinite(value) && value > 0 && value < 1 ? value : DEFAULT_STRICTNESS;
+    const value = Number(window.localStorage.getItem(key));
+    return Number.isFinite(value) && value > 0 && value < 1 ? value : fallback;
   } catch {
-    return DEFAULT_STRICTNESS;
+    return fallback;
   }
+}
+
+function readGeminiStrictness(): number {
+  return readStrictness(GEMINI_STRICTNESS_KEY, DEFAULT_GEMINI_STRICTNESS);
+}
+
+/** Typed words as the shell keeps them: one line. */
+function cleanWords(text: string): string {
+  return text.split(/\s+/).filter(Boolean).join(" ");
 }
 
 /** The page's own limit for reading an episode's heads. The desktop shell
@@ -152,7 +184,15 @@ export function CharacterSearchPanel({
 }) {
   const { snapshot, shownSearchId, results, run, error, actions } = useCharSearchState();
   const [tab, setTab] = React.useState<"searches" | "episodes">("episodes");
-  const [threshold, setThreshold] = React.useState(readStrictness);
+  const [localThreshold, setLocalThreshold] = React.useState(readStrictness);
+  const [geminiThreshold, setGeminiThreshold] = React.useState(readGeminiStrictness);
+  // Where the next search runs. On this PC every time the page opens: a
+  // Gemini search sends pieces of episodes to Google, so it is never the
+  // default.
+  const [route, setRoute] = React.useState<CharRoute>("local");
+  const [geminiKind, setGeminiKind] = React.useState<CharGeminiKind>("photo");
+  const [words, setWords] = React.useState("");
+  const [clearShots, setClearShots] = React.useState(false);
   const [only, setOnly] = React.useState(() => readFlag(ONLY_KEY));
   const changeOnly = React.useCallback((value: boolean) => {
     setOnly(value);
@@ -183,6 +223,18 @@ export function CharacterSearchPanel({
   const episodes = React.useMemo(() => snapshot?.episodes ?? [], [snapshot]);
   const searches = snapshot?.searches ?? [];
   const shownSearch = searches.find((search) => search.id === shownSearchId) ?? null;
+  // The results on screen are Gemini's (or, with none shown, the next search will be).
+  const shownIsGemini = isGeminiSearch(shownSearch);
+  const geminiView = shownSearch ? shownIsGemini : route === "gemini";
+  const shownIsWords = shownIsGemini && shownSearch?.kind === "text";
+  const threshold = geminiView ? geminiThreshold : localThreshold;
+  const keySaved = Boolean(snapshot?.gemini?.keySaved);
+
+  // Development builds: a new starting cutoff for Gemini from the dev settings applies at once.
+  const devCutoff = snapshot?.dev?.geminiCutoff ?? null;
+  React.useEffect(() => {
+    if (devCutoff != null && devCutoff > 0 && devCutoff < 1) setGeminiThreshold(devCutoff);
+  }, [devCutoff]);
   const episodePaths = React.useMemo(() => new Map(episodes.map((e) => [e.id, e.path])), [episodes]);
   const episodeOrder = React.useMemo(() => episodes.map((e) => e.id), [episodes]);
   const excluded = React.useMemo(() => new Set(shownSearch?.excludedEpisodes ?? []), [shownSearch]);
@@ -200,17 +252,22 @@ export function CharacterSearchPanel({
   const draftMatchesShown = Boolean(
     shownSearch && draftSearchId === shownSearch.id && samePictures(cards, shownSearch.characters),
   );
-  const castSource = shownSearch ? (draftMatchesShown ? cards : shownSearch.characters) : null;
+  // A Gemini words search has no characters: the scene's own answer decides.
+  const castSource = shownSearch && !shownIsWords ? (draftMatchesShown ? cards : shownSearch.characters) : null;
   const castKey = castSource ? castSource.map((card) => `${card.role}:${card.name}`).join("|") : "";
   const cast = React.useMemo<CastMember[] | undefined>(
     () => castSource?.map((card) => ({ name: card.name.trim() || "Character", role: card.role })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [castKey],
   );
+  // Gemini answers per scene, not per head: "Only" and "Face" cannot apply.
+  const headRules = !geminiView;
 
   const shown = React.useMemo(
-    () => visibleResults(results.values(), { threshold, episodeOrder, excluded, cast, only, faceVisible }),
-    [results, threshold, episodeOrder, excluded, cast, only, faceVisible],
+    () => visibleResults(results.values(), {
+      threshold, episodeOrder, excluded, cast, only: headRules && only, faceVisible: headRules && faceVisible,
+    }),
+    [results, threshold, episodeOrder, excluded, cast, only, faceVisible, headRules],
   );
   const foundLabels = React.useMemo(() => {
     const labels = new Map<string, string>();
@@ -251,9 +308,10 @@ export function CharacterSearchPanel({
   }, [snapshot]);
 
   function changeThreshold(value: number) {
-    setThreshold(value);
+    if (geminiView) setGeminiThreshold(value);
+    else setLocalThreshold(value);
     try {
-      window.localStorage.setItem(STRICTNESS_KEY, String(value));
+      window.localStorage.setItem(geminiView ? GEMINI_STRICTNESS_KEY : STRICTNESS_KEY, String(value));
     } catch {
       // Not saved; the slider still works for this session.
     }
@@ -566,23 +624,52 @@ export function CharacterSearchPanel({
 
   const emptyCard = cards.find((card) => card.references.length === 0) ?? null;
   const hasInclude = cards.some((card) => card.role === "include");
-  const canSearch = cards.length > 0 && !emptyCard && hasInclude;
+  const cardsReady = cards.length > 0 && !emptyCard && hasInclude;
+  const geminiRoute = route === "gemini";
+  const geminiWords = geminiRoute && geminiKind === "text";
+  const tooManyForGemini = geminiRoute && !geminiWords && cards.length > GEMINI_MAX_CHARACTERS;
+  const canSearch = geminiRoute
+    ? keySaved && (geminiWords ? cleanWords(words).length > 0 : cardsReady && !tooManyForGemini)
+    : cardsReady;
   let cardsNote: string | null = null;
-  if (cards.length === 0) {
+  if (geminiWords) {
+    cardsNote = null;
+  } else if (cards.length === 0) {
     cardsNote = episodes.some((episode) => episode.ready)
       ? "Paste a clear still of the character, or pick heads from an episode with the face button in Episodes."
       : "Use a clear still of the character taken from the anime itself.";
   }
   else if (emptyCard) cardsNote = `${cardLabel(emptyCard)} has no picture yet.`;
   else if (!hasInclude) cardsNote = "Set at least one character to Include.";
+  else if (tooManyForGemini) cardsNote = `Gemini takes up to ${GEMINI_MAX_CHARACTERS} characters. Remove some, or search On this PC.`;
+  else if (geminiRoute && cards.some((card) => card.references.length > GEMINI_PICTURES_SENT)) {
+    cardsNote = `Gemini looks at the first ${GEMINI_PICTURES_SENT} pictures of each character.`;
+  }
 
   // A failed search being fixed: Search runs that same entry again (the
   // shell takes the new cards), instead of adding a second copy.
   const fixingFailed = Boolean(shownSearch?.error && draftSearchId === shownSearch.id);
+  // Gemini: the shown Gemini search asked again (the shell sends only what
+  // has no saved answer yet when nothing that changes the answers changed).
+  const geminiDraftMatches = Boolean(
+    shownSearch && shownIsGemini && geminiRoute && draftSearchId === shownSearch.id
+      && (shownSearch.kind ?? "photo") === geminiKind
+      && Boolean(shownSearch.clearShots) === clearShots
+      && (geminiWords ? cleanWords(words) === (shownSearch.query ?? "") : samePictures(cards, shownSearch.characters)),
+  );
 
   async function runSearch() {
     if (!canSearch) return;
-    const state = await actions.startSearch(cards, searchNameFor(cards), draftMatchesShown || fixingFailed ? draftSearchId : null);
+    const state = geminiRoute
+      ? await actions.startGeminiSearch({
+        kind: geminiKind,
+        characters: geminiWords ? [] : cards,
+        query: geminiWords ? cleanWords(words) : "",
+        clearShots,
+        name: geminiWords ? cleanWords(words) : searchNameFor(cards),
+        searchId: shownIsGemini && draftSearchId === shownSearch?.id ? draftSearchId : null,
+      })
+      : await actions.startSearch(cards, searchNameFor(cards), draftMatchesShown || fixingFailed ? draftSearchId : null);
     if (state?.activeSearchId) {
       setDraftSearchId(state.activeSearchId);
       setTab("searches");
@@ -597,6 +684,15 @@ export function CharacterSearchPanel({
       setCards(search.characters.map((card) => ({ ...card, references: [...card.references] })));
       setTargetId(search.characters[0]?.id ?? null);
       setDraftSearchId(search.id);
+      // The search's own route comes back with it.
+      if (isGeminiSearch(search)) {
+        setRoute("gemini");
+        setGeminiKind(search.kind === "text" ? "text" : "photo");
+        setWords(search.query ?? "");
+        setClearShots(Boolean(search.clearShots));
+      } else {
+        setRoute("local");
+      }
     }
     closeGallery();
     await actions.openSearch(searchId);
@@ -606,6 +702,7 @@ export function CharacterSearchPanel({
     setCards([]);
     setTargetId(null);
     setDraftSearchId(null);
+    setWords("");
     await actions.newSearch();
   }
 
@@ -677,8 +774,15 @@ export function CharacterSearchPanel({
   const checked = searchEpisodes.reduce((sum, e) => sum + e.done, 0);
   const total = searchEpisodes.reduce((sum, e) => sum + e.total, 0);
   const runDevice = deviceLabel(run?.device ?? null);
+  // A Gemini run counts as running while the shell runs its job (its first
+  // lines can arrive before the page has started following the run).
+  const searchRunning = shownIsGemini
+    ? Boolean(run?.running && snapshot?.searchRunning === shownSearch?.id)
+    : Boolean(run?.running);
   let searchLine: string | null = null;
-  if (shownSearch && run) {
+  if (shownSearch && run && shownIsGemini) {
+    searchLine = geminiSearchLine({ ...run, running: searchRunning }, scoredCount);
+  } else if (shownSearch && run) {
     if (run.running) {
       searchLine = run.preparingPercent != null
         ? `Getting the character finder ready (first use only), ${Math.floor(run.preparingPercent)}%`
@@ -693,9 +797,15 @@ export function CharacterSearchPanel({
       searchLine = `${scoredCount} scenes checked. The search took ${formatDuration(run.elapsedSeconds)}${runDevice ? ` ${runDevice}` : ""}.`;
     }
   }
-  const liveNote = shownSearch && busyEpisode && !excluded.has(busyEpisode.id)
+  const liveNote = shownSearch && !shownIsGemini && busyEpisode && !excluded.has(busyEpisode.id)
     ? `${episodeTag(busyEpisode.path)} is still scanning; its matches appear as it goes.`
     : null;
+  const geminiNotes = shownIsGemini && run
+    ? geminiRunNotes(run, (episodeId) => {
+      const path = episodePaths.get(episodeId);
+      return path ? episodeTag(path) : "An episode";
+    })
+    : [];
   const pictures = React.useMemo(() => pictureProblems(run, cards), [run, cards]);
   const searchError = run?.error && run.errorCode !== "no-character-in-reference" ? run.error : null;
 
@@ -740,9 +850,10 @@ export function CharacterSearchPanel({
             </div>
             <p>
               {shownSearch
-                ? `${shown.length} of ${scoredCount} scanned scenes match`
+                ? `${shown.length} of ${scoredCount} ${shownIsGemini ? "checked" : "scanned"} scenes match`
                 : "Higher shows fewer scenes, with fewer mistakes."}
             </p>
+            {headRules && (<>
             <div className="charsearch-only">
               <div className="charsearch-only-text" title={ONLY_HELP}>
                 <span>Only these characters</span>
@@ -789,6 +900,7 @@ export function CharacterSearchPanel({
                 </span>
               </button>
             </div>
+            </>)}
           </section>
 
           <div className="conversion-segment charsearch-tabs" role="tablist" aria-label="Show">
@@ -873,6 +985,12 @@ export function CharacterSearchPanel({
               modelsRoot={snapshot.dev?.modelsRoot ?? ""}
               jobDevice={snapshot.jobDevice}
               onSave={(gpu, models) => void actions.setDev(gpu || null, models || null)}
+              gemini={{
+                pieceSeconds: snapshot.dev?.geminiPieceSeconds ?? null,
+                crf: snapshot.dev?.geminiCrf ?? null,
+                cutoff: snapshot.dev?.geminiCutoff ?? null,
+              }}
+              onSaveGemini={(pieceSeconds, crf, cutoff) => void actions.setDevGemini(pieceSeconds, crf, cutoff)}
             />
           )}
         </aside>
@@ -910,7 +1028,9 @@ export function CharacterSearchPanel({
               <strong>{shownSearch ? shownSearch.name : "No search open"}</strong>
               <span>{searchLine ?? (shownSearch ? "" : snapshot && episodes.length === 0
                 ? "Add episodes under Episodes, then a picture under Characters."
-                : "Paste a picture of a character under Characters, then press Search.")}</span>
+                : geminiWords
+                  ? "Type what to look for under Words, then press Search."
+                  : "Paste a picture of a character under Characters, then press Search.")}</span>
             </div>
             <div className="charsearch-perrow" role="radiogroup" aria-label="Scenes per row" title="Scenes per row">
               <span aria-hidden="true">Per row</span>
@@ -928,7 +1048,7 @@ export function CharacterSearchPanel({
                 </button>
               ))}
             </div>
-            {run?.running && (
+            {searchRunning && (
               <button type="button" className="conversion-pick-btn" onClick={() => void actions.cancelSearch()}>
                 <X size={14} /> Cancel
               </button>
@@ -945,6 +1065,9 @@ export function CharacterSearchPanel({
             )}
           </div>
           {liveNote && <p className="charsearch-live-note">{liveNote}</p>}
+          {geminiNotes.map((note) => (
+            <p key={note} className="charsearch-live-note charsearch-gemini-note">{note}</p>
+          ))}
           {searchError && <div className="interpolate-result is-error">{searchError}</div>}
           <div className="charsearch-grid-stage">
             {shown.length > 0 ? (
@@ -962,7 +1085,7 @@ export function CharacterSearchPanel({
               <div className="charsearch-grid-empty">
                 {!shownSearch ? (
                   <span>Found scenes appear here, {PER_ROW_WORDS[perRow]} to a row.</span>
-                ) : run?.running ? (
+                ) : searchRunning ? (
                   <span><Loader2 size={16} className="audio-spin" aria-hidden="true" /> Looking for matches</span>
                 ) : scoredCount > 0 && cast && !cast.some((member) => member.role === "include") ? (
                   <span>Set at least one character to Include to see scenes.</span>
@@ -1014,8 +1137,17 @@ export function CharacterSearchPanel({
           warning={pictures.warning}
           note={cardsNote}
           canSearch={canSearch}
-          searching={pastingInto !== null || Boolean(run?.running && draftMatchesShown)}
-          searchLabel={draftMatchesShown ? "Search again" : "Search"}
+          searching={pastingInto !== null || (geminiRoute
+            ? searchRunning && geminiDraftMatches
+            : Boolean(run?.running && draftMatchesShown))}
+          searchLabel={(geminiRoute ? geminiDraftMatches : draftMatchesShown) ? "Search again" : "Search"}
+          title={geminiWords ? "Words" : "Characters"}
+          route={<RouteSwitch route={route} onRoute={setRoute} />}
+          headExtra={geminiRoute ? <KindSwitch kind={geminiKind} onKind={setGeminiKind} /> : undefined}
+          body={geminiWords ? <WordsBox value={words} onChange={setWords} onSubmit={() => void runSearch()} /> : undefined}
+          footExtra={geminiRoute
+            ? <GeminiFoot keySaved={keySaved} clearShots={clearShots} onClearShots={setClearShots} />
+            : undefined}
           onTarget={setTargetId}
           onRename={(id, name) => updateCard(id, { name })}
           onNameDone={(id) => {
@@ -1046,16 +1178,29 @@ function DevSettings({
   modelsRoot,
   jobDevice,
   onSave,
+  gemini,
+  onSaveGemini,
 }: {
   gpuRuntime: string;
   modelsRoot: string;
   jobDevice: string;
   onSave: (gpuRuntime: string, modelsRoot: string) => void;
+  /** Gemini route: piece length, video quality and starting cutoff (empty = defaults). */
+  gemini: { pieceSeconds: number | null; crf: number | null; cutoff: number | null };
+  onSaveGemini: (pieceSeconds: number | null, crf: number | null, cutoff: number | null) => void;
 }) {
   const [gpu, setGpu] = React.useState(gpuRuntime);
   const [models, setModels] = React.useState(modelsRoot);
   React.useEffect(() => setGpu(gpuRuntime), [gpuRuntime]);
   React.useEffect(() => setModels(modelsRoot), [modelsRoot]);
+  const asText = (value: number | null) => (value == null ? "" : String(value));
+  const [piece, setPiece] = React.useState(asText(gemini.pieceSeconds));
+  const [crf, setCrf] = React.useState(asText(gemini.crf));
+  const [cutoff, setCutoff] = React.useState(asText(gemini.cutoff));
+  React.useEffect(() => setPiece(asText(gemini.pieceSeconds)), [gemini.pieceSeconds]);
+  React.useEffect(() => setCrf(asText(gemini.crf)), [gemini.crf]);
+  React.useEffect(() => setCutoff(asText(gemini.cutoff)), [gemini.cutoff]);
+  const asNumber = (text: string) => (text.trim() === "" || !Number.isFinite(Number(text)) ? null : Number(text));
   return (
     <details className="charsearch-dev">
       <summary>Dev: jobs ask for {jobDevice === "gpu" ? "the graphics card" : "the processor"}</summary>
@@ -1069,6 +1214,25 @@ function DevSettings({
       </label>
       <button type="button" className="conversion-pick-btn" onClick={() => onSave(gpu.trim(), models.trim())}>
         Save
+      </button>
+      <label>
+        Gemini piece length (s)
+        <input value={piece} inputMode="decimal" onChange={(event) => setPiece(event.currentTarget.value)} placeholder="Default 118 (2 min); 298 = 5 min" />
+      </label>
+      <label>
+        Gemini video quality (crf)
+        <input value={crf} inputMode="numeric" onChange={(event) => setCrf(event.currentTarget.value)} placeholder="Default 34" />
+      </label>
+      <label>
+        Gemini starting cutoff
+        <input value={cutoff} inputMode="decimal" onChange={(event) => setCutoff(event.currentTarget.value)} placeholder="Default 0.50" />
+      </label>
+      <button
+        type="button"
+        className="conversion-pick-btn"
+        onClick={() => onSaveGemini(asNumber(piece), asNumber(crf), asNumber(cutoff))}
+      >
+        Save Gemini
       </button>
     </details>
   );

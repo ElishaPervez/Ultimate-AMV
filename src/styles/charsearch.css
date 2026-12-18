@@ -457,8 +457,11 @@
 .charsearch-search-thumb {
   width: 38px;
   height: 38px;
+  display: grid;
+  place-items: center;
   overflow: hidden;
   border-radius: 7px;
+  color: #93a3ad;
   background: rgba(255, 255, 255, 0.05);
 }
 
@@ -1271,6 +1274,99 @@
   color: #eef5fa;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+}
+
+/* With the On this PC / Gemini switch under the heading: one more row. */
+.charsearch-refs:has(> .charsearch-route-row) {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+
+.charsearch-refs-head .charsearch-kind {
+  align-self: center;
+}
+
+.charsearch-route-row {
+  min-width: 0;
+  padding: 0 8px 9px;
+}
+
+.charsearch-route button {
+  min-height: 30px;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.charsearch-kind button.is-active {
+  color: #eef5fa;
+  background: rgb(var(--theme-accent-rgb) / 0.24);
+}
+
+/* The words of a Gemini words search, in place of the cards. */
+.charsearch-words {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  align-content: start;
+  gap: 7px;
+  padding: 0 8px 8px;
+}
+
+.charsearch-words-input {
+  width: 100%;
+  min-height: 74px;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 9px;
+  color: #eef5fa;
+  background: rgba(0, 0, 0, 0.22);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.charsearch-words-input::placeholder {
+  color: #6f7f89;
+}
+
+.charsearch-words-input:focus {
+  outline: none;
+  border-color: rgb(var(--theme-accent-rgb) / 0.6);
+}
+
+.charsearch-words .charsearch-refs-note {
+  padding: 0 2px;
+}
+
+/* Inside the pane foot the switch row needs no second divider. */
+.charsearch-refs-action .charsearch-clear-shots {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.charsearch-gemini-privacy {
+  min-width: 0;
+  margin: 0;
+  color: #7f8f99;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+/* A link-like button inside a line of text. */
+.charsearch-text-btn {
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.charsearch-text-btn:hover {
+  color: #eef5fa;
 }
 
 .charsearch-cards {

@@ -4,6 +4,9 @@ import {
   deviceLabel,
   foundLabel,
   formatDuration,
+  geminiRunNotes,
+  geminiSearchLine,
+  geminiWaitText,
   isNoFace,
   mergeLines,
   newSearchRun,
@@ -357,5 +360,108 @@ describe("face must be visible", () => {
       scene("3", [head(0, 0.8, false)]),
     ]);
     expect(shownWith(all, cast, { only: true })).toEqual(["1"]);
+  });
+});
+
+describe("Gemini route", () => {
+  const fold = (lines: Array<{ type: string; [key: string]: unknown }>) =>
+    lines.reduce(reduceSearchLine, newSearchRun("s1", 0));
+
+  it("shows the per-minute wait and clears it on the next progress", () => {
+    let run = fold([
+      { type: "started", searchId: "s1", episodeCount: 1 },
+      { type: "progress", searchId: "s1", episodeId: "ep-a", stage: "gemini", done: 40, total: 409 },
+      { type: "wait", searchId: "s1", reason: "rate-limit", seconds: 31 },
+    ]);
+    expect(run.wait).toEqual({ reason: "rate-limit", seconds: 31 });
+    expect(geminiSearchLine(run, 0)).toBe(
+      "Waiting for Google's per-minute limit, then going on by itself. 40 of 409 scenes checked.",
+    );
+    run = reduceSearchLine(run, { type: "progress", searchId: "s1", episodeId: "ep-a", stage: "gemini", done: 80, total: 409 });
+    expect(run.wait).toBeNull();
+    expect(geminiSearchLine(run, 0)).toBe("Asking Gemini, 80 of 409 scenes checked");
+    expect(geminiWaitText({ reason: "offline", seconds: 5 })).toBe("No connection to Google, trying again");
+  });
+
+  it("keeps going after a failed part or episode and says so", () => {
+    const run = fold([
+      { type: "started", searchId: "s1", episodeCount: 2, waitingEpisodes: 1 },
+      { type: "piece-error", searchId: "s1", episodeId: "ep-a", message: "Google had a problem." },
+      { type: "piece-error", searchId: "s1", episodeId: "ep-a", message: "Google had a problem." },
+      { type: "episode-error", searchId: "s1", episodeId: "ep-b", message: "The episode file could not be read." },
+      { type: "episode-error", searchId: "s1", episodeId: "ep-b", message: "again" },
+      { type: "done", searchId: "s1", elapsedSeconds: 75, requests: 3, replayedPieces: 0, unanswered: 0 },
+    ]);
+    expect(run.running).toBe(false);
+    expect(run.error).toBeNull();
+    expect(run.failedPieces).toBe(2);
+    expect(run.episodeErrors).toHaveLength(1);
+    expect(geminiRunNotes(run, (id) => (id === "ep-b" ? "S01E02" : "?"))).toEqual([
+      "2 parts of episodes could not be checked (Google had a problem). Press Search again to retry them.",
+      "S01E02 was left out: The episode file could not be read.",
+      "1 episode is still waiting for its scenes and will be searched when ready.",
+    ]);
+    expect(geminiSearchLine(run, 12)).toBe("12 scenes checked. The search took 1 min 15 s.");
+  });
+
+  it("a new run starts with a clean slate of problems", () => {
+    const first = fold([
+      { type: "piece-error", searchId: "s1", message: "x" },
+      { type: "wait", searchId: "s1", reason: "pace", seconds: 10 },
+    ]);
+    const next = reduceSearchLine(first, { type: "started", searchId: "s1", episodeCount: 1 });
+    expect(next.failedPieces).toBe(0);
+    expect(next.pieceError).toBeNull();
+    expect(next.wait).toBeNull();
+  });
+
+  it("says when every scene came from saved answers and nothing was sent", () => {
+    const replay = fold([
+      { type: "started", searchId: "s1", episodeCount: 1, replayOnly: true },
+      { type: "done", searchId: "s1", elapsedSeconds: 1, requests: 0, replayedPieces: 13, unanswered: 0 },
+    ]);
+    expect(replay.replayOnly).toBe(true);
+    expect(geminiSearchLine(replay, 409)).toBe("409 scenes from saved answers. Nothing was sent to Google.");
+    const partial = reduceSearchLine(replay, {
+      type: "done", searchId: "s1", elapsedSeconds: 1, requests: 0, replayedPieces: 2, unanswered: 330,
+    });
+    expect(geminiSearchLine(partial, 79)).toBe(
+      "79 scenes from saved answers, 330 not checked yet. Press Search to check them.",
+    );
+    const none = reduceSearchLine(replay, {
+      type: "done", searchId: "s1", elapsedSeconds: 1, requests: 0, replayedPieces: 0, unanswered: 409,
+    });
+    expect(geminiSearchLine(none, 0)).toBe("409 scenes not checked yet. Press Search to check them.");
+  });
+
+  it("explains a run with no episode ready yet", () => {
+    const armed = fold([
+      { type: "done", searchId: "s1", noReadyEpisodes: true, waitingEpisodes: 2, replayOnly: false },
+    ]);
+    expect(geminiSearchLine(armed, 0)).toBe("No episode has its scenes yet. The search starts as soon as one does.");
+    expect(geminiRunNotes(armed, () => "?")).toEqual([]); // the status line already says it
+    const opened = fold([{ type: "done", searchId: "s1", noReadyEpisodes: true, waitingEpisodes: 2, replayOnly: true }]);
+    expect(geminiSearchLine(opened, 0)).toBe("No episode has its scenes yet. Press Search once they do.");
+  });
+
+  it("filters Gemini answers by the cutoff, for words and for photo cards", () => {
+    const gemini = (clipId: string, scores: number[], start: number) =>
+      line({
+        clipId, start, score: Math.max(...scores), characters: scores.map((score) => ({ score })),
+        detail: { route: "gemini", piece: 1 },
+      });
+    const base = { episodeOrder: ["ep-a"], excluded: new Set<string>() };
+    // Words: one answer per scene, no cast.
+    const words = results([gemini("1", [0.9], 1), gemini("2", [0.5], 2), gemini("3", [0.49], 3)]);
+    expect(visibleResults(words.values(), { ...base, threshold: 0.5 }).map((r) => r.clipId)).toEqual(["1", "2"]);
+    expect(visibleResults(words.values(), { ...base, threshold: 0.8 }).map((r) => r.clipId)).toEqual(["1"]);
+    // Photo: one answer per card, Include and Exclude as on this PC.
+    const cast: CastMember[] = [
+      { name: "Chinatsu", role: "include" },
+      { name: "Taiki", role: "exclude" },
+    ];
+    const photo = results([gemini("1", [0.9, 0.1], 1), gemini("2", [0.9, 0.7], 2), gemini("3", [0.3, 0.1], 3)]);
+    expect(visibleResults(photo.values(), { ...base, threshold: 0.5, cast }).map((r) => r.clipId)).toEqual(["1"]);
+    expect(visibleResults(photo.values(), { ...base, threshold: 0.75, cast }).map((r) => r.clipId)).toEqual(["1", "2"]);
   });
 });

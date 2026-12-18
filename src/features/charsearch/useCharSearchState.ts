@@ -4,7 +4,13 @@ import { listen } from "@tauri-apps/api/event";
 import { logFrontend, safeLogValue } from "../../lib/log";
 import { parseBridgePayload, readBridgeError } from "../../utils/bridge";
 import type { AppConfig } from "../../types/app";
-import type { CharCharacter, CharClipLine, CharLineEvent, CharSearchSnapshot } from "../../types/charsearch";
+import type {
+  CharCharacter,
+  CharClipLine,
+  CharGeminiKind,
+  CharLineEvent,
+  CharSearchSnapshot,
+} from "../../types/charsearch";
 import {
   mergeLines,
   newSearchRun,
@@ -98,7 +104,7 @@ export function useCharSearchState() {
 
     const timer = window.setInterval(flush, FLUSH_MS);
 
-    void (async () => {
+    const load = async () => {
       const clipMode = await readClipMode();
       try {
         const state = await invoke<CharSearchSnapshot>("charsearch_state", { clipMode });
@@ -113,11 +119,16 @@ export function useCharSearchState() {
         });
         if (!disposed) setError(readBridgeError(cause));
       }
-    })();
+    };
+    void load();
+    // The Gemini key was saved or removed in Settings: this page stays mounted, so read it again.
+    const onGeminiChanged = () => void load();
+    window.addEventListener("charsearch-gemini-changed", onGeminiChanged);
 
     return () => {
       disposed = true;
       window.clearInterval(timer);
+      window.removeEventListener("charsearch-gemini-changed", onGeminiChanged);
       unlisteners.forEach((unlisten) => unlisten());
     };
   }, []);
@@ -155,6 +166,19 @@ export function useCharSearchState() {
       if (state?.activeSearchId) show(state.activeSearchId, true);
       return state;
     },
+    /** The Gemini (your key) route: the character cards, or typed words. */
+    startGeminiSearch: async (search: {
+      kind: CharGeminiKind;
+      characters: CharCharacter[];
+      query: string;
+      clearShots: boolean;
+      name: string;
+      searchId: string | null;
+    }) => {
+      const state = await call("charsearch_start_gemini_search", search);
+      if (state?.activeSearchId) show(state.activeSearchId, true);
+      return state;
+    },
     /** Names and Include / Exclude only; the results update without a new job. */
     updateCharacters: (searchId: string, characters: CharCharacter[]) =>
       call("charsearch_update_characters", { searchId, characters }),
@@ -177,6 +201,8 @@ export function useCharSearchState() {
       call("charsearch_set_episode_included", { searchId, episodeId, included }),
     setDev: (gpuRuntime: string | null, modelsRoot: string | null) =>
       call("charsearch_dev_set", { gpuRuntime, modelsRoot }),
+    setDevGemini: (pieceSeconds: number | null, crf: number | null, cutoff: number | null) =>
+      call("charsearch_dev_set_gemini", { pieceSeconds, crf: crf == null ? null : Math.round(crf), cutoff }),
     clearError: () => setError(null),
     showError: (message: string) => setError(message),
   }), [call, show]);

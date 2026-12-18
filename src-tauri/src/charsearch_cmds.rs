@@ -2126,7 +2126,14 @@ fn start_gemini_job(app: &AppHandle, search_id: &str, full: bool) {
         emit_line(
             app,
             "search",
-            json!({ "type": "done", "searchId": search.id, "scored": 0, "noReadyEpisodes": true, "waitingEpisodes": waiting }),
+            json!({
+                "type": "done",
+                "searchId": search.id,
+                "scored": 0,
+                "noReadyEpisodes": true,
+                "waitingEpisodes": waiting,
+                "replayOnly": !full,
+            }),
         );
         emit_state(app);
         return;
@@ -2936,7 +2943,7 @@ pub(crate) fn charsearch_start_gemini_search(
 pub(crate) async fn charsearch_gemini_check_key() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let Some(key) = gemini_key::read_key() else {
-            return Ok(json!({ "ok": false, "code": "no-key", "message": "No key saved yet. Paste your key and press Save." }));
+            return Ok(json!({ "ok": false, "code": "no-key", "message": "No key saved yet. Paste your key and press Save key." }));
         };
         let root = app_root()?;
         let mut command = charsearch_command(&charsearch_cli(&root), &["gemini-check"], false)?;

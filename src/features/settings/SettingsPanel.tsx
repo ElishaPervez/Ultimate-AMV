@@ -14,6 +14,7 @@ import { EngineSettings, type CacheSize } from "./EngineSettings";
 import { FeatureSettings } from "./FeatureSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { SettingsConfirmModal } from "./SettingsConfirmModal";
+import { takeSettingsRequest } from "./settingsRequest";
 
 function formatSetupLogLine(progress: AudioSetupProgress): string {
   const parts = [];
@@ -84,6 +85,29 @@ export function SettingsPanel({ themeColors }: SettingsPanelProps) {
     window.addEventListener("bg-saved", onBgSaved);
     return () => window.removeEventListener("bg-saved", onBgSaved);
   }, []);
+
+  // Another page asked for a group here (Character Search: "Add it in Settings").
+  const [scrollTarget, setScrollTarget] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    const apply = () => {
+      const request = takeSettingsRequest();
+      if (!request) return;
+      setActiveTab(request.tab);
+      setScrollTarget(request.group);
+    };
+    apply();
+    window.addEventListener("settings-open", apply);
+    return () => window.removeEventListener("settings-open", apply);
+  }, []);
+
+  React.useEffect(() => {
+    if (!scrollTarget) return;
+    const frame = window.requestAnimationFrame(() => {
+      document.getElementById(`settings-${scrollTarget}`)?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+      setScrollTarget(null);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [scrollTarget, activeTab]);
 
   React.useEffect(() => {
     const handler = (e: Event) => {

@@ -17,6 +17,7 @@ import type { AppConfig } from "../../types/app";
 import { Dropdown } from "../../components/Dropdown";
 import { VideoOutputControl } from "../video/VideoOutputControl";
 import { useTsukyioAuth } from "../tsukyio/useTsukyioAuth";
+import { CharSearchGeminiSettings } from "./CharSearchGeminiSettings";
 
 const GRID_PREVIEW_SPEED_SPEC = {
   label: "Grid preview speed",
@@ -520,6 +521,8 @@ export function FeatureSettings({
           />
         </div>
       </div>
+
+      <CharSearchGeminiSettings />
     </div>
   );
 }

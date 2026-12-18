@@ -534,6 +534,60 @@
   border-color: var(--accent-border);
 }
 
+/* ── Character Search: the Gemini key ── */
+.settings-gemini .settings-path-browse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-gemini .settings-path-browse-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.settings-gemini .settings-path-browse-btn:disabled:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.settings-gemini-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 12px 8px;
+}
+
+.settings-gemini-check,
+.settings-gemini-steps {
+  margin: 0 12px 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-gemini-check.is-ok {
+  color: #5fe6a0;
+}
+
+.settings-gemini-check.is-error {
+  color: #f4a3b4;
+}
+
+.settings-gemini-steps {
+  padding-left: 18px;
+  color: var(--muted);
+}
+
+.settings-gemini-steps li + li {
+  margin-top: 2px;
+}
+
+.settings-group.glass.settings-gemini .setting-row:last-child {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
 .settings-format-select {
   flex-shrink: 0;
   background: rgba(255, 255, 255, 0.05);

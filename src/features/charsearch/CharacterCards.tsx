@@ -1,3 +1,4 @@
+import type React from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ImagePlus, Loader2, Search, UserPlus, X } from "lucide-react";
 import type { CharCharacter, CharRole } from "../../types/charsearch";
@@ -35,7 +36,22 @@ export function CharacterCards({
   onPick,
   onAddCard,
   onSearch,
+  title = "Characters",
+  route,
+  headExtra,
+  body,
+  footExtra,
 }: {
+  /** The pane's heading ("Characters", or "Words" for a Gemini words search). */
+  title?: string;
+  /** Where the search runs (On this PC / Gemini), under the heading. */
+  route?: React.ReactNode;
+  /** Next to the heading (Gemini: Photo / Words). */
+  headExtra?: React.ReactNode;
+  /** Replaces the cards (Gemini: the words box). */
+  body?: React.ReactNode;
+  /** Above the note and the Search button (Gemini: key, Clear shots only, privacy). */
+  footExtra?: React.ReactNode;
   cards: CharCharacter[];
   targetId: string | null;
   /** The card a pasted picture is being saved into. */
@@ -64,9 +80,11 @@ export function CharacterCards({
   return (
     <section className="charsearch-refs" aria-label="Characters to search for">
       <header className="charsearch-refs-head">
-        <span className="conversion-field-label">Characters</span>
-        {cards.length > 0 && <strong>{cards.length}</strong>}
+        <span className="conversion-field-label">{title}</span>
+        {headExtra ?? (cards.length > 0 && <strong>{cards.length}</strong>)}
       </header>
+      {route && <div className="charsearch-route-row">{route}</div>}
+      {body ?? (
       <div className="charsearch-cards" role="list">
         {cards.map((card) => {
           const target = card.id === targetId;
@@ -177,7 +195,9 @@ export function CharacterCards({
           </button>
         )}
       </div>
+      )}
       <div className="charsearch-refs-action">
+        {footExtra}
         {problem ? (
           <p className="charsearch-refs-problem" role="alert">{problem}</p>
         ) : note ? (
