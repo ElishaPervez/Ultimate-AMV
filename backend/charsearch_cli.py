@@ -21,6 +21,14 @@
       Every head of one scanned episode for the head gallery
       (amv_charsearch/gallery.py). Prints done {"path": the saved gallery
       file, ...} | cancelled | error. Loads no model; reuses the saved file.
+  python -I backend\\charsearch_cli.py gemini --request <file.json>
+      The "Gemini (your key)" search (amv_charsearch/gemini_video.py): numbered
+      video pieces sent to Google's Gemini Decision 2. Same output and cancel
+      rules. The key comes from ULTIMATE_AMV_GEMINI_KEY (set by the app from
+      Windows Credential Manager), never from the request file.
+  python -I backend\\charsearch_cli.py gemini-check
+      One tiny request that proves the key in ULTIMATE_AMV_GEMINI_KEY works.
+      Prints {"type": "key-check", "ok", "code", "message"}.
   python -I backend\\charsearch_cli.py matchers
   python -I backend\\charsearch_cli.py score-folder <labelled set or labelled root> --matcher NAME
   python -I backend\\charsearch_cli.py score-key --episode E --clips C.json --key K.json --matcher NAME
@@ -128,6 +136,38 @@ def _add_common(parser):
     parser.add_argument("--out", default="", help="folder for the results files")
 
 
+def run_gemini_command(args):
+    """The two Gemini commands. The key is read once and taken out of this
+    process's environment, so no child process (ffmpeg) ever inherits it."""
+    from amv_charsearch import gemini_api, gemini_video
+
+    environ = {gemini_api.KEY_ENV: os.environ.pop(gemini_api.KEY_ENV, "")}
+    if args.command == "gemini-check":
+        code = gemini_video.run_key_check(emit, environ=environ)
+        sys.stdout.flush()
+        return code
+    try:
+        with open(args.request, encoding="utf-8") as handle:
+            request = json.load(handle)
+    except (OSError, ValueError) as error:
+        emit({"type": "error", "message": f"Could not read the gemini request: {error}"})
+        return 1
+    if not isinstance(request, dict):
+        emit({"type": "error", "message": "The gemini request must be a JSON object."})
+        return 1
+    try:
+        import clip_cli  # noqa: F401 - its ffmpeg kill job; imported before stdin is watched
+    except Exception:  # noqa: BLE001 - best effort, as in the search command
+        pass
+    token = gemini_video.JobToken()
+    watch_stdin_for_cancel(token)
+    code = gemini_video.run_gemini_search(request, emit, token, environ=environ)
+    token.cancel()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Ultimate AMV character search")
     sub = parser.add_subparsers(dest="command")
@@ -139,6 +179,9 @@ def main(argv=None):
     faces.add_argument("--request", required=True, help="path to the request JSON file (same shape as scan)")
     gallery = sub.add_parser("gallery", help="every head of one scanned episode for the head gallery (JSON lines out)")
     gallery.add_argument("--request", required=True, help="path to the request JSON file (same shape as scan)")
+    gemini = sub.add_parser("gemini", help="search episodes with Gemini Decision 2 (JSON lines out)")
+    gemini.add_argument("--request", required=True, help="path to the request JSON file")
+    sub.add_parser("gemini-check", help="check the Gemini key in ULTIMATE_AMV_GEMINI_KEY (one JSON line out)")
     sub.add_parser("matchers", help="list matchers as JSON")
     folder = sub.add_parser("score-folder", help="score a matcher against a folder of labelled clip files")
     folder.add_argument("path", help="one labelled set folder, or the labelled folder holding several sets")
@@ -151,6 +194,11 @@ def main(argv=None):
     key.add_argument("--key", action="append", required=True, help="answer key file (repeat for more characters)")
     _add_common(key)
     args = parser.parse_args(argv)
+
+    if args.command in ("gemini", "gemini-check"):
+        # Needs only the standard library and ffmpeg, so it does not wait on
+        # the AI engine check below (scene lists come from the app).
+        return run_gemini_command(args)
 
     if args.command in ("search", "scan", "faces", "gallery"):
         import queue

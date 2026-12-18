@@ -1,0 +1,595 @@
+"""Character Search's Gemini route: answer reading, error kinds, pieces and
+captions, mapping answers back to scenes, pacing and the 429 wait, saved
+answers, cancel, and one bad piece versus a bad key.
+
+No request ever leaves this PC: every test hands the code a fake "post"
+function. ffmpeg is faked too, except in the one test that builds a real
+piece (skipped when the tools folder has no ffmpeg with the subtitles filter).
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import types
+from pathlib import Path
+
+import pytest
+
+BACKEND = Path(__file__).resolve().parents[1]
+if str(BACKEND) not in sys.path:
+    sys.path.insert(0, str(BACKEND))
+
+from amv_charsearch import gemini_api, gemini_video  # noqa: E402
+from amv_charsearch.scenes import scene_windows  # noqa: E402
+
+KEY = "test-key-0123456789-never-shown"
+JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 64 + b"\xff\xd9"
+
+
+# -- helpers ---------------------------------------------------------------------
+
+class FakeClock:
+    """A clock that only moves when someone sleeps, shared by all threads."""
+
+    def __init__(self, start=1_000_000.0):
+        self.now = start
+        self.lock = threading.Lock()
+        self.slept = 0.0
+
+    def __call__(self):
+        with self.lock:
+            return self.now
+
+    def sleep(self, seconds):
+        with self.lock:
+            self.now += max(0.0, float(seconds))
+            self.slept += max(0.0, float(seconds))
+
+
+def scene_list(count, length=4.0):
+    return [{"index": i, "start": i * length, "end": (i + 1) * length} for i in range(count)]
+
+
+def answer_body(questions, score_for, tokens=1000):
+    answers = {}
+    for qid in questions:
+        answers[qid] = {"noul": score_for(qid), "confidence": 0.99, "type": "noul"}
+    return json.dumps({"answers": answers, "usage": {"total_input_tokens": tokens, "total_tokens": tokens + 5}})
+
+
+def scene_of(qid):
+    return int(qid.rsplit("_", 1)[1])
+
+
+def even_scenes(qid):
+    """Scenes with an even number are a yes."""
+    return 0.93 if scene_of(qid) % 2 == 0 else 0.04
+
+
+class FakePost:
+    """Answers every request; `plan` can replace answers by request number
+    (1 based) with (status, headers, text) or an exception."""
+
+    def __init__(self, score_for=even_scenes, plan=None):
+        self.score_for = score_for
+        self.plan = dict(plan or {})
+        self.calls = []
+        self.lock = threading.Lock()
+
+    def __call__(self, body, key, timeout):
+        with self.lock:
+            self.calls.append({"key": key, "questions": sorted(body["questions"]), "body": body})
+            number = len(self.calls)
+        planned = self.plan.get(number)
+        if callable(planned):
+            planned = planned(body)
+        if isinstance(planned, Exception):
+            raise planned
+        if planned is not None:
+            return planned
+        return 200, {}, answer_body(body["questions"], self.score_for)
+
+
+@pytest.fixture
+def fake_tools(monkeypatch):
+    """ffmpeg stand-in: a piece is a few bytes, a still is a tiny whole JPEG."""
+    built = []
+
+    def run_tool(command, token, cwd=None, timeout=900.0):
+        if token.cancelled():
+            raise gemini_api.Cancelled()
+        if "-frames:v" in command:
+            Path(command[-1]).write_bytes(JPEG)
+        else:
+            built.append(command)
+            Path(cwd, command[-1]).write_bytes(b"fake mp4 " + str(len(built)).encode())
+        return None
+
+    monkeypatch.setattr(gemini_video, "run_tool", run_tool)
+    return built
+
+
+@pytest.fixture
+def episode(tmp_path):
+    path = tmp_path / "episode.mkv"
+    path.write_bytes(b"not a real video, only its content is fingerprinted " * 50)
+    return path
+
+
+@pytest.fixture
+def reference(tmp_path):
+    path = tmp_path / "chinatsu.jpg"
+    path.write_bytes(JPEG)
+    return path
+
+
+def request_for(tmp_path, episode, reference=None, kind="photo", **extra):
+    request = {
+        "searchId": "s1", "kind": kind, "tier": "free", "pieceSeconds": 20,
+        "episodes": [{"episodeId": "ep-1", "episode": str(episode), "scenes": scene_list(30), "fps": 23.976}],
+        "stateRoot": str(tmp_path / "gemini-state"), "cacheRoot": str(tmp_path / "scans"),
+    }
+    if kind == "photo":
+        request["characters"] = [{"id": "c1", "role": "include", "images": [str(reference)]}]
+    else:
+        request["query"] = "close-up of eyes"
+    request.update(extra)
+    return request
+
+
+def run(request, post, clock=None, token=None, environ=None):
+    clock = clock or FakeClock()
+    lines = []
+    lock = threading.Lock()
+
+    def emit(line):
+        with lock:
+            lines.append(json.loads(json.dumps(line)))
+
+    code = gemini_video.run_gemini_search(
+        request, emit, token=token, post=post, sleep=clock.sleep, clock=clock, wall=clock, ffmpeg="ffmpeg.exe",
+        environ={gemini_api.KEY_ENV: KEY} if environ is None else environ)
+    return code, lines
+
+
+def of_type(lines, kind):
+    return [line for line in lines if line.get("type") == kind]
+
+
+# -- answers ---------------------------------------------------------------------
+
+def test_the_yes_probability_is_noul_never_confidence():
+    assert gemini_api.read_probability({"noul": 0.12, "confidence": 0.97}) == 0.12
+    assert gemini_api.read_probability({"noul": 1}) == 1.0
+    for bad in ({"confidence": 0.9}, {"noul": "0.5"}, {"noul": True}, {"noul": 1.4}, None, 0.5):
+        with pytest.raises(ValueError):
+            gemini_api.read_probability(bad)
+
+
+def test_unreadable_answers_are_left_out_not_guessed():
+    answers = gemini_video.normalise_answers({"p0_1": {"noul": 0.8}, "p0_2": {"confidence": 0.8}, "p0_3": {"noul": None}})
+    assert answers == {"p0_1": 0.8}
+
+
+def test_used_tokens_prefer_googles_count():
+    assert gemini_api.used_tokens({"usage": {"total_input_tokens": 9000, "total_tokens": 9100}}, 5000) == 9000
+    assert gemini_api.used_tokens({"usage": {}}, 5000) == 5000
+
+
+# -- errors ----------------------------------------------------------------------
+
+def google_error(code, message, status="", details=None):
+    error = {"code": code, "message": message}
+    if status:
+        error["status"] = status
+    if details:
+        error["details"] = details
+    return json.dumps({"error": error})
+
+
+@pytest.mark.parametrize("status, text, kind", [
+    (400, google_error(400, "API key not valid. Please pass a valid API key.", "INVALID_ARGUMENT"), "bad-key"),
+    (401, google_error("authentication", "Invalid credentials"), "bad-key"),
+    (403, google_error(403, "Permission denied", "PERMISSION_DENIED"), "bad-key"),
+    (400, google_error(400, "User location is not supported for the API use.", "FAILED_PRECONDITION"), "region"),
+    (403, google_error("permission_denied", "This country or region is not supported"), "region"),
+    (400, google_error(400, "Billing is required for this model.", "FAILED_PRECONDITION"), "billing"),
+    (402, google_error("payment_required", "Add credit"), "billing"),
+    (404, google_error("model_not_found", "models/gemini-decision-2 is not found"), "model"),
+    (503, google_error(503, "The model is overloaded.", "UNAVAILABLE"), "server"),
+    (429, google_error("rate_limit_exceeded", "Too many tokens per minute"), "rate-limit"),
+    (429, google_error(429, "Resource exhausted", "RESOURCE_EXHAUSTED", [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+         "violations": [{"quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_input_token_count",
+                         "quotaId": "GenerateContentInputTokensPerModelPerMinute-FreeTier"}]}]), "rate-limit"),
+    (429, google_error("quota_exceeded", "Daily quota used up"), "daily-quota"),
+    (429, google_error(429, "Resource exhausted", "RESOURCE_EXHAUSTED", [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+         "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]), "daily-quota"),
+    (413, google_error(413, "Request too large"), "refused"),
+])
+def test_google_errors_become_plain_kinds(status, text, kind):
+    assert gemini_api.classify(status, text)[0] == kind
+
+
+def test_only_rate_limits_and_server_trouble_are_retried():
+    assert gemini_api.classify(429, google_error("rate_limit_exceeded", "x")) == ("rate-limit", True)
+    assert gemini_api.classify(500, "") == ("server", True)
+    assert gemini_api.classify(401, "")[1] is False
+
+
+def test_fatal_kinds_stop_the_whole_search():
+    for kind in ("no-key", "bad-key", "region", "billing", "model", "daily-quota", "offline"):
+        assert gemini_api.DecisionError(kind, "x").fatal
+    for kind in ("rate-limit", "server", "refused", "answer"):
+        assert not gemini_api.DecisionError(kind, "x").fatal
+
+
+def test_wait_hint_comes_from_google_first():
+    assert gemini_api.retry_delay(429, {"Retry-After": "7"}, "", 0) == 7.0
+    retry_info = google_error(429, "slow down", "RESOURCE_EXHAUSTED",
+                              [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "23s"}])
+    assert gemini_api.retry_delay(429, {}, retry_info, 0) == 23.0
+    assert gemini_api.retry_delay(429, {}, "", 0) == gemini_api.DEFAULT_RATE_WAIT
+    assert gemini_api.retry_delay(503, {}, "", 1) == gemini_api.BACKOFF_SECONDS[1]
+
+
+# -- pieces and captions ---------------------------------------------------------
+
+def test_pieces_follow_scene_boundaries_and_the_short_tail_joins():
+    windows = scene_windows(scene_list(31), 24.0)   # 124 s of 4 s scenes
+    pieces = gemini_video.plan_pieces(windows, 40)
+    # 40 s pieces of ten scenes; the last 4 s scene is too short alone and joins.
+    assert [len(piece) for piece in pieces] == [10, 10, 11]
+    flat = [w["index"] for piece in pieces for w in piece]
+    assert flat == list(range(31))
+
+
+def test_pieces_never_ask_more_than_googles_question_limit():
+    windows = scene_windows(scene_list(1200, 0.5), 24.0)
+    pieces = gemini_video.plan_pieces(windows, 10_000, questions_per_scene=2)
+    assert all(len(piece) * 2 <= gemini_video.MAX_QUESTIONS for piece in pieces)
+    assert sum(len(piece) for piece in pieces) == 1200
+
+
+def test_captions_use_raw_times_inside_the_piece():
+    windows = scene_windows([{"index": 40, "start": 120.0, "end": 125.5}, {"index": 41, "start": 125.5, "end": 131.25}], 23.976)
+    text = gemini_video.captions(windows)
+    assert "Dialogue: 0,0:00:00.00,0:00:05.50,N,,0,0,0,,CLIP 41" in text
+    assert "Dialogue: 0,0:00:05.50,0:00:11.25,N,,0,0,0,,CLIP 42" in text
+    assert gemini_video.ass_time(3725.456) == "1:02:05.46"
+
+
+def test_questions_name_each_scene_and_each_person():
+    windows = scene_windows(scene_list(2), 24.0)
+    people = [{"label": "Person A"}, {"label": "Person B"}]
+    questions = gemini_video.build_questions("photo", windows, people)
+    assert sorted(questions) == ["p0_1", "p0_2", "p1_1", "p1_2"]
+    assert questions["p1_2"]["instructions"] == "Is Person B on screen while the caption reads CLIP 2?"
+    typed = gemini_video.build_questions("text", windows, query="close-up of eyes")
+    assert typed["q_1"]["instructions"] == 'Does "close-up of eyes" describe what is on screen while the caption reads CLIP 1?'
+
+
+def test_typed_words_cannot_break_the_question():
+    assert gemini_video.clean_query('  a "quoted"\n  thing ') == "a 'quoted' thing"
+
+
+def test_the_piece_comes_after_the_reference_pictures():
+    people = [{"label": "Person A", "pictures": [{"data": JPEG, "mime": "image/jpeg"}]}]
+    parts = gemini_video.build_parts("photo", b"video", people)
+    assert [part["type"] for part in parts] == ["text", "image", "text", "video", "text"]
+    assert parts[3]["processing"] == {"type": "static", "fps": 1}
+    assert parts[3]["resolution"] == "low"
+
+
+# -- mapping answers to scenes ---------------------------------------------------
+
+def test_answers_map_back_to_their_scenes():
+    windows = scene_windows(scene_list(3), 24.0)
+    answers = {"p0_1": 0.9, "p1_1": 0.2, "p0_2": 0.1, "p1_2": 0.7, "p0_3": 0.6}   # p1_3 missing
+    results = gemini_video.scene_results("photo", windows, answers, ["include", "include"])
+    assert [(scene["index"], scores) for scene, scores in results] == [(0, [0.9, 0.2]), (1, [0.1, 0.7]), (2, None)]
+
+
+def test_excluded_characters_do_not_count_toward_the_score():
+    assert gemini_video.best_included([0.9, 0.2], ["exclude", "include"]) == 0.2
+    assert gemini_video.best_included([0.9], ["exclude"]) == 0.0
+
+
+# -- pacing and waiting ----------------------------------------------------------
+
+def test_the_token_window_holds_requests_until_the_minute_frees_up(tmp_path):
+    clock = FakeClock()
+    window = gemini_api.TokenWindow(10_000, tmp_path / "window.json", clock=clock)
+    entry, wait = window.try_reserve(8_000)
+    assert entry is not None and wait == 0.0
+    entry2, wait2 = window.try_reserve(8_000)
+    assert entry2 is None and 60 < wait2 <= gemini_api.WINDOW_SECONDS
+    # A second job sees the first one's tokens through the shared file.
+    other = gemini_api.TokenWindow(10_000, tmp_path / "window.json", clock=clock)
+    assert other.wait_seconds(8_000) > 60
+    clock.sleep(gemini_api.WINDOW_SECONDS)
+    assert window.try_reserve(8_000)[0] is not None
+
+
+def test_a_429_waits_for_the_per_minute_limit_then_goes_again(tmp_path):
+    clock = FakeClock()
+    waits = []
+    post = FakePost(plan={1: (429, {"Retry-After": "7"}, google_error("rate_limit_exceeded", "per minute"))})
+    client = gemini_api.DecisionClient(KEY, gemini_api.TokenWindow(48_000, clock=clock), post=post, sleep=clock.sleep,
+                                       clock=clock, on_wait=lambda reason, seconds: waits.append((reason, seconds)))
+    data = client.ask([gemini_api.text_part("x")], {"p0_1": {"type": "noul", "instructions": "?"}}, 500)
+    assert data["answers"]["p0_1"]["noul"] == 0.04
+    assert waits == [("rate-limit", 7.0)]
+    assert clock.slept >= 7.0
+    assert len(post.calls) == 2 and client.requests == 2
+    assert client.tokens == 1000
+
+
+def test_a_daily_limit_is_not_waited_out():
+    clock = FakeClock()
+    post = FakePost(plan={1: (429, {}, google_error("quota_exceeded", "daily"))})
+    client = gemini_api.DecisionClient(KEY, gemini_api.TokenWindow(48_000, clock=clock), post=post, sleep=clock.sleep,
+                                       clock=clock)
+    with pytest.raises(gemini_api.DecisionError) as raised:
+        client.ask([gemini_api.text_part("x")], {"q_1": {"type": "noul", "instructions": "?"}}, 500)
+    assert raised.value.kind == "daily-quota" and raised.value.fatal
+    assert len(post.calls) == 1
+
+
+def test_no_connection_retries_then_says_so_without_the_key():
+    clock = FakeClock()
+    post = FakePost(plan={n: OSError(f"connect failed for key {KEY}") for n in range(1, 10)})
+    client = gemini_api.DecisionClient(KEY, gemini_api.TokenWindow(48_000, clock=clock), post=post, sleep=clock.sleep,
+                                       clock=clock)
+    with pytest.raises(gemini_api.DecisionError) as raised:
+        client.ask([gemini_api.text_part("x")], {"q_1": {"type": "noul", "instructions": "?"}}, 500)
+    assert raised.value.kind == "offline"
+    assert len(post.calls) == gemini_api.NETWORK_RETRIES + 1
+    assert KEY not in raised.value.detail and KEY not in str(raised.value)
+
+
+# -- the whole search ------------------------------------------------------------
+
+def test_a_photo_search_scores_every_scene_and_saves_the_answers(tmp_path, episode, reference, fake_tools):
+    post = FakePost()
+    code, lines = run(request_for(tmp_path, episode, reference), post)
+    assert code == 0, lines
+    started = of_type(lines, "started")[0]
+    assert started["pieceCount"] == 6 and started["route"] == "gemini"
+    clips = of_type(lines, "clip")
+    assert sorted(clip["sceneIndex"] for clip in clips) == list(range(30))
+    for clip in clips:
+        assert clip["clipId"] == str(clip["sceneIndex"])
+        # Raw times for export, padded times for preview.
+        assert clip["sourceStart"] == clip["sceneIndex"] * 4.0
+        assert clip["sourceEnd"] == (clip["sceneIndex"] + 1) * 4.0
+        assert clip["start"] >= clip["sourceStart"] and clip["end"] < clip["sourceEnd"]
+        expected = 0.93 if (clip["sceneIndex"] + 1) % 2 == 0 else 0.04
+        assert clip["score"] == expected and clip["characters"] == [{"score": expected}]
+        assert clip["cached"] is False and clip["detail"]["route"] == "gemini"
+        # Stills only where the slider could ever show the scene.
+        assert bool(clip["still"]) == (expected >= gemini_video.STILL_FLOOR)
+    done = of_type(lines, "done")[0]
+    assert done["requests"] == 6 and done["tokens"] == 6000
+    assert done["scored"] == 30 and done["matchesAtDefault"] == 15 and done["failedPieces"] == 0
+    assert of_type(lines, "progress")[-1]["percent"] == 100.0
+    assert len(list((tmp_path / "gemini-state" / "answers").rglob("*.json"))) == 6
+    # Every request carried the key in the header only, and the work folder is gone.
+    assert all(call["key"] == KEY for call in post.calls)
+    assert not any((tmp_path / "gemini-state" / "work").iterdir())
+    assert KEY not in json.dumps(lines)
+
+
+def test_the_same_search_again_never_sends_or_pays(tmp_path, episode, reference, fake_tools):
+    request = request_for(tmp_path, episode, reference)
+    first = FakePost()
+    run(request, first)
+    built = len(fake_tools)
+    again = FakePost()
+    code, lines = run(request, again)
+    assert code == 0
+    assert again.calls == [] and len(fake_tools) == built
+    done = of_type(lines, "done")[0]
+    assert done["replayedPieces"] == 6 and done["requests"] == 0 and done["tokens"] == 0
+    clips = of_type(lines, "clip")
+    assert len(clips) == 30 and all(clip["cached"] for clip in clips)
+
+
+def test_saved_answers_are_reused_even_without_a_key(tmp_path, episode, reference, fake_tools):
+    request = request_for(tmp_path, episode, reference)
+    run(request, FakePost())
+    code, lines = run(request, FakePost(), environ={})
+    assert code == 0 and len(of_type(lines, "clip")) == 30
+
+
+def test_a_different_picture_or_words_is_a_new_search(tmp_path, episode, reference, fake_tools):
+    run(request_for(tmp_path, episode, reference), FakePost())
+    other = tmp_path / "taiki.jpg"
+    other.write_bytes(JPEG + b"different")
+    post = FakePost()
+    run(request_for(tmp_path, episode, other), post)
+    assert len(post.calls) == 6
+    typed = FakePost()
+    code, lines = run(request_for(tmp_path, episode, kind="text"), typed)
+    assert code == 0 and len(typed.calls) == 6
+    assert all(qid.startswith("q_") for call in typed.calls for qid in call["questions"])
+    assert of_type(lines, "clip")[0]["characters"] == [{"score": of_type(lines, "clip")[0]["score"]}]
+
+
+def test_opening_a_saved_search_only_replays(tmp_path, episode, reference, fake_tools):
+    post = FakePost()
+    code, lines = run(request_for(tmp_path, episode, reference, replayOnly=True), post)
+    assert code == 0
+    assert post.calls == [] and fake_tools == []
+    done = of_type(lines, "done")[0]
+    assert done["unanswered"] == 30 and done["scored"] == 0
+
+
+def test_a_search_with_no_key_says_where_to_add_it(tmp_path, episode, reference, fake_tools):
+    code, lines = run(request_for(tmp_path, episode, reference), FakePost(), environ={})
+    assert code == 1
+    error = of_type(lines, "search-error")[0]
+    assert error["code"] == "no-key" and "Settings" in error["message"]
+
+
+def test_a_429_in_a_search_shows_a_wait_and_carries_on(tmp_path, episode, reference, fake_tools):
+    post = FakePost(plan={1: (429, {"Retry-After": "12"}, google_error("rate_limit_exceeded", "per minute"))})
+    code, lines = run(request_for(tmp_path, episode, reference), post)
+    assert code == 0
+    waits = of_type(lines, "wait")
+    assert waits and waits[0]["reason"] == "rate-limit" and waits[0]["seconds"] == 12.0
+    assert len(of_type(lines, "clip")) == 30
+    assert of_type(lines, "done")[0]["requests"] == 7
+
+
+def test_one_refused_piece_does_not_end_the_search(tmp_path, episode, reference, fake_tools):
+    def refuse_piece_three(body):
+        if "p0_11" in body["questions"]:
+            return 400, {}, google_error(400, "The video could not be processed.", "INVALID_ARGUMENT")
+        return None
+
+    post = FakePost(plan={n: refuse_piece_three for n in range(1, 20)})
+    code, lines = run(request_for(tmp_path, episode, reference), post)
+    assert code == 0
+    errors = of_type(lines, "piece-error")
+    assert len(errors) == 1 and errors[0]["piece"] == 3 and errors[0]["kind"] == "refused"
+    assert errors[0]["from"] == 40.0 and errors[0]["to"] == 60.0
+    done = of_type(lines, "done")[0]
+    assert done["failedPieces"] == 1 and done["unanswered"] == 5 and done["scored"] == 25
+    # The refused piece is asked again next time; the others are saved.
+    retry = FakePost()
+    run(request_for(tmp_path, episode, reference), retry)
+    assert len(retry.calls) == 1
+
+
+def test_a_bad_key_stops_the_search_once(tmp_path, episode, reference, fake_tools):
+    post = FakePost(plan={n: (400, {}, google_error(400, "API key not valid.", "INVALID_ARGUMENT")) for n in range(1, 20)})
+    code, lines = run(request_for(tmp_path, episode, reference), post)
+    assert code == 1
+    errors = of_type(lines, "search-error")
+    assert len(errors) == 1 and errors[0]["code"] == "bad-key"
+    assert of_type(lines, "piece-error") == [] and of_type(lines, "done") == []
+    # The pieces already in flight may have gone out; nothing after the stop.
+    assert len(post.calls) <= 4
+    assert not list((tmp_path / "gemini-state" / "answers").rglob("*.json"))
+
+
+def test_a_missing_episode_is_reported_and_the_rest_carry_on(tmp_path, episode, reference, fake_tools):
+    request = request_for(tmp_path, episode, reference)
+    request["episodes"].insert(0, {"episodeId": "gone", "episode": str(tmp_path / "gone.mkv"), "scenes": scene_list(3),
+                                   "fps": 24.0})
+    code, lines = run(request, FakePost())
+    assert code == 0
+    assert of_type(lines, "episode-error")[0]["episodeId"] == "gone"
+    assert len(of_type(lines, "clip")) == 30
+
+
+def test_cancel_stops_an_answer_in_flight_and_saves_nothing(tmp_path, episode, reference, fake_tools):
+    token = gemini_video.JobToken()
+    in_flight = threading.Event()
+    release = threading.Event()
+
+    def hang(body):
+        in_flight.set()
+        release.wait(10)
+        return 200, {}, answer_body(body["questions"], even_scenes)
+
+    post = FakePost(plan={n: hang for n in range(1, 20)})
+    threading.Thread(target=lambda: (in_flight.wait(10), token.cancel()), daemon=True).start()
+    try:
+        code, lines = run(request_for(tmp_path, episode, reference), post, token=token)
+    finally:
+        release.set()
+    assert code == 2
+    assert of_type(lines, "cancelled") and not of_type(lines, "done") and not of_type(lines, "search-error")
+    assert not list((tmp_path / "gemini-state" / "answers").rglob("*.json"))
+    assert not (tmp_path / "gemini-state" / "work").exists() or not any((tmp_path / "gemini-state" / "work").iterdir())
+
+
+# -- key check and the command line ----------------------------------------------
+
+def test_key_check_reports_plain_results():
+    ok = gemini_api.check_key(KEY, post=lambda body, key, timeout: (200, {}, answer_body(body["questions"], lambda q: 0.9)))
+    assert ok[0] is True and ok[1] == "ok"
+    bad = gemini_api.check_key(KEY, post=lambda body, key, timeout: (400, {}, google_error(400, "API key not valid.")))
+    assert bad[:2] == (False, "bad-key")
+    region = gemini_api.check_key(KEY, post=lambda *a: (400, {}, google_error(400, "User location is not supported for the API use.", "FAILED_PRECONDITION")))
+    assert region[:2] == (False, "region")
+    busy = gemini_api.check_key(KEY, post=lambda *a: (429, {}, google_error("rate_limit_exceeded", "slow")))
+    assert busy[:2] == (True, "rate-limit")
+    assert gemini_api.check_key("", post=lambda *a: pytest.fail("no request without a key"))[1] == "no-key"
+
+    def offline(*args):
+        raise OSError(f"no route for {KEY}")
+
+    gone = gemini_api.check_key(KEY, post=offline)
+    assert gone[:2] == (False, "offline") and KEY not in gone[2]
+
+
+def test_the_key_check_command_takes_the_key_out_of_the_environment(monkeypatch, capsys):
+    import charsearch_cli
+
+    seen = []
+    monkeypatch.setenv(gemini_api.KEY_ENV, KEY)
+    monkeypatch.setattr(gemini_api, "default_post", lambda body, key, timeout: (
+        seen.append(key), (200, {}, answer_body(body["questions"], lambda q: 0.9)))[1])
+    code = charsearch_cli.main(["gemini-check"])
+    out = capsys.readouterr().out
+    line = json.loads([row for row in out.splitlines() if row.startswith("{")][-1])
+    assert code == 0 and line == {"type": "key-check", "ok": True, "code": "ok", "message": line["message"]}
+    assert seen == [KEY]
+    assert gemini_api.KEY_ENV not in os.environ
+    assert KEY not in out
+
+
+def test_ffmpeg_never_sees_the_key(monkeypatch):
+    monkeypatch.setenv(gemini_api.KEY_ENV, KEY)
+    monkeypatch.setenv("GEMINI_API_KEY", KEY)
+    env = gemini_video.child_env()
+    assert KEY not in env.values()
+
+
+# -- one real piece --------------------------------------------------------------
+
+def _ffmpeg_with_subtitles():
+    from amv_charsearch.frames import find_tool
+
+    try:
+        ffmpeg = find_tool("ffmpeg")
+    except FileNotFoundError:
+        pytest.skip("no ffmpeg in the tools folder")
+    filters = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=60).stdout
+    if " subtitles " not in filters:
+        pytest.skip("this ffmpeg has no subtitles filter")
+    return ffmpeg
+
+
+def test_a_real_piece_is_854_by_560_at_one_frame_per_second(tmp_path, monkeypatch):
+    ffmpeg = _ffmpeg_with_subtitles()
+    # The real clip_cli ties this process to its ffmpeg kill job: not wanted in a test run.
+    stub = types.ModuleType("clip_cli")
+    stub._tie_to_this_process = lambda process: None
+    monkeypatch.setitem(sys.modules, "clip_cli", stub)
+    source = tmp_path / "source.mkv"
+    subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc=size=640x480:rate=24000/1001:duration=12", "-c:v", "mpeg4", "-q:v", "4", str(source)],
+                   check=True, timeout=120)
+    windows = scene_windows([{"index": 0, "start": 0.0, "end": 5.0}, {"index": 1, "start": 5.0, "end": 12.0}], 23.976)
+    folder = tmp_path / "piece"
+    folder.mkdir()
+    (folder / "clips.ass").write_text(gemini_video.captions(windows), encoding="utf-8")
+    problem = gemini_video.run_tool(gemini_video.piece_command(ffmpeg, source, windows, "clips.ass", "piece.mp4"),
+                                    gemini_video.JobToken(), cwd=str(folder))
+    assert problem is None
+    ffprobe = str(Path(ffmpeg).with_name(Path(ffmpeg).name.replace("ffmpeg", "ffprobe")))
+    if not Path(ffprobe).is_file():
+        ffprobe = shutil.which("ffprobe") or pytest.skip("no ffprobe")
+    probe = json.loads(subprocess.run([ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                                       "stream=width,height,nb_read_frames", "-of", "json", str(folder / "piece.mp4")],
+                                      capture_output=True, text=True, timeout=60).stdout)["streams"][0]
+    assert (probe["width"], probe["height"]) == (854, 560)
+    assert int(probe["nb_read_frames"]) == 12
