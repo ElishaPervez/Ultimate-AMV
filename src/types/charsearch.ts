@@ -45,6 +45,9 @@ export type CharCharacter = {
   references: string[];
 };
 
+/** Where a search runs: on this PC (the default) or with Google's Gemini and the user's own key. */
+export type CharRoute = "local" | "gemini";
+
 export type CharSavedSearch = {
   id: string;
   name: string;
@@ -53,7 +56,18 @@ export type CharSavedSearch = {
   excludedEpisodes: string[];
   /** Why the last run failed; the search stays listed so its cards can be fixed. */
   error?: string | null;
+  /** "gemini" for a Gemini (your key) search; absent for On this PC. */
+  route?: string;
+  /** Gemini: the typed questions. The search's questions are its character
+   * cards, then these, in this order (see geminiQuestions). */
+  queries?: string[];
+  /** Gemini: only people or things clearly on screen count. */
+  clearShots?: boolean;
 };
+
+export function isGeminiSearch(search: Pick<CharSavedSearch, "route"> | null | undefined): boolean {
+  return search?.route === "gemini";
+}
 
 /** One character's result in one scene: its best assigned person. */
 export type CharCharacterScore = {
@@ -73,7 +87,16 @@ export type CharSearchSnapshot = {
   /** The device jobs are asked to use; each job still reports what really ran. */
   jobDevice: "cpu" | "gpu";
   /** Development builds only. */
-  dev?: { gpuRuntime?: string | null; modelsRoot?: string | null } | null;
+  dev?: {
+    gpuRuntime?: string | null;
+    modelsRoot?: string | null;
+    geminiPieceSeconds?: number | null;
+    geminiCrf?: number | null;
+    geminiCutoff?: number | null;
+    geminiWordsCutoff?: number | null;
+  } | null;
+  /** The Gemini route: whether a key is saved (never the key) and the plan. */
+  gemini?: { keySaved: boolean; tier: "free" | "paid" };
   /** First load only: the saved list was damaged and restored (or could not be). */
   notice?: string | null;
   /** The app is installing or repairing its parts: Character Search waits. */

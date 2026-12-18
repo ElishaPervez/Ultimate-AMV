@@ -4,6 +4,16 @@ import {
   deviceLabel,
   foundLabel,
   formatDuration,
+  geminiCounts,
+  geminiCutoff,
+  geminiMatched,
+  geminiQuestions,
+  geminiRunNotes,
+  geminiSearchLine,
+  geminiSearchName,
+  geminiTags,
+  geminiVisible,
+  geminiWaitText,
   isNoFace,
   mergeLines,
   newSearchRun,
@@ -15,6 +25,7 @@ import {
   searchNameFor,
   visibleResults,
   type CastMember,
+  type GeminiJoin,
   type SceneResult,
 } from "./charSearchResults";
 
@@ -357,5 +368,163 @@ describe("face must be visible", () => {
       scene("3", [head(0, 0.8, false)]),
     ]);
     expect(shownWith(all, cast, { only: true })).toEqual(["1"]);
+  });
+});
+
+describe("Gemini route", () => {
+  const fold = (lines: Array<{ type: string; [key: string]: unknown }>) =>
+    lines.reduce(reduceSearchLine, newSearchRun("s1", 0));
+
+  it("shows the per-minute wait and clears it on the next progress", () => {
+    let run = fold([
+      { type: "started", searchId: "s1", episodeCount: 1 },
+      { type: "progress", searchId: "s1", episodeId: "ep-a", stage: "gemini", done: 40, total: 409 },
+      { type: "wait", searchId: "s1", reason: "rate-limit", seconds: 31 },
+    ]);
+    expect(run.wait).toEqual({ reason: "rate-limit", seconds: 31 });
+    expect(geminiSearchLine(run, 0)).toBe(
+      "Waiting for Google's per-minute limit, then going on by itself. 40 of 409 scenes checked.",
+    );
+    run = reduceSearchLine(run, { type: "progress", searchId: "s1", episodeId: "ep-a", stage: "gemini", done: 80, total: 409 });
+    expect(run.wait).toBeNull();
+    expect(geminiSearchLine(run, 0)).toBe("Asking Gemini, 80 of 409 scenes checked");
+    expect(geminiWaitText({ reason: "offline", seconds: 5 })).toBe("No connection to Google, trying again");
+  });
+
+  it("keeps going after a failed part or episode and says so", () => {
+    const run = fold([
+      { type: "started", searchId: "s1", episodeCount: 2, waitingEpisodes: 1 },
+      { type: "piece-error", searchId: "s1", episodeId: "ep-a", message: "Google had a problem." },
+      { type: "piece-error", searchId: "s1", episodeId: "ep-a", message: "Google had a problem." },
+      { type: "episode-error", searchId: "s1", episodeId: "ep-b", message: "The episode file could not be read." },
+      { type: "episode-error", searchId: "s1", episodeId: "ep-b", message: "again" },
+      { type: "done", searchId: "s1", elapsedSeconds: 75, requests: 3, replayedPieces: 0, unanswered: 0 },
+    ]);
+    expect(run.running).toBe(false);
+    expect(run.error).toBeNull();
+    expect(run.failedPieces).toBe(2);
+    expect(run.episodeErrors).toHaveLength(1);
+    expect(geminiRunNotes(run, (id) => (id === "ep-b" ? "S01E02" : "?"))).toEqual([
+      "2 parts of episodes could not be checked (Google had a problem). Press Search again to retry them.",
+      "S01E02 was left out: The episode file could not be read.",
+      "1 episode is still waiting for its scenes and will be searched when ready.",
+    ]);
+    expect(geminiSearchLine(run, 12)).toBe("12 scenes checked. The search took 1 min 15 s.");
+  });
+
+  it("a new run starts with a clean slate of problems", () => {
+    const first = fold([
+      { type: "piece-error", searchId: "s1", message: "x" },
+      { type: "wait", searchId: "s1", reason: "pace", seconds: 10 },
+    ]);
+    const next = reduceSearchLine(first, { type: "started", searchId: "s1", episodeCount: 1 });
+    expect(next.failedPieces).toBe(0);
+    expect(next.pieceError).toBeNull();
+    expect(next.wait).toBeNull();
+  });
+
+  it("says when every scene came from saved answers and nothing was sent", () => {
+    const replay = fold([
+      { type: "started", searchId: "s1", episodeCount: 1, replayOnly: true },
+      { type: "done", searchId: "s1", elapsedSeconds: 1, requests: 0, replayedPieces: 13, unanswered: 0 },
+    ]);
+    expect(replay.replayOnly).toBe(true);
+    expect(geminiSearchLine(replay, 409)).toBe("409 scenes from saved answers. Nothing was sent to Google.");
+    const partial = reduceSearchLine(replay, {
+      type: "done", searchId: "s1", elapsedSeconds: 1, requests: 0, replayedPieces: 2, unanswered: 330,
+    });
+    expect(geminiSearchLine(partial, 79)).toBe(
+      "79 scenes from saved answers, 330 still need answers. Press Search to ask Google.",
+    );
+    const none = reduceSearchLine(replay, {
+      type: "done", searchId: "s1", elapsedSeconds: 1, requests: 0, replayedPieces: 0, unanswered: 409,
+    });
+    expect(geminiSearchLine(none, 0)).toBe("409 scenes still need answers. Press Search to ask Google.");
+  });
+
+  it("explains a run with no episode ready yet", () => {
+    const armed = fold([
+      { type: "done", searchId: "s1", noReadyEpisodes: true, waitingEpisodes: 2, replayOnly: false },
+    ]);
+    expect(geminiSearchLine(armed, 0)).toBe("No episode has its scenes yet. The search starts as soon as one does.");
+    expect(geminiRunNotes(armed, () => "?")).toEqual([]); // the status line already says it
+    const opened = fold([{ type: "done", searchId: "s1", noReadyEpisodes: true, waitingEpisodes: 2, replayOnly: true }]);
+    expect(geminiSearchLine(opened, 0)).toBe("No episode has its scenes yet. Press Search once they do.");
+  });
+
+});
+
+describe("Gemini questions", () => {
+  // One answer per question, in question order; null: not asked yet.
+  const gemini = (clipId: string, scores: Array<number | null>, start: number, episodeId = "ep-a") => {
+    const answered = scores.filter((score): score is number => score != null);
+    return line({
+      clipId, episodeId, start,
+      score: answered.length ? Math.max(...answered) : null,
+      characters: scores.map((score) => ({ score })),
+      detail: { route: "gemini", piece: 1 },
+    });
+  };
+  const card = (name: string) => ({ id: name, name, role: "include" as const, references: [`C:\\${name}.png`] });
+  // Chinatsu (character), Taiki (character), close-up of eyes (typed).
+  const questions = geminiQuestions({ characters: [card("Chinatsu"), card("Taiki")], queries: ["close-up of eyes"] });
+  const cutoffs = { character: 0.3, text: 0.5 };
+  const base = { questions, cutoffs, episodeOrder: ["ep-a", "ep-b"], excluded: new Set<string>() };
+  const all = results([
+    gemini("1", [0.9, 0.1, 0.1], 1), // Chinatsu
+    gemini("2", [0.8, 0.6, 0.2], 2), // Chinatsu and Taiki
+    gemini("3", [0.1, 0.1, 0.45], 3), // eyes at 0.45: under the words cutoff
+    gemini("4", [0.35, 0.05, 0.7], 4), // Chinatsu (just) and eyes
+    gemini("5", [0.2, 0.2, 0.2], 5), // nothing
+    gemini("6", [null, null, 0.9], 6, "ep-b"), // eyes; the characters not asked yet
+  ]);
+  const ids = (picked: number[], join: GeminiJoin = "all") =>
+    geminiVisible(all.values(), { ...base, picked, join }).map((r) => r.clipId);
+
+  it("lists the characters, then the typed questions", () => {
+    expect(questions).toEqual([
+      { kind: "character", label: "Chinatsu" },
+      { kind: "character", label: "Taiki" },
+      { kind: "text", label: "close-up of eyes" },
+    ]);
+    expect(geminiQuestions({ characters: [{ ...card("x"), name: " " }], queries: undefined })).toEqual([
+      { kind: "character", label: "Character 1" },
+    ]);
+    expect(geminiCutoff(questions[0], cutoffs)).toBe(0.3);
+    expect(geminiCutoff(questions[2], cutoffs)).toBe(0.5);
+  });
+
+  it("judges each question at its own type's strictness; unanswered is no match", () => {
+    expect(geminiMatched(all.get(resultKey(gemini("4", [], 4)))!, questions, cutoffs)).toEqual([true, false, true]);
+    expect(geminiMatched(all.get(resultKey(gemini("3", [], 3)))!, questions, cutoffs)).toEqual([false, false, false]);
+    expect(geminiMatched(all.get(resultKey(gemini("6", [], 6, "ep-b")))!, questions, cutoffs)).toEqual([false, false, true]);
+  });
+
+  it("shows all matches with nothing picked, then All of these or Any of these", () => {
+    expect(ids([])).toEqual(["1", "2", "4", "6"]);
+    expect(ids([0])).toEqual(["1", "2", "4"]);
+    expect(ids([0, 1], "all")).toEqual(["2"]); // two characters together
+    expect(ids([1, 2], "any")).toEqual(["2", "4", "6"]);
+    expect(ids([0, 2], "all")).toEqual(["4"]);
+    // Looser words: scene 3's eyes count too.
+    expect(geminiVisible(all.values(), { ...base, cutoffs: { character: 0.3, text: 0.4 }, picked: [2], join: "all" })
+      .map((r) => r.clipId)).toEqual(["3", "4", "6"]);
+    // An episode left out of the search is left out of every view.
+    expect(geminiVisible(all.values(), { ...base, excluded: new Set(["ep-b"]), picked: [], join: "all" })
+      .map((r) => r.clipId)).toEqual(["1", "2", "4"]);
+  });
+
+  it("counts matches per question and in all, and tags each scene", () => {
+    expect(geminiCounts(all.values(), base)).toEqual({ perQuestion: [3, 1, 2], any: 4 });
+    expect(geminiCounts(all.values(), { ...base, excluded: new Set(["ep-b"]) })).toEqual({ perQuestion: [3, 1, 1], any: 3 });
+    expect(geminiTags(all.get(resultKey(gemini("2", [], 2)))!, questions, cutoffs)).toBe("Chinatsu · Taiki");
+    expect(geminiTags(all.get(resultKey(gemini("4", [], 4)))!, questions, cutoffs)).toBe("Chinatsu · close-up of eyes");
+  });
+
+  it("names a search after its characters, then its typed questions", () => {
+    const exclude = { ...card("Taiki"), role: "exclude" as const };
+    expect(geminiSearchName([card("Chinatsu"), exclude], ["close-up of eyes"])).toBe("Chinatsu + Taiki, close-up of eyes");
+    expect(geminiSearchName([], ["rain at night", "eyes"])).toBe("rain at night, eyes");
+    expect(geminiSearchName([card("Chinatsu")], [])).toBe("Chinatsu");
   });
 });

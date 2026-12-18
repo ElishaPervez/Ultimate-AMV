@@ -1,3 +1,4 @@
+import type React from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ImagePlus, Loader2, Search, UserPlus, X } from "lucide-react";
 import type { CharCharacter, CharRole } from "../../types/charsearch";
@@ -35,7 +36,31 @@ export function CharacterCards({
   onPick,
   onAddCard,
   onSearch,
+  title = "Characters",
+  route,
+  headExtra,
+  showRoles = true,
+  maxCards = MAX_CHARACTERS,
+  extraRows,
+  addExtra,
+  footExtra,
 }: {
+  /** The pane's heading ("Characters", or "Questions" on the Gemini route). */
+  title?: string;
+  /** Where the search runs (On this PC / Gemini), under the heading. */
+  route?: React.ReactNode;
+  /** Next to the heading, in place of the card count. */
+  headExtra?: React.ReactNode;
+  /** Include / Exclude on each card (Gemini answers per question: hidden). */
+  showRoles?: boolean;
+  /** No "Add character" from this many cards on. */
+  maxCards?: number;
+  /** Rows after the cards (Gemini: the typed questions). */
+  extraRows?: React.ReactNode;
+  /** After "Add character" (Gemini: Add words). */
+  addExtra?: React.ReactNode;
+  /** Above the note and the Search button (Gemini: key, Clear shots only, privacy). */
+  footExtra?: React.ReactNode;
   cards: CharCharacter[];
   targetId: string | null;
   /** The card a pasted picture is being saved into. */
@@ -64,9 +89,10 @@ export function CharacterCards({
   return (
     <section className="charsearch-refs" aria-label="Characters to search for">
       <header className="charsearch-refs-head">
-        <span className="conversion-field-label">Characters</span>
-        {cards.length > 0 && <strong>{cards.length}</strong>}
+        <span className="conversion-field-label">{title}</span>
+        {headExtra ?? (cards.length > 0 && <strong>{cards.length}</strong>)}
       </header>
+      {route && <div className="charsearch-route-row">{route}</div>}
       <div className="charsearch-cards" role="list">
         {cards.map((card) => {
           const target = card.id === targetId;
@@ -94,20 +120,22 @@ export function CharacterCards({
                     if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur();
                   }}
                 />
-                <div className="charsearch-role" role="radiogroup" aria-label={`Scenes with ${label}`}>
-                  {(["include", "exclude"] as const).map((role) => (
-                    <button
-                      key={role}
-                      type="button"
-                      role="radio"
-                      aria-checked={card.role === role}
-                      className={card.role === role ? "is-active" : ""}
-                      onClick={() => onRole(card.id, role)}
-                    >
-                      {role === "include" ? "Include" : "Exclude"}
-                    </button>
-                  ))}
-                </div>
+                {showRoles && (
+                  <div className="charsearch-role" role="radiogroup" aria-label={`Scenes with ${label}`}>
+                    {(["include", "exclude"] as const).map((role) => (
+                      <button
+                        key={role}
+                        type="button"
+                        role="radio"
+                        aria-checked={card.role === role}
+                        className={card.role === role ? "is-active" : ""}
+                        onClick={() => onRole(card.id, role)}
+                      >
+                        {role === "include" ? "Include" : "Exclude"}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <button
                   type="button"
                   className="charsearch-card-remove"
@@ -169,15 +197,18 @@ export function CharacterCards({
             </div>
           );
         })}
-        {cards.length < MAX_CHARACTERS && (
+        {extraRows}
+        {cards.length < maxCards && (
           <button type="button" className="charsearch-card-add" aria-label="Add character" onClick={onAddCard}>
             <UserPlus size={16} />
             <span>Add character</span>
             {cards.length === 0 && <small>or <kbd>Ctrl</kbd>+<kbd>V</kbd> a picture</small>}
           </button>
         )}
+        {addExtra}
       </div>
       <div className="charsearch-refs-action">
+        {footExtra}
         {problem ? (
           <p className="charsearch-refs-problem" role="alert">{problem}</p>
         ) : note ? (

@@ -13,6 +13,7 @@ import {
   JUNK_LABELS,
   sceneHeads,
   type CastMember,
+  type GeminiQuestion,
   type SceneResult,
 } from "./charSearchResults";
 import { sceneItem, stillSrc } from "./sceneItem";
@@ -169,11 +170,15 @@ export function ScenePreviewPane({
   cards,
   adding,
   onAddHead,
+  questions = null,
 }: {
   result: SceneResult | null;
   episodePath: string | null;
   /** The search's characters, to show each one's score in this scene. */
   cast: CastMember[] | null;
+  /** A Gemini search: its questions with each one's strictness, to show
+   * Gemini's answer to each for this scene (in place of the cast). */
+  questions?: Array<GeminiQuestion & { cutoff: number }> | null;
   threshold: number;
   active: boolean;
   cards: CharCharacter[];
@@ -195,6 +200,16 @@ export function ScenePreviewPane({
   const item = sceneItem(result, episodePath);
   const score = typeof result.score === "number" ? result.score : null;
   const length = Math.max(0, result.sourceEnd - result.sourceStart);
+  // A Gemini scene has no heads: Gemini answers each question per scene.
+  const fromGemini = result.detail?.route === "gemini";
+  const geminiAnswers = fromGemini && questions && questions.length > 0 ? questions : null;
+  const geminiStrictness = geminiAnswers
+    ? (["character", "text"] as const)
+      .map((kind) => geminiAnswers.find((question) => question.kind === kind))
+      .filter((question): question is GeminiQuestion & { cutoff: number } => Boolean(question))
+      .map((question) => `${question.cutoff.toFixed(2)} for ${question.kind === "text" ? "words" : "characters"}`)
+      .join(", ")
+    : "";
   return (
     <section className="charsearch-preview" aria-label="Scene preview">
       <ScenePlayer key={result.key} clip={item} posterSrc={stillSrc(result)} spaceToggles={active} visible={active} />
@@ -203,7 +218,21 @@ export function ScenePreviewPane({
           {episodeTag(episodePath)} · {formatSceneTime(result.sourceStart)} to {formatSceneTime(result.sourceEnd)}
         </h3>
         <p className="charsearch-preview-file" title={episodePath}>{fileName(episodePath)}</p>
-        {cast && cast.length > 0 && (
+        {geminiAnswers ? (
+          <ul className="charsearch-preview-cast" aria-label="Gemini's answers for this scene">
+            {geminiAnswers.map((question, index) => {
+              const value = result.characters?.[index]?.score;
+              const present = typeof value === "number" && value >= question.cutoff;
+              return (
+                <li key={`${index}-${question.label}`} className={`is-include${present ? " is-present" : ""}`}>
+                  <span className="charsearch-cast-name" title={question.label}>{question.label}</span>
+                  <span className="charsearch-cast-role">{question.kind === "text" ? "Words" : "Character"}</span>
+                  <span className="charsearch-cast-score">{typeof value === "number" ? value.toFixed(2) : "not asked yet"}</span>
+                </li>
+              );
+            })}
+          </ul>
+        ) : cast && cast.length > 0 && (
           <ul className="charsearch-preview-cast" aria-label="Characters in this scene">
             {cast.map((member, index) => {
               const value = characterScore(result, index, cast.length);
@@ -220,13 +249,24 @@ export function ScenePreviewPane({
             })}
           </ul>
         )}
-        <SceneHeads result={result} cast={cast} threshold={threshold} cards={cards} adding={adding} onAddHead={onAddHead} />
+        {!fromGemini && (
+          <SceneHeads result={result} cast={cast} threshold={threshold} cards={cards} adding={adding} onAddHead={onAddHead} />
+        )}
         <dl>
           <div>
             <dt>Strictness</dt>
             <dd>
-              {score == null ? "Not scored" : threshold.toFixed(2)}
-              {score != null && <span className="charsearch-fact-note"> (each character needs this score)</span>}
+              {geminiAnswers ? (
+                <>
+                  {geminiStrictness}
+                  <span className="charsearch-fact-note"> (each answer runs from 0 to 1)</span>
+                </>
+              ) : (
+                <>
+                  {score == null ? "Not scored" : threshold.toFixed(2)}
+                  {score != null && <span className="charsearch-fact-note"> (each character needs this score)</span>}
+                </>
+              )}
             </dd>
           </div>
           <div>

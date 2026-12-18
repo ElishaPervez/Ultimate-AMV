@@ -818,3 +818,147 @@ describe("CharacterSearchPanel export", () => {
     expect(within(exportPanel()).getByRole("button", { name: "Export 1 scene" })).not.toBeDisabled();
   });
 });
+
+describe("CharacterSearchPanel, Gemini route", () => {
+  const GEMINI = { keySaved: true, tier: "free" as const };
+  const MIXED: CharSavedSearch = {
+    id: "g1",
+    name: "Kaguya 2, close-up of eyes",
+    characters: [{ id: "c1", name: "Character 1", role: "include", references: [KAGUYA_REF] }],
+    queries: ["close-up of eyes"],
+    route: "gemini",
+    clearShots: false,
+    createdAt: 1,
+    excludedEpisodes: [],
+  };
+
+  /** Gemini's answers for one scene: Character 1, then the typed question. */
+  function answer(clipId: string, start: number, scores: Array<number | null>): CharClipLine {
+    const answered = scores.filter((score): score is number => score != null);
+    return clip(clipId, start, answered.length ? Math.max(...answered) : 0, {
+      searchId: "g1",
+      characters: scores.map((score) => ({ score })),
+      detail: { route: "gemini", piece: 1 },
+    });
+  }
+
+  const tiles = () => document.querySelectorAll(".charsearch-tile");
+
+  /** One character card and one typed question, searched together on Gemini. */
+  async function startMixedSearch() {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "gpu" }));
+    mockInvoke("charsearch_state", () => snapshot({ gemini: GEMINI }));
+    mockInvoke("charsearch_import_reference", () => KAGUYA_REF);
+    mockInvoke("scene_clip_render", () => JSON.stringify({ type: "done", sceneId: "x", path: "C:\\cache\\scene.mp4", duration: 1.7, cached: false }));
+    const start = vi.fn((_args: unknown) => snapshot({ searches: [MIXED], activeSearchId: "g1", searchRunning: "g1", gemini: GEMINI }));
+    mockInvoke("charsearch_start_gemini_search", start);
+    const cancel = vi.fn(() => snapshot({ searches: [MIXED], activeSearchId: "g1", searchRunning: "g1", gemini: GEMINI }));
+    mockInvoke("charsearch_cancel_search", cancel);
+    render(<CharacterSearchPanel active />);
+    await screen.findByText("Show - 09.mkv", { exact: false });
+    fireEvent.click(screen.getByRole("radio", { name: "Gemini (your key)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add character" }));
+    mockDialogOpen.mockResolvedValueOnce(["C:\\pictures\\Kaguya 2.jpg"]);
+    fireEvent.click(screen.getByRole("button", { name: "Add a picture of Character 1" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Add words/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Typed question 1" }), { target: { value: " close-up   of eyes " } });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Search$/ })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
+    await waitFor(() => expect(start).toHaveBeenCalled());
+    return { start, cancel };
+  }
+
+  afterEach(() => {
+    window.localStorage.removeItem("charsearch.geminiCharacterStrictness");
+    window.localStorage.removeItem("charsearch.geminiWordsStrictness");
+  });
+
+  it("asks a character and typed words in one search, then filters the answers per question", async () => {
+    const { start, cancel } = await startMixedSearch();
+    expect(start).toHaveBeenCalledWith({
+      characters: [expect.objectContaining({ name: "Character 1", references: [KAGUYA_REF] })],
+      queries: ["close-up of eyes"],
+      clearShots: false,
+      name: "Kaguya 2, close-up of eyes",
+      searchId: null,
+    });
+
+    sendLines([
+      { type: "started", searchId: "g1", episodeCount: 1, questions: 2 },
+      answer("1", 10, [0.9, 0.1]), // the character
+      answer("2", 20, [0.8, 0.7]), // both
+      answer("3", 30, [0.1, 0.6]), // the eyes
+      answer("4", 40, [0.2, 0.25]), // neither at the 0.30 start
+    ]);
+    await waitFor(() => expect(tiles()).toHaveLength(3));
+    // Each tile names the questions it matched.
+    expect(document.querySelector(".charsearch-grid-stage")).toHaveTextContent("Character 1 · close-up of eyes");
+    // One strictness per question type, both starting at 0.30.
+    expect(screen.getByRole("slider", { name: "Strictness for characters" })).toHaveValue("0.3");
+    expect(screen.getByRole("slider", { name: "Strictness for words" })).toHaveValue("0.3");
+
+    // Cancel is there while the search runs.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(cancel).toHaveBeenCalled());
+
+    const filters = screen.getByRole("group", { name: "Show scenes that match" });
+    expect(within(filters).getByRole("button", { name: "All matches (3)" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(within(filters).getByRole("button", { name: "Character 1 (2)" }));
+    expect(tiles()).toHaveLength(2);
+    expect(within(filters).queryByRole("radiogroup")).toBeNull(); // All / Any only from two questions on
+    fireEvent.click(within(filters).getByRole("button", { name: "close-up of eyes (2)" }));
+    expect(within(filters).getByRole("radio", { name: "All of these" })).toHaveAttribute("aria-checked", "true");
+    expect(tiles()).toHaveLength(1); // both in one scene
+    fireEvent.click(within(filters).getByRole("radio", { name: "Any of these" }));
+    expect(tiles()).toHaveLength(3);
+
+    // Stricter words: scene 3's eyes (0.60) drop out, the counts follow.
+    fireEvent.change(screen.getByRole("slider", { name: "Strictness for words" }), { target: { value: "0.65" } });
+    expect(tiles()).toHaveLength(2);
+    expect(within(filters).getByRole("button", { name: "close-up of eyes (1)" })).toBeInTheDocument();
+    expect(window.localStorage.getItem("charsearch.geminiWordsStrictness")).toBe("0.65");
+
+    // Select all and export act on the filtered view only.
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(screen.getByRole("button", { name: "Export 2 scenes" })).toBeInTheDocument();
+
+    // The preview lists Gemini's answer to each question for the scene.
+    fireEvent.click(document.querySelector<HTMLButtonElement>(".charsearch-tile .clip-preview-tile")!);
+    const answers = await screen.findByRole("list", { name: "Gemini's answers for this scene" });
+    expect(answers).toHaveTextContent("Character 1Character0.90");
+    expect(answers).toHaveTextContent("close-up of eyesWords0.10");
+
+    sendLines([{ type: "done", searchId: "g1", elapsedSeconds: 20, requests: 1, replayedPieces: 0, unanswered: 0 }]);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull());
+  });
+
+  it("says when no episode has its scenes yet", async () => {
+    await startMixedSearch();
+    sendLines([{ type: "done", searchId: "g1", noReadyEpisodes: true, waitingEpisodes: 2, replayOnly: false }]);
+    expect(await screen.findByText("No episode has its scenes yet. The search starts as soon as one does.")).toBeInTheDocument();
+  });
+
+  it("needs a saved key, and takes up to 6 questions in all", async () => {
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "cpu" }));
+    mockInvoke("charsearch_state", () => snapshot({ gemini: { keySaved: false, tier: "free" } }));
+    render(<CharacterSearchPanel active />);
+    await screen.findByText("Show - 09.mkv", { exact: false });
+    fireEvent.click(screen.getByRole("radio", { name: "Gemini (your key)" }));
+    expect(screen.getByText(/Add characters, words or both, up to 6 in all/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Add words/ }));
+    expect(screen.getByText("Type what to look for, or remove the empty Words row.")).toBeInTheDocument();
+    // No Include / Exclude on a Gemini card: Gemini answers each question on its own.
+    fireEvent.click(screen.getByRole("button", { name: "Add character" }));
+    expect(screen.queryByRole("radiogroup", { name: /^Scenes with/ })).toBeNull();
+    expect(screen.getByText("Character 1 has no picture yet.")).toBeInTheDocument();
+    for (let n = 0; n < 4; n += 1) fireEvent.click(screen.getByRole("button", { name: /^Add words/ }));
+    expect(screen.getByText("6 of 6")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Add words/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add character" })).toBeNull();
+    expect(screen.getByText(/No Gemini key saved yet/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Search$/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove typed question 5" }));
+    expect(screen.getByText("5 of 6")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Add words/ })).toBeInTheDocument();
+  });
+});

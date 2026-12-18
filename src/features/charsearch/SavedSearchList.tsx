@@ -1,6 +1,6 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { AlertTriangle, Search, Trash2 } from "lucide-react";
-import type { CharSavedSearch } from "../../types/charsearch";
+import { AlertTriangle, Search, TextSearch, Trash2 } from "lucide-react";
+import { isGeminiSearch, type CharSavedSearch } from "../../types/charsearch";
 
 /** Saved searches, newest first. Opening one replays its saved scores. A
  * search whose last run failed shows why, so its cards can be fixed. */
@@ -29,11 +29,17 @@ export function SavedSearchList({
     <div className="charsearch-search-list" role="list">
       {searches.map((search) => {
         const shown = search.id === shownSearchId;
-        const thumb = search.characters[0]?.references[0];
+        const gemini = isGeminiSearch(search);
+        const queries = gemini ? search.queries?.length ?? 0 : 0;
+        const asked = search.characters.length + queries;
+        const words = gemini && search.characters.length === 0;
+        const thumb = words ? undefined : search.characters[0]?.references[0];
         const pictures = search.characters[0]?.references.length ?? 0;
-        const what = search.characters.length > 1
-          ? `${search.characters.length} characters`
-          : `${pictures} picture${pictures === 1 ? "" : "s"}`;
+        const what = gemini
+          ? `Gemini, ${asked} question${asked === 1 ? "" : "s"}`
+          : search.characters.length > 1
+            ? `${search.characters.length} characters`
+            : `${pictures} picture${pictures === 1 ? "" : "s"}`;
         return (
           <div key={search.id} role="listitem" className={`charsearch-search${shown ? " is-active" : ""}`}>
             <button
@@ -44,6 +50,7 @@ export function SavedSearchList({
             >
               <span className="charsearch-search-thumb">
                 {thumb && <img src={convertFileSrc(thumb)} alt="" />}
+                {words && <TextSearch size={16} aria-hidden="true" />}
               </span>
               <span className="charsearch-search-copy">
                 <strong>{search.name}</strong>
@@ -55,7 +62,7 @@ export function SavedSearchList({
                 ) : (
                   <span>
                     {shown && shownMatches != null
-                      ? `${shownMatches} scene${shownMatches === 1 ? "" : "s"} shown`
+                      ? `${gemini ? "Gemini, " : ""}${shownMatches} scene${shownMatches === 1 ? "" : "s"} shown`
                       : what}
                     {search.excludedEpisodes.length > 0 ? ", some episodes left out" : ""}
                   </span>

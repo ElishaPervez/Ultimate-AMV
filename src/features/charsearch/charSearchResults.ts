@@ -1,4 +1,11 @@
-import type { CharClipLine, CharEpisode, CharHead, CharJunkReason, CharRole } from "../../types/charsearch";
+import type {
+  CharClipLine,
+  CharEpisode,
+  CharHead,
+  CharJunkReason,
+  CharRole,
+  CharSavedSearch,
+} from "../../types/charsearch";
 
 /** One scene's latest result for the shown search. */
 export type SceneResult = CharClipLine & { key: string };
@@ -183,7 +190,26 @@ export type SearchRun = {
   /** Include cards with no usable picture: the search did not run (card numbers). */
   blocked: number[];
   noReadyEpisodes: boolean;
+  /** Gemini route: what the run is waiting for right now ("rate-limit",
+   * "pace", "server", "offline"), cleared by the next progress. */
+  wait: GeminiWait | null;
+  /** Gemini route: parts of episodes that could not be checked this run. */
+  failedPieces: number;
+  pieceError: string | null;
+  /** Gemini route: episodes that could not be searched, with the reason. */
+  episodeErrors: Array<{ episodeId: string; message: string }>;
+  /** Gemini route: episodes whose scenes are not found yet. */
+  waitingEpisodes: number;
+  /** Gemini route, at the end: requests sent, parts shown from saved answers,
+   * scenes never checked (a saved search opened without asking Google). */
+  requests: number | null;
+  replayedPieces: number | null;
+  unanswered: number | null;
+  /** Gemini route: this run only shows saved answers (a saved search opened). */
+  replayOnly: boolean;
 };
+
+export type GeminiWait = { reason: string; seconds: number };
 
 /** A card picture the search job left out (backend jobs.prepare_reference). */
 export type RefusedPicture = { character: number; characterId: string; picture: number; path: string };
@@ -206,7 +232,20 @@ export function newSearchRun(searchId: string, now = Date.now()): SearchRun {
     skipped: [],
     blocked: [],
     noReadyEpisodes: false,
+    wait: null,
+    failedPieces: 0,
+    pieceError: null,
+    episodeErrors: [],
+    waitingEpisodes: 0,
+    requests: null,
+    replayedPieces: null,
+    unanswered: null,
+    replayOnly: false,
   };
+}
+
+function count(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function refusedList(value: unknown): RefusedPicture[] {
@@ -234,7 +273,19 @@ export function reduceSearchLine(run: SearchRun, line: { type: string; [key: str
   if (line.searchId !== undefined && line.searchId !== run.searchId) return run;
   switch (line.type) {
     case "started":
-      return { ...run, running: true, episodeCount: typeof line.episodeCount === "number" ? line.episodeCount : null };
+      return {
+        ...run,
+        running: true,
+        episodeCount: typeof line.episodeCount === "number" ? line.episodeCount : null,
+        // A Gemini search runs again by itself when more episodes get their
+        // scenes: each run reports its own problems.
+        waitingEpisodes: count(line.waitingEpisodes) ?? run.waitingEpisodes,
+        wait: null,
+        failedPieces: 0,
+        pieceError: null,
+        episodeErrors: [],
+        replayOnly: line.replayOnly === true,
+      };
     case "progress": {
       if (line.stage === "models") {
         const percent = typeof line.percent === "number" ? line.percent : 0;
@@ -246,18 +297,39 @@ export function reduceSearchLine(run: SearchRun, line: { type: string; [key: str
         ...run,
         episodes: { ...run.episodes, [episodeId]: { done: line.done, total: line.total } },
         device: deviceOf(line) ?? run.device,
+        wait: null,
+      };
+    }
+    case "wait": {
+      const reason = text(line.reason);
+      return reason ? { ...run, wait: { reason, seconds: count(line.seconds) ?? 0 } } : run;
+    }
+    case "piece-error":
+      return { ...run, failedPieces: run.failedPieces + 1, pieceError: text(line.message) ?? run.pieceError };
+    case "episode-error": {
+      const episodeId = text(line.episodeId);
+      if (!episodeId || run.episodeErrors.some((item) => item.episodeId === episodeId)) return run;
+      return {
+        ...run,
+        episodeErrors: [...run.episodeErrors, { episodeId, message: text(line.message) ?? "It could not be searched." }],
       };
     }
     case "done":
       return {
         ...run,
         running: false,
+        wait: null,
         elapsedSeconds: typeof line.elapsedSeconds === "number" ? line.elapsedSeconds : run.elapsedSeconds,
         device: deviceOf(line) ?? run.device,
         noReadyEpisodes: line.noReadyEpisodes === true,
+        waitingEpisodes: count(line.waitingEpisodes) ?? run.waitingEpisodes,
+        requests: count(line.requests),
+        replayedPieces: count(line.replayedPieces),
+        unanswered: count(line.unanswered),
+        replayOnly: typeof line.replayOnly === "boolean" ? line.replayOnly : run.replayOnly,
       };
     case "cancelled":
-      return { ...run, running: false };
+      return { ...run, running: false, wait: null };
     case "reference-note":
       // The search goes on without the pictures it names.
       return { ...run, refused: refusedList(line.refused), skipped: skippedList(line.skipped) };
@@ -266,6 +338,7 @@ export function reduceSearchLine(run: SearchRun, line: { type: string; [key: str
       return {
         ...run,
         running: false,
+        wait: null,
         error: text(line.message) ?? "The search failed.",
         errorCode: text(line.code),
         errorReference: text(line.reference),
@@ -345,6 +418,153 @@ export function pictureProblems(
   return { marked, problem: null, warning };
 }
 
+/** One question of a Gemini search, in the order the job scores them: the
+ * character cards, then the typed questions (backend gemini_video). */
+export type GeminiQuestion = { kind: "character" | "text"; label: string };
+/** Each question type has its own strictness. */
+export type GeminiCutoffs = { character: number; text: number };
+/** Two or more questions picked: scenes matching every one, or at least one. */
+export type GeminiJoin = "all" | "any";
+
+export function geminiQuestions(search: Pick<CharSavedSearch, "characters" | "queries">): GeminiQuestion[] {
+  return [
+    ...search.characters.map((card, index): GeminiQuestion => ({
+      kind: "character",
+      label: card.name.trim() || `Character ${index + 1}`,
+    })),
+    ...(search.queries ?? []).map((text): GeminiQuestion => ({ kind: "text", label: text })),
+  ];
+}
+
+export function geminiCutoff(question: GeminiQuestion, cutoffs: GeminiCutoffs): number {
+  return question.kind === "text" ? cutoffs.text : cutoffs.character;
+}
+
+/** Whether the scene matched each question, at that question type's strictness.
+ * A question with no answer for the scene yet is not a match. */
+export function geminiMatched(result: SceneResult, questions: GeminiQuestion[], cutoffs: GeminiCutoffs): boolean[] {
+  return questions.map((question, index) => {
+    const score = result.characters?.[index]?.score;
+    return result.status === "scored" && typeof score === "number" && score >= geminiCutoff(question, cutoffs);
+  });
+}
+
+/** The scenes a Gemini search shows: with no question picked, every scene
+ * that matched any question ("All matches"); with questions picked, scenes
+ * matching all of them or any of them. Episode order, then time order. */
+export function geminiVisible(
+  results: Iterable<SceneResult>,
+  options: {
+    questions: GeminiQuestion[];
+    cutoffs: GeminiCutoffs;
+    picked: number[];
+    join: GeminiJoin;
+    episodeOrder: string[];
+    excluded: Set<string>;
+  },
+): SceneResult[] {
+  const rank = new Map(options.episodeOrder.map((id, index) => [id, index]));
+  const picked = options.picked.filter((index) => index >= 0 && index < options.questions.length);
+  const shown: SceneResult[] = [];
+  for (const result of results) {
+    if (!rank.has(result.episodeId) || options.excluded.has(result.episodeId)) continue;
+    const matched = geminiMatched(result, options.questions, options.cutoffs);
+    const match = picked.length === 0
+      ? matched.some(Boolean)
+      : options.join === "all"
+        ? picked.every((index) => matched[index])
+        : picked.some((index) => matched[index]);
+    if (match) shown.push(result);
+  }
+  shown.sort((a, b) => (rank.get(a.episodeId)! - rank.get(b.episodeId)!) || a.start - b.start);
+  return shown;
+}
+
+/** Matches per question, and scenes matching any question, over the
+ * episodes the search covers. */
+export function geminiCounts(
+  results: Iterable<SceneResult>,
+  options: { questions: GeminiQuestion[]; cutoffs: GeminiCutoffs; episodeOrder: string[]; excluded: Set<string> },
+): { perQuestion: number[]; any: number } {
+  const covered = new Set(options.episodeOrder);
+  const perQuestion = options.questions.map(() => 0);
+  let any = 0;
+  for (const result of results) {
+    if (!covered.has(result.episodeId) || options.excluded.has(result.episodeId)) continue;
+    const matched = geminiMatched(result, options.questions, options.cutoffs);
+    matched.forEach((hit, index) => {
+      if (hit) perQuestion[index] += 1;
+    });
+    if (matched.some(Boolean)) any += 1;
+  }
+  return { perQuestion, any };
+}
+
+/** "Chinatsu · Close-up of eyes": the questions a scene matched, for its tile. */
+export function geminiTags(result: SceneResult, questions: GeminiQuestion[], cutoffs: GeminiCutoffs): string {
+  const matched = geminiMatched(result, questions, cutoffs);
+  return questions.filter((_, index) => matched[index]).map((question) => question.label).join(" · ");
+}
+
+/** What a Gemini run is waiting for, in words. */
+export function geminiWaitText(wait: GeminiWait): string {
+  switch (wait.reason) {
+    case "rate-limit":
+    case "pace":
+      return "Waiting for Google's per-minute limit, then going on by itself";
+    case "offline":
+      return "No connection to Google, trying again";
+    case "server":
+      return "Google had a problem, trying again";
+    default:
+      return "Waiting for Google";
+  }
+}
+
+/** The status line of a Gemini search: while it runs, and once it ended. */
+export function geminiSearchLine(run: SearchRun, scoredCount: number): string | null {
+  const parts = Object.values(run.episodes);
+  const checked = parts.reduce((sum, e) => sum + e.done, 0);
+  const total = parts.reduce((sum, e) => sum + e.total, 0);
+  if (run.running) {
+    if (run.wait) return `${geminiWaitText(run.wait)}. ${checked} of ${total} scenes checked.`;
+    return total > 0 ? `Asking Gemini, ${checked} of ${total} scenes checked` : "Starting the search";
+  }
+  if (run.error) return null;
+  if (run.noReadyEpisodes) {
+    if (run.waitingEpisodes === 0) return "No episode to search. Add episodes under Episodes.";
+    return run.replayOnly
+      ? "No episode has its scenes yet. Press Search once they do."
+      : "No episode has its scenes yet. The search starts as soon as one does.";
+  }
+  if (run.elapsedSeconds == null) return null;
+  if (run.requests === 0 && (run.replayedPieces ?? 0) > 0) {
+    return run.unanswered
+      ? `${scoredCount} scenes from saved answers, ${run.unanswered} still need answers. Press Search to ask Google.`
+      : `${scoredCount} scenes from saved answers. Nothing was sent to Google.`;
+  }
+  if (run.requests === 0 && run.unanswered) return `${run.unanswered} scenes still need answers. Press Search to ask Google.`;
+  return `${scoredCount} scenes checked. The search took ${formatDuration(run.elapsedSeconds)}.`;
+}
+
+/** Problems of a Gemini run that did not stop it: parts or episodes left out,
+ * and episodes still waiting for their scenes. */
+export function geminiRunNotes(run: SearchRun, episodeName: (episodeId: string) => string): string[] {
+  const notes: string[] = [];
+  if (run.failedPieces > 0) {
+    const parts = run.failedPieces === 1 ? "1 part of an episode" : `${run.failedPieces} parts of episodes`;
+    notes.push(`${parts} could not be checked${run.pieceError ? ` (${run.pieceError.replace(/\.$/, "")})` : ""}. Press Search again to retry ${run.failedPieces === 1 ? "it" : "them"}.`);
+  }
+  for (const item of run.episodeErrors) notes.push(`${episodeName(item.episodeId)} was left out: ${item.message}`);
+  if (run.waitingEpisodes > 0 && !run.noReadyEpisodes) {
+    const one = run.waitingEpisodes === 1;
+    notes.push(run.replayOnly
+      ? `${run.waitingEpisodes} episode${one ? " does" : "s do"} not have ${one ? "its" : "their"} scenes yet.`
+      : `${run.waitingEpisodes} episode${one ? " is" : "s are"} still waiting for ${one ? "its" : "their"} scenes and will be searched when ready.`);
+  }
+  return notes;
+}
+
 export function deviceLabel(device: string | null | undefined): string | null {
   if (device === "gpu") return "on graphics card";
   if (device === "cpu") return "on processor";
@@ -378,6 +598,16 @@ export function searchNameFor(cards: Array<{ name: string; role: CharRole; refer
   const included = cards.filter((card) => card.role !== "exclude").map(label);
   const left = cards.filter((card) => card.role === "exclude").map(label);
   return `${included.join(" + ")}${left.length ? ` without ${left.join(", ")}` : ""}`;
+}
+
+/** "Chinatsu + Taiki, close-up of eyes": a Gemini search's name, its
+ * characters (every one is looked for) then its typed questions. */
+export function geminiSearchName(
+  cards: Array<{ name: string; role: CharRole; references: string[] }>,
+  typed: string[],
+): string {
+  const people = cards.length > 0 ? searchNameFor(cards.map((card) => ({ ...card, role: "include" as const }))) : "";
+  return [people, ...typed].filter(Boolean).join(", ");
 }
 
 export function formatSceneTime(seconds: number): string {

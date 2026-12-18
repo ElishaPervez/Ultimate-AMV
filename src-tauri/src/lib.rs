@@ -14,6 +14,7 @@ mod deadframe_cmds;
 mod discord;
 mod downloads;
 mod eyedropper;
+mod gemini_key;
 mod interpolate_cmds;
 mod logging;
 mod preview;
@@ -109,6 +110,7 @@ pub(crate) static CHARSEARCH_SCAN_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::
 pub(crate) static CHARSEARCH_SEARCH_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 pub(crate) static CHARSEARCH_DETECT_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 pub(crate) static CHARSEARCH_GALLERY_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+pub(crate) static CHARSEARCH_KEYCHECK_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 pub(crate) static DEADFRAME_ACTIVE_OUTPUT: OnceLock<Mutex<Option<std::path::PathBuf>>> =
     OnceLock::new();
 // Raw HANDLE to the Job Object set up by setup_kill_on_close_job().
@@ -305,6 +307,7 @@ fn prepare_for_update() -> Result<(), String> {
     kill_child_pid(&CHARSEARCH_SEARCH_PID);
     kill_child_pid(&CHARSEARCH_DETECT_PID);
     kill_child_pid(&CHARSEARCH_GALLERY_PID);
+    kill_child_pid(&CHARSEARCH_KEYCHECK_PID);
     kill_child_pid(&wallpaper::WALLPAPER_CHILD_PID);
     if let Some(mutex) = CLIP_SERVER.get() {
         let mut guard = mutex.blocking_lock();
@@ -498,6 +501,7 @@ pub fn run() {
                 kill_child_pid(&CHARSEARCH_SEARCH_PID);
                 kill_child_pid(&CHARSEARCH_DETECT_PID);
                 kill_child_pid(&CHARSEARCH_GALLERY_PID);
+                kill_child_pid(&CHARSEARCH_KEYCHECK_PID);
                 kill_child_pid(&wallpaper::WALLPAPER_CHILD_PID);
 
                 // Kill persistent server
@@ -593,6 +597,13 @@ pub fn run() {
             charsearch_cmds::charsearch_delete_scan,
             charsearch_cmds::charsearch_keep_scan,
             charsearch_cmds::charsearch_dev_set,
+            charsearch_cmds::charsearch_dev_set_gemini,
+            charsearch_cmds::charsearch_start_gemini_search,
+            charsearch_cmds::charsearch_gemini_check_key,
+            gemini_key::charsearch_gemini_settings,
+            gemini_key::charsearch_gemini_save_key,
+            gemini_key::charsearch_gemini_remove_key,
+            gemini_key::charsearch_gemini_set_tier,
             open_path,
             reveal_in_folder,
             tools::tools_status,
