@@ -795,19 +795,17 @@ def test_the_job_program_makes_itself_light(monkeypatch, tmp_path):
 
 def test_pieces_and_pictures_together_stay_within_the_slots(tmp_path):
     token = gemini_video.JobToken()
-    log = tmp_path / "log.txt"
-    program = ("import sys, time\n"
-               f"f = open({str(log)!r}, 'a')\nf.write('+'); f.close()\ntime.sleep(0.4)\n"
-               f"f = open({str(log)!r}, 'a')\nf.write('-'); f.close()\n")
-    threads = [threading.Thread(target=gemini_video.run_tool, args=([sys.executable, "-I", "-c", program], token))
-               for _ in range(5)]
+    program = "import sys, time\ntime.sleep(0.4)\nopen(sys.argv[1], 'w').close()\n"
+    threads = [threading.Thread(target=gemini_video.run_tool,
+                                args=([sys.executable, "-I", "-c", program, str(tmp_path / f"ran-{number}")], token))
+               for number in range(5)]
     most = 0
     for thread in threads:
         thread.start()
     while any(thread.is_alive() for thread in threads):
         most = max(most, len(token.processes))
         time.sleep(0.01)
-    assert log.read_text().count("-") == 5
+    assert len(list(tmp_path.glob("ran-*"))) == 5
     assert most == gemini_video.TOOLS_AT_ONCE
 
 
