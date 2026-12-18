@@ -7,7 +7,6 @@ import type { AppConfig } from "../../types/app";
 import type {
   CharCharacter,
   CharClipLine,
-  CharGeminiKind,
   CharLineEvent,
   CharSearchSnapshot,
 } from "../../types/charsearch";
@@ -166,11 +165,11 @@ export function useCharSearchState() {
       if (state?.activeSearchId) show(state.activeSearchId, true);
       return state;
     },
-    /** The Gemini (your key) route: the character cards, or typed words. */
+    /** The Gemini (your key) route: every question in one search, the
+     * character cards first, then the typed words. */
     startGeminiSearch: async (search: {
-      kind: CharGeminiKind;
       characters: CharCharacter[];
-      query: string;
+      queries: string[];
       clearShots: boolean;
       name: string;
       searchId: string | null;
@@ -201,8 +200,18 @@ export function useCharSearchState() {
       call("charsearch_set_episode_included", { searchId, episodeId, included }),
     setDev: (gpuRuntime: string | null, modelsRoot: string | null) =>
       call("charsearch_dev_set", { gpuRuntime, modelsRoot }),
-    setDevGemini: (pieceSeconds: number | null, crf: number | null, cutoff: number | null) =>
-      call("charsearch_dev_set_gemini", { pieceSeconds, crf: crf == null ? null : Math.round(crf), cutoff }),
+    setDevGemini: (
+      pieceSeconds: number | null,
+      crf: number | null,
+      cutoff: number | null,
+      wordsCutoff: number | null,
+    ) =>
+      call("charsearch_dev_set_gemini", {
+        pieceSeconds,
+        crf: crf == null ? null : Math.round(crf),
+        cutoff,
+        wordsCutoff,
+      }),
     clearError: () => setError(null),
     showError: (message: string) => setError(message),
   }), [call, show]);

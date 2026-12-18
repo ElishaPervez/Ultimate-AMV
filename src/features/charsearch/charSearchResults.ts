@@ -1,4 +1,11 @@
-import type { CharClipLine, CharEpisode, CharHead, CharJunkReason, CharRole } from "../../types/charsearch";
+import type {
+  CharClipLine,
+  CharEpisode,
+  CharHead,
+  CharJunkReason,
+  CharRole,
+  CharSavedSearch,
+} from "../../types/charsearch";
 
 /** One scene's latest result for the shown search. */
 export type SceneResult = CharClipLine & { key: string };
@@ -411,6 +418,94 @@ export function pictureProblems(
   return { marked, problem: null, warning };
 }
 
+/** One question of a Gemini search, in the order the job scores them: the
+ * character cards, then the typed questions (backend gemini_video). */
+export type GeminiQuestion = { kind: "character" | "text"; label: string };
+/** Each question type has its own strictness. */
+export type GeminiCutoffs = { character: number; text: number };
+/** Two or more questions picked: scenes matching every one, or at least one. */
+export type GeminiJoin = "all" | "any";
+
+export function geminiQuestions(search: Pick<CharSavedSearch, "characters" | "queries">): GeminiQuestion[] {
+  return [
+    ...search.characters.map((card, index): GeminiQuestion => ({
+      kind: "character",
+      label: card.name.trim() || `Character ${index + 1}`,
+    })),
+    ...(search.queries ?? []).map((text): GeminiQuestion => ({ kind: "text", label: text })),
+  ];
+}
+
+export function geminiCutoff(question: GeminiQuestion, cutoffs: GeminiCutoffs): number {
+  return question.kind === "text" ? cutoffs.text : cutoffs.character;
+}
+
+/** Whether the scene matched each question, at that question type's strictness.
+ * A question with no answer for the scene yet is not a match. */
+export function geminiMatched(result: SceneResult, questions: GeminiQuestion[], cutoffs: GeminiCutoffs): boolean[] {
+  return questions.map((question, index) => {
+    const score = result.characters?.[index]?.score;
+    return result.status === "scored" && typeof score === "number" && score >= geminiCutoff(question, cutoffs);
+  });
+}
+
+/** The scenes a Gemini search shows: with no question picked, every scene
+ * that matched any question ("All matches"); with questions picked, scenes
+ * matching all of them or any of them. Episode order, then time order. */
+export function geminiVisible(
+  results: Iterable<SceneResult>,
+  options: {
+    questions: GeminiQuestion[];
+    cutoffs: GeminiCutoffs;
+    picked: number[];
+    join: GeminiJoin;
+    episodeOrder: string[];
+    excluded: Set<string>;
+  },
+): SceneResult[] {
+  const rank = new Map(options.episodeOrder.map((id, index) => [id, index]));
+  const picked = options.picked.filter((index) => index >= 0 && index < options.questions.length);
+  const shown: SceneResult[] = [];
+  for (const result of results) {
+    if (!rank.has(result.episodeId) || options.excluded.has(result.episodeId)) continue;
+    const matched = geminiMatched(result, options.questions, options.cutoffs);
+    const match = picked.length === 0
+      ? matched.some(Boolean)
+      : options.join === "all"
+        ? picked.every((index) => matched[index])
+        : picked.some((index) => matched[index]);
+    if (match) shown.push(result);
+  }
+  shown.sort((a, b) => (rank.get(a.episodeId)! - rank.get(b.episodeId)!) || a.start - b.start);
+  return shown;
+}
+
+/** Matches per question, and scenes matching any question, over the
+ * episodes the search covers. */
+export function geminiCounts(
+  results: Iterable<SceneResult>,
+  options: { questions: GeminiQuestion[]; cutoffs: GeminiCutoffs; episodeOrder: string[]; excluded: Set<string> },
+): { perQuestion: number[]; any: number } {
+  const covered = new Set(options.episodeOrder);
+  const perQuestion = options.questions.map(() => 0);
+  let any = 0;
+  for (const result of results) {
+    if (!covered.has(result.episodeId) || options.excluded.has(result.episodeId)) continue;
+    const matched = geminiMatched(result, options.questions, options.cutoffs);
+    matched.forEach((hit, index) => {
+      if (hit) perQuestion[index] += 1;
+    });
+    if (matched.some(Boolean)) any += 1;
+  }
+  return { perQuestion, any };
+}
+
+/** "Chinatsu · Close-up of eyes": the questions a scene matched, for its tile. */
+export function geminiTags(result: SceneResult, questions: GeminiQuestion[], cutoffs: GeminiCutoffs): string {
+  const matched = geminiMatched(result, questions, cutoffs);
+  return questions.filter((_, index) => matched[index]).map((question) => question.label).join(" · ");
+}
+
 /** What a Gemini run is waiting for, in words. */
 export function geminiWaitText(wait: GeminiWait): string {
   switch (wait.reason) {
@@ -445,10 +540,10 @@ export function geminiSearchLine(run: SearchRun, scoredCount: number): string | 
   if (run.elapsedSeconds == null) return null;
   if (run.requests === 0 && (run.replayedPieces ?? 0) > 0) {
     return run.unanswered
-      ? `${scoredCount} scenes from saved answers, ${run.unanswered} not checked yet. Press Search to check them.`
+      ? `${scoredCount} scenes from saved answers, ${run.unanswered} still need answers. Press Search to ask Google.`
       : `${scoredCount} scenes from saved answers. Nothing was sent to Google.`;
   }
-  if (run.requests === 0 && run.unanswered) return `${run.unanswered} scenes not checked yet. Press Search to check them.`;
+  if (run.requests === 0 && run.unanswered) return `${run.unanswered} scenes still need answers. Press Search to ask Google.`;
   return `${scoredCount} scenes checked. The search took ${formatDuration(run.elapsedSeconds)}.`;
 }
 
@@ -503,6 +598,16 @@ export function searchNameFor(cards: Array<{ name: string; role: CharRole; refer
   const included = cards.filter((card) => card.role !== "exclude").map(label);
   const left = cards.filter((card) => card.role === "exclude").map(label);
   return `${included.join(" + ")}${left.length ? ` without ${left.join(", ")}` : ""}`;
+}
+
+/** "Chinatsu + Taiki, close-up of eyes": a Gemini search's name, its
+ * characters (every one is looked for) then its typed questions. */
+export function geminiSearchName(
+  cards: Array<{ name: string; role: CharRole; references: string[] }>,
+  typed: string[],
+): string {
+  const people = cards.length > 0 ? searchNameFor(cards.map((card) => ({ ...card, role: "include" as const }))) : "";
+  return [people, ...typed].filter(Boolean).join(", ");
 }
 
 export function formatSceneTime(seconds: number): string {

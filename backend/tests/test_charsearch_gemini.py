@@ -263,40 +263,92 @@ def test_captions_use_raw_times_inside_the_piece():
     assert gemini_video.ass_time(3725.456) == "1:02:05.46"
 
 
-def test_questions_name_each_scene_and_each_person():
+def mixed_questions(tmp_path, *texts, pictures=("chinatsu.jpg", "taiki.jpg")):
+    """Characters (one picture each, different content) and typed questions."""
+    raw = []
+    for number, name in enumerate(pictures):
+        path = tmp_path / name
+        path.write_bytes(JPEG + name.encode())
+        raw.append({"kind": "character", "id": f"c{number}", "name": Path(name).stem.title(), "images": [str(path)]})
+    raw += [{"kind": "text", "text": text} for text in texts]
+    return raw
+
+
+def test_questions_name_each_scene_and_each_question(tmp_path):
     windows = scene_windows(scene_list(2), 24.0)
-    people = [{"label": "Person A"}, {"label": "Person B"}]
-    questions = gemini_video.build_questions("photo", windows, people)
-    assert sorted(questions) == ["p0_1", "p0_2", "p1_1", "p1_2"]
-    assert questions["p1_2"]["instructions"] == "Is Person B on screen while the caption reads CLIP 2?"
-    typed = gemini_video.build_questions("text", windows, query="close-up of eyes")
-    assert typed["q_1"]["instructions"] == 'Does "close-up of eyes" describe what is on screen while the caption reads CLIP 1?'
+    questions = gemini_video.prepare_questions(mixed_questions(tmp_path, "close-up of eyes"), clear=False)
+    plan = gemini_video.ask_plan(questions)
+    assert [(prefix, label) for _q, prefix, label in plan] == [("p0", "Person A"), ("p1", "Person B"), ("t0", None)]
+    asked = gemini_video.build_questions(windows, plan)
+    assert sorted(asked) == ["p0_1", "p0_2", "p1_1", "p1_2", "t0_1", "t0_2"]
+    assert asked["p1_2"]["instructions"] == "Is Person B on screen while the caption reads CLIP 2?"
+    assert asked["t0_1"]["instructions"] == 'Does "close-up of eyes" describe what is on screen while the caption reads CLIP 1?'
+
+
+def test_a_request_for_only_some_questions_labels_them_from_a(tmp_path):
+    """Asking only Taiki (Chinatsu already answered): he is Person A of that request."""
+    questions = gemini_video.prepare_questions(mixed_questions(tmp_path, "close-up of eyes"), clear=False)
+    plan = gemini_video.ask_plan([questions[1]])
+    assert [(q["name"], prefix, label) for q, prefix, label in plan] == [("Taiki", "p0", "Person A")]
+
+
+def test_question_limits_and_the_same_question_twice(tmp_path):
+    with pytest.raises(ValueError, match="1 to 6 questions"):
+        gemini_video.prepare_questions(mixed_questions(tmp_path, "a", "b", "c", "d", "e"), clear=False)
+    five = mixed_questions(tmp_path, pictures=("a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"))
+    with pytest.raises(ValueError, match="up to 4 characters"):
+        gemini_video.prepare_questions(five, clear=False)
+    with pytest.raises(ValueError, match="no words"):
+        gemini_video.prepare_questions([{"kind": "text", "text": "   "}], clear=False)
+    twice = gemini_video.prepare_questions([{"kind": "text", "text": "rain"}, {"kind": "text", "text": "rain"}], False)
+    assert twice[0]["key"] == twice[1]["key"]
+    assert len(gemini_video.ask_plan(twice)) == 1
+
+
+def test_question_keys_follow_the_content_not_the_order(tmp_path):
+    a = gemini_video.prepare_questions(mixed_questions(tmp_path, "close-up of eyes"), clear=False)
+    b = gemini_video.prepare_questions(list(reversed(mixed_questions(tmp_path, "close-up of eyes"))), clear=False)
+    assert {q["key"] for q in a} == {q["key"] for q in b}
+    clear = gemini_video.prepare_questions(mixed_questions(tmp_path, "close-up of eyes"), clear=True)
+    assert not {q["key"] for q in a} & {q["key"] for q in clear}
 
 
 def test_typed_words_cannot_break_the_question():
     assert gemini_video.clean_query('  a "quoted"\n  thing ') == "a 'quoted' thing"
 
 
-def test_the_piece_comes_after_the_reference_pictures():
-    people = [{"label": "Person A", "pictures": [{"data": JPEG, "mime": "image/jpeg"}]}]
-    parts = gemini_video.build_parts("photo", b"video", people)
+def test_the_piece_comes_after_the_reference_pictures(tmp_path):
+    questions = gemini_video.prepare_questions(mixed_questions(tmp_path, pictures=("chinatsu.jpg",)), clear=False)
+    parts = gemini_video.build_parts(b"video", gemini_video.ask_plan(questions))
     assert [part["type"] for part in parts] == ["text", "image", "text", "video", "text"]
     assert parts[3]["processing"] == {"type": "static", "fps": 1}
     assert parts[3]["resolution"] == "low"
 
 
+def test_people_rules_only_when_a_character_is_asked(tmp_path):
+    typed = gemini_video.prepare_questions([{"kind": "text", "text": "rain"}], clear=False)
+    parts = gemini_video.build_parts(b"video", gemini_video.ask_plan(typed))
+    assert [part["type"] for part in parts] == ["text", "video"]
+    mixed = gemini_video.prepare_questions(mixed_questions(tmp_path, "rain", pictures=("chinatsu.jpg",)), clear=True)
+    parts = gemini_video.build_parts(b"video", gemini_video.ask_plan(mixed), clear=True)
+    rules = parts[-1]["text"]
+    assert gemini_video.RULES in rules and gemini_video.CLEAR_PERSON in rules and gemini_video.CLEAR_TEXT in rules
+
+
 # -- mapping answers to scenes ---------------------------------------------------
 
-def test_answers_map_back_to_their_scenes():
+def test_answers_map_back_to_their_scenes_and_questions(tmp_path):
     windows = scene_windows(scene_list(3), 24.0)
-    answers = {"p0_1": 0.9, "p1_1": 0.2, "p0_2": 0.1, "p1_2": 0.7, "p0_3": 0.6}   # p1_3 missing
-    results = gemini_video.scene_results("photo", windows, answers, ["include", "include"])
-    assert [(scene["index"], scores) for scene, scores in results] == [(0, [0.9, 0.2]), (1, [0.1, 0.7]), (2, None)]
-
-
-def test_excluded_characters_do_not_count_toward_the_score():
-    assert gemini_video.best_included([0.9, 0.2], ["exclude", "include"]) == 0.2
-    assert gemini_video.best_included([0.9], ["exclude"]) == 0.0
+    questions = gemini_video.prepare_questions(mixed_questions(tmp_path, "rain", pictures=("chinatsu.jpg",)), False)
+    plan = gemini_video.ask_plan(questions)
+    answers = {"p0_1": 0.9, "t0_1": 0.2, "p0_2": 0.1, "t0_2": 0.7, "p0_3": 0.6}   # t0_3 missing
+    by_question = gemini_video.split_answers(windows, plan, answers)
+    character, words = (q["key"] for q in questions)
+    assert by_question == {character: {"1": 0.9, "2": 0.1, "3": 0.6}, words: {"1": 0.2, "2": 0.7}}
+    assert gemini_video.is_complete(windows, by_question[character])
+    assert not gemini_video.is_complete(windows, by_question[words])
+    results = gemini_video.scene_results(windows, questions, by_question)
+    assert [(scene["index"], scores) for scene, scores in results] == [(0, [0.9, 0.2]), (1, [0.1, 0.7]), (2, [0.6, None])]
 
 
 # -- pacing and waiting ----------------------------------------------------------
@@ -416,7 +468,7 @@ def test_a_different_picture_or_words_is_a_new_search(tmp_path, episode, referen
     typed = FakePost()
     code, lines = run(request_for(tmp_path, episode, kind="text"), typed)
     assert code == 0 and len(typed.calls) == 6
-    assert all(qid.startswith("q_") for call in typed.calls for qid in call["questions"])
+    assert all(qid.startswith("t0_") for call in typed.calls for qid in call["questions"])
     assert of_type(lines, "clip")[0]["characters"] == [{"score": of_type(lines, "clip")[0]["score"]}]
 
 
@@ -427,6 +479,82 @@ def test_opening_a_saved_search_only_replays(tmp_path, episode, reference, fake_
     assert post.calls == [] and fake_tools == []
     done = of_type(lines, "done")[0]
     assert done["unanswered"] == 30 and done["scored"] == 0
+
+
+def mixed_request(tmp_path, episode, questions):
+    return request_for(tmp_path, episode, questions=questions)
+
+
+def per_question(qid):
+    """Characters: even scenes. Typed words: scenes that are a multiple of 3."""
+    if qid.startswith("t"):
+        return 0.88 if scene_of(qid) % 3 == 0 else 0.02
+    return even_scenes(qid)
+
+
+def test_a_mixed_search_asks_every_question_in_one_request_per_piece(tmp_path, episode, fake_tools):
+    questions = mixed_questions(tmp_path, "close-up of eyes")   # Chinatsu, Taiki, typed
+    post = FakePost(score_for=per_question)
+    code, lines = run(mixed_request(tmp_path, episode, questions), post)
+    assert code == 0, lines
+    # 6 pieces: 6 requests, each with the piece once and all three questions for each of its 5 scenes.
+    assert len(post.calls) == 6 and len(fake_tools) == 6
+    for call in post.calls:
+        prefixes = {qid.split("_")[0] for qid in call["questions"]}
+        assert prefixes == {"p0", "p1", "t0"} and len(call["questions"]) == 15
+        kinds = [part["type"] for part in call["body"]["input"]]
+        assert kinds.count("video") == 1 and kinds.count("image") == 2
+    clips = of_type(lines, "clip")
+    assert len(clips) == 30
+    for clip in clips:
+        n = clip["sceneIndex"] + 1
+        character = 0.93 if n % 2 == 0 else 0.04
+        words = 0.88 if n % 3 == 0 else 0.02
+        assert clip["characters"] == [{"score": character}, {"score": character}, {"score": words}]
+        assert clip["score"] == max(character, words)
+    done = of_type(lines, "done")[0]
+    assert done["questions"] == 3 and done["requests"] == 6 and done["unanswered"] == 0
+    # Saved per piece and question: 6 pieces x 3 questions.
+    assert len(list((tmp_path / "gemini-state" / "answers").rglob("*.json"))) == 18
+
+
+def test_adding_a_question_asks_only_the_new_one(tmp_path, episode, fake_tools):
+    questions = mixed_questions(tmp_path, "close-up of eyes", pictures=("chinatsu.jpg",))
+    run(mixed_request(tmp_path, episode, questions[:1]), FakePost(score_for=per_question))
+    built = len(fake_tools)
+    post = FakePost(score_for=per_question)
+    code, lines = run(mixed_request(tmp_path, episode, questions), post)
+    assert code == 0
+    # Still one request per piece, carrying only the typed question and no reference picture.
+    assert len(post.calls) == 6 and len(fake_tools) == built + 6
+    assert all(qid.startswith("t0_") for call in post.calls for qid in call["questions"])
+    assert all(part["type"] != "image" for call in post.calls for part in call["body"]["input"])
+    clips = of_type(lines, "clip")
+    # The saved answers show at once (the new question still open), then the full lines.
+    early = [clip for clip in clips if clip["cached"]]
+    assert len(early) == 30 and all(clip["characters"][1]["score"] is None for clip in early)
+    final = {clip["sceneIndex"]: clip for clip in clips if not clip["cached"]}
+    assert len(final) == 30 and all(clip["characters"][1]["score"] is not None for clip in final.values())
+    # Asked again: nothing new, so no piece is built or sent.
+    again = FakePost()
+    code, lines = run(mixed_request(tmp_path, episode, questions), again)
+    assert code == 0 and again.calls == [] and len(fake_tools) == built + 6
+    assert of_type(lines, "done")[0]["replayedPieces"] == 6
+    # The same typed question in another search is already answered too.
+    words_only = FakePost()
+    run(mixed_request(tmp_path, episode, questions[1:]), words_only)
+    assert words_only.calls == []
+
+
+def test_a_saved_search_opened_shows_the_answers_it_has(tmp_path, episode, fake_tools):
+    questions = mixed_questions(tmp_path, "close-up of eyes", pictures=("chinatsu.jpg",))
+    run(mixed_request(tmp_path, episode, questions[:1]), FakePost(score_for=per_question))
+    post = FakePost()
+    code, lines = run(mixed_request(tmp_path, episode, questions) | {"replayOnly": True}, post)
+    assert code == 0 and post.calls == []
+    clips = of_type(lines, "clip")
+    assert len(clips) == 30 and all(clip["characters"][1]["score"] is None for clip in clips)
+    assert of_type(lines, "done")[0]["unanswered"] == 30
 
 
 def test_a_search_with_no_key_says_where_to_add_it(tmp_path, episode, reference, fake_tools):

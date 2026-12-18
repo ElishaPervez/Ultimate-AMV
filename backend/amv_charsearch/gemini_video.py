@@ -13,22 +13,28 @@ Per episode:
    The caption is drawn BEFORE the fps filter: drawn after it, the pictures
    ran up to half a second ahead of the captions and wrong picks went from
    2 to 22. Software decode and libx264 only, so every PC can do it.
-3. One request per piece: the reference picture(s), the piece and one yes/no
-   question per scene ("Is Person A on screen while the caption reads CLIP
-   37?", or for words: 'Does "close-up of eyes" describe what is on screen
-   while the caption reads CLIP 37?').
-4. Each answer is saved, keyed by everything that changes it (episode
-   content, the piece's scenes, the pictures' content or the words, the video
-   settings, the model). The same search on the same episode never uploads or
-   pays again, and a cancelled search resumes after the last finished piece.
-5. Scenes go to the page as clip lines (the same shape as the local search),
-   so the grid, preview and export work unchanged. Whether a scene counts is
-   decided on the page (the strictness slider is the cutoff).
+3. A search is a list of up to 6 questions in any mix: characters (reference
+   pictures, up to 4) and typed words. One request per piece carries every
+   question the piece still needs: the reference pictures, the piece and one
+   yes/no question per scene and question ("Is Person A on screen while the
+   caption reads CLIP 37?", 'Does "close-up of eyes" describe what is on
+   screen while the caption reads CLIP 37?'). The piece is uploaded and billed
+   once, whatever the number of questions.
+4. Answers are saved per piece AND per question, keyed by everything that
+   changes them (episode content, the piece's scenes, the video settings, the
+   model; the pictures' content or the words). The same search never uploads
+   or pays again, a search that adds a question asks only that one, and a
+   cancelled search resumes after the last finished piece.
+5. Scenes go to the page as clip lines (the same shape as the local search,
+   one score per question in "characters"), so the grid, preview and export
+   work unchanged. Which scenes show is decided on the page (per-question
+   filters and the strictness controls).
 
 Request: {"searchId", "episodes": [{"episodeId", "episode", "scenes", "fps"}],
-          "kind": "photo" | "text", "characters": [{"id", "role", "images"}],
-          "query": "...", "clearShots": bool, "replayOnly": bool,
+          "questions": [{"kind": "character", "id", "name", "images"} | {"kind": "text", "text"}],
+          "clearShots": bool, "replayOnly": bool,
           "tier": "free" | "paid", "pieceSeconds", "crf", "cacheRoot", "stateRoot"}
+          (older requests with "kind", "characters" and "query" are read too)
 Lines: started, progress, wait, clip, piece-error, episode-error, done |
 cancelled | error | search-error (a problem every piece would hit: no key, bad
 key, region, daily limit, no connection).
@@ -49,12 +55,17 @@ from .scenes import scene_windows
 
 DEFAULT_PIECE_SECONDS = 118.0   # about 2 minutes: first results in about 20 s (see decision2-route-plan.md)
 DEFAULT_CRF = 34
-DEFAULT_CUTOFF = 0.5
+# Leans toward finding more: in the Blue Box test 0.30 found 108 of 110 and 167 of 167
+# character clips and 11 of 11 typed "close-up of eyes" clips (0.50: 106, 166 and 10),
+# for 2 to 5 more wrong picks per question. Only counts matches in the done line; the
+# page's strictness controls decide what shows.
+DEFAULT_CUTOFF = 0.3
 WIDTH, HEIGHT, BAND = 854, 480, 80
 PIECE_FPS = 1
 MAX_QUESTIONS = 900              # Google allows 1,000 per request
 TAIL_MERGE_SECONDS = 15.0        # a last piece shorter than this joins the one before it
-MAX_CHARACTERS = 4
+MAX_CHARACTERS = 4               # Person A to D
+MAX_QUESTIONS_PER_SEARCH = 6     # characters and typed questions together
 MAX_PICTURES = 3                 # pictures sent per character
 STILL_FLOOR = 0.05               # the slider's lowest value: scenes under it can never show
 STILL_HEIGHT = 360
@@ -227,73 +238,123 @@ def clean_query(text):
     return " ".join(str(text or "").replace('"', "'").split())[:200]
 
 
-def people_spec(characters):
-    """The characters of a photo search, as the request needs them: the
-    pictures' bytes (the first MAX_PICTURES of each) and their content hash."""
-    people = []
-    for number, character in enumerate(characters[:MAX_CHARACTERS]):
-        pictures = []
-        for path in list(character.get("images") or [])[:MAX_PICTURES]:
-            data = Path(path).read_bytes()
-            pictures.append({"path": str(path), "data": data, "hash": hashlib.sha256(data).hexdigest(),
-                             "mime": gemini_api.image_mime(path)})
-        if not pictures:
-            raise ValueError(f"Character {number + 1} has no picture.")
-        people.append({"id": str(character.get("id") or ""), "role": character.get("role") or "include",
-                       "label": f"Person {LABELS[number]}", "pictures": pictures})
-    return people
+def question_list(request):
+    """The request's questions, in the search's order: {"kind": "character",
+    "id", "name", "images"} or {"kind": "text", "text"}. Requests from before
+    mixed searches (one "kind" with "characters" or "query") are read too."""
+    raw = request.get("questions")
+    if raw is None:
+        if request.get("kind") == "text":
+            raw = [{"kind": "text", "text": request.get("query")}]
+        else:
+            raw = [{**dict(c or {}), "kind": "character"} for c in request.get("characters") or []]
+    return list(raw or [])
 
 
-def question_ids(kind, scene, count):
-    n = scene_number(scene)
-    if kind == "text":
-        return [f"q_{n}"]
-    return [f"p{number}_{n}" for number in range(count)]
+def question_key(kind, what, clear):
+    """Everything about one question that changes its answers (the episode,
+    the piece and the video settings are in the piece key)."""
+    payload = json.dumps({"model": gemini_api.MODEL, "prompt": PROMPT_VERSION, "kind": kind, "clear": bool(clear),
+                          **what}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
-def build_questions(kind, piece, people=None, query=""):
-    questions = {}
-    for scene in piece:
-        n = scene_number(scene)
-        if kind == "text":
-            questions[f"q_{n}"] = {"type": "noul",
-                                   "instructions": f'Does "{query}" describe what is on screen while the caption reads CLIP {n}?'}
-            continue
-        for number, person in enumerate(people):
-            questions[f"p{number}_{n}"] = {"type": "noul",
-                                           "instructions": f"Is {person['label']} on screen while the caption reads CLIP {n}?"}
+def prepare_questions(raw, clear):
+    """The questions as the job needs them: a character's pictures (the first
+    MAX_PICTURES, their bytes and content hash) or the cleaned words, each with
+    the key its saved answers go under. The same question twice is asked once."""
+    questions = []
+    for number, item in enumerate(raw):
+        item = dict(item or {})
+        if item.get("kind") == "text":
+            text = clean_query(item.get("text"))
+            if not text:
+                raise ValueError(f"Question {number + 1} has no words.")
+            question = {"kind": "text", "text": text, "name": text}
+            what = {"text": text}
+        else:
+            pictures = []
+            for path in list(item.get("images") or [])[:MAX_PICTURES]:
+                data = Path(path).read_bytes()
+                pictures.append({"path": str(path), "data": data, "hash": hashlib.sha256(data).hexdigest(),
+                                 "mime": gemini_api.image_mime(path)})
+            if not pictures:
+                raise ValueError(f"Question {number + 1} has no picture.")
+            question = {"kind": "character", "id": str(item.get("id") or ""), "pictures": pictures,
+                        "name": str(item.get("name") or "").strip() or f"Character {number + 1}"}
+            what = {"pictures": [p["hash"] for p in pictures]}
+        question["key"] = question_key(question["kind"], what, clear)
+        questions.append(question)
+    if not 1 <= len(questions) <= MAX_QUESTIONS_PER_SEARCH:
+        raise ValueError(f"A Gemini search takes 1 to {MAX_QUESTIONS_PER_SEARCH} questions.")
+    if len({q["key"] for q in questions if q["kind"] == "character"}) > MAX_CHARACTERS:
+        raise ValueError(f"A Gemini search takes up to {MAX_CHARACTERS} characters.")
     return questions
 
 
-def build_parts(kind, video, people=None, clear=False):
+def unique_questions(questions):
+    seen, unique = set(), []
+    for question in questions:
+        if question["key"] not in seen:
+            seen.add(question["key"])
+            unique.append(question)
+    return unique
+
+
+def ask_plan(asked):
+    """One request's questions with their id prefix and label: characters are
+    Person A, B... in the order asked (p0, p1...), typed questions t0, t1..."""
+    plan, people, texts = [], 0, 0
+    for question in unique_questions(asked):
+        if question["kind"] == "character":
+            plan.append((question, f"p{people}", f"Person {LABELS[people]}"))
+            people += 1
+        else:
+            plan.append((question, f"t{texts}", None))
+            texts += 1
+    return plan
+
+
+def build_questions(piece, plan):
+    """Every question of the request for every scene of the piece."""
+    questions = {}
+    for scene in piece:
+        n = scene_number(scene)
+        for question, prefix, label in plan:
+            if question["kind"] == "character":
+                text = f"Is {label} on screen while the caption reads CLIP {n}?"
+            else:
+                text = f'Does "{question["text"]}" describe what is on screen while the caption reads CLIP {n}?'
+            questions[f"{prefix}_{n}"] = {"type": "noul", "instructions": text}
+    return questions
+
+
+def build_parts(video, plan, clear=False):
+    """The reference pictures of the characters asked, the intro, the piece,
+    then the rules (the people rules only when a character is asked)."""
     parts = []
-    if kind == "photo":
-        for person in people:
-            plural = "s" if len(person["pictures"]) > 1 else ""
-            parts.append(gemini_api.text_part(f"Reference photo{plural} of {person['label']}:\n"))
-            parts += [gemini_api.image_part(p["data"], p["mime"]) for p in person["pictures"]]
+    people = [(question, label) for question, _prefix, label in plan if question["kind"] == "character"]
+    for question, label in people:
+        plural = "s" if len(question["pictures"]) > 1 else ""
+        parts.append(gemini_api.text_part(f"Reference photo{plural} of {label}:\n"))
+        parts += [gemini_api.image_part(p["data"], p["mime"]) for p in question["pictures"]]
     parts.append(gemini_api.text_part(INTRO))
     parts.append(gemini_api.video_part(video, fps=PIECE_FPS))
-    if kind == "photo":
-        parts.append(gemini_api.text_part(RULES + (CLEAR_PERSON if clear else "")))
-    elif clear:
-        parts.append(gemini_api.text_part(CLEAR_TEXT))
+    rules = RULES + (CLEAR_PERSON if clear else "") if people else ""
+    if clear and any(question["kind"] == "text" for question, _prefix, _label in plan):
+        rules += CLEAR_TEXT
+    if rules:
+        parts.append(gemini_api.text_part(rules))
     return parts
 
 
-def search_spec(kind, people, query, clear):
-    """Everything about the questions that changes the answers."""
-    if kind == "text":
-        return {"kind": "text", "query": query, "clear": bool(clear)}
-    return {"kind": "photo", "people": [[p["hash"] for p in person["pictures"]] for person in people],
-            "clear": bool(clear)}
-
-
-def piece_key(fingerprint, piece, spec, video_settings):
+def piece_key(fingerprint, piece, video_settings):
+    """The piece as Google sees it: the episode's content, the scenes and the
+    video settings. Its answers are saved per question under it."""
     payload = json.dumps({
         "model": gemini_api.MODEL, "prompt": PROMPT_VERSION, "episode": fingerprint,
         "scenes": [[w["index"], w["sourceStart"], w["sourceEnd"]] for w in piece],
-        "search": spec, "video": video_settings,
+        "video": video_settings,
     }, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
@@ -311,40 +372,58 @@ def normalise_answers(raw):
     return answers
 
 
-def scene_results(kind, piece, answers, roles):
-    """[(scene window, [score per character] or None)] for one piece. A scene
-    missing any answer gets None (not judged; asked again next time)."""
-    count = 1 if kind == "text" else len(roles)
+def split_answers(piece, plan, answers):
+    """{question key: {scene number (text): probability}} from one request's
+    answers. A scene without a readable answer is left out (asked again next
+    time)."""
+    by_question = {}
+    for question, prefix, _label in plan:
+        scenes = {}
+        for scene in piece:
+            n = scene_number(scene)
+            value = answers.get(f"{prefix}_{n}")
+            if value is not None:
+                scenes[str(n)] = value
+        by_question[question["key"]] = scenes
+    return by_question
+
+
+def is_complete(piece, scenes):
+    """True when a question has an answer for every scene of the piece."""
+    return scenes is not None and all(str(scene_number(scene)) in scenes for scene in piece)
+
+
+def scene_results(piece, questions, by_question):
+    """[(scene window, [score per question])] for one piece, in the search's
+    question order; None where a question has no answer for the scene yet."""
     results = []
     for scene in piece:
-        scores = [answers.get(qid) for qid in question_ids(kind, scene, count)]
-        results.append((scene, None if any(score is None for score in scores) else scores))
+        n = str(scene_number(scene))
+        results.append((scene, [(by_question.get(question["key"]) or {}).get(n) for question in questions]))
     return results
 
 
-def best_included(scores, roles):
-    included = [score for score, role in zip(scores, roles) if role != "exclude"]
-    return max(included) if included else 0.0
-
-
 class AnswerStore:
-    """Saved answers: <root>\\answers\\<episode fingerprint>\\<piece key>.json."""
+    """Saved answers, one file per piece and question:
+    <root>\\answers\\<episode fingerprint>\\<piece key>\\<question key>.json
+    holding {scene number: probability}. A search that adds a question finds
+    the others' answers here and asks only the new one."""
 
     def __init__(self, root):
         self.root = Path(root)
 
-    def path(self, fingerprint, key):
-        return self.root / "answers" / fingerprint / f"{key}.json"
+    def path(self, fingerprint, piece, question):
+        return self.root / "answers" / fingerprint / piece / f"{question}.json"
 
-    def load(self, fingerprint, key):
-        saved = cache.read_json(self.path(fingerprint, key))
-        if isinstance(saved, dict) and isinstance(saved.get("answers"), dict):
-            return saved
+    def load(self, fingerprint, piece, question):
+        saved = cache.read_json(self.path(fingerprint, piece, question))
+        if isinstance(saved, dict) and saved.get("version") == 2 and isinstance(saved.get("answers"), dict):
+            return {str(n): float(v) for n, v in saved["answers"].items() if isinstance(v, (int, float))}
         return None
 
-    def save(self, fingerprint, key, answers, tokens):
-        cache.atomic_write_json(self.path(fingerprint, key), {
-            "version": 1, "model": gemini_api.MODEL, "answers": answers, "tokens": int(tokens),
+    def save(self, fingerprint, piece, question, answers, tokens):
+        cache.atomic_write_json(self.path(fingerprint, piece, question), {
+            "version": 2, "model": gemini_api.MODEL, "answers": answers, "tokens": int(tokens),
             "savedAt": round(time.time(), 1),
         }, durable=True)
 
@@ -388,16 +467,8 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
     try:
         if not isinstance(request, dict):
             raise ValueError("The search request must be a JSON object.")
-        kind = "text" if request.get("kind") == "text" else "photo"
-        query = clean_query(request.get("query")) if kind == "text" else ""
-        if kind == "text" and not query:
-            raise ValueError("Type what to look for first.")
-        characters = list(request.get("characters") or []) if kind == "photo" else []
-        if kind == "photo" and not 1 <= len(characters) <= MAX_CHARACTERS:
-            raise ValueError(f"A Gemini photo search takes 1 to {MAX_CHARACTERS} characters.")
-        people = people_spec(characters) if kind == "photo" else []
-        roles = [person["role"] for person in people] if kind == "photo" else ["include"]
         clear = bool(request.get("clearShots"))
+        questions = prepare_questions(question_list(request), clear)
         replay_only = bool(request.get("replayOnly"))
         tier = "paid" if request.get("tier") == "paid" else "free"
         seconds = float(request.get("pieceSeconds") or DEFAULT_PIECE_SECONDS)
@@ -405,11 +476,9 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
         root = Path(request.get("stateRoot") or default_root())
         scans_root = Path(request.get("cacheRoot") or cache.default_root())
         store = AnswerStore(root)
-        spec = search_spec(kind, people, query, clear)
         video_settings = {"width": WIDTH, "height": HEIGHT, "band": BAND, "fps": PIECE_FPS, "crf": crf,
                           "detail": "low", "codec": "libx264"}
         key = gemini_api.read_api_key(environ)
-        per_scene = 1 if kind == "text" else len(people)
 
         episodes = []
         for item in list(request.get("episodes") or []):
@@ -423,12 +492,15 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
             except (OSError, ValueError) as error:
                 emit({"type": "episode-error", "searchId": search_id, "episodeId": episode.id, "message": str(error)})
                 continue
-            episode.pieces = plan_pieces(episode.windows, seconds, per_scene)
+            # Planned for the most questions a search can hold, so the pieces (and
+            # their saved answers) stay the same when questions are added.
+            episode.pieces = plan_pieces(episode.windows, seconds, MAX_QUESTIONS_PER_SEARCH)
             episodes.append(episode)
         total_pieces = sum(len(e.pieces) for e in episodes)
         emit({"type": "started", "searchId": search_id, "route": "gemini", "episodeCount": len(episodes),
               "pieceCount": total_pieces, "pieceSeconds": seconds, "defaultThreshold": DEFAULT_CUTOFF,
-              "replayOnly": replay_only, "waitingEpisodes": int(request.get("waitingEpisodes") or 0)})
+              "questions": len(questions), "replayOnly": replay_only,
+              "waitingEpisodes": int(request.get("waitingEpisodes") or 0)})
 
         tool = ffmpeg
         stills_lock = threading.Lock()
@@ -458,26 +530,35 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                 os.replace(temp, out)
             return str(out)
 
-        def report(episode, index, answers, cached):
-            """Clip lines for one answered piece, then the episode's progress."""
+        def report(episode, index, by_question, cached, final=True):
+            """Clip lines for one piece: one score per question, in the search's
+            order ("characters" holds them, the line shape of the local search;
+            null where a question has no answer yet). Then, once the piece is
+            final, the episode's progress."""
             piece = episode.pieces[index]
-            for scene, scores in scene_results(kind, piece, answers, roles):
-                if scores is None:
+            for scene, scores in scene_results(piece, questions, by_question):
+                answered = [score for score in scores if score is not None]
+                if final and len(answered) < len(scores):
                     with counts_lock:
                         counts["unanswered"] += 1
+                if not answered:
                     continue
-                score = best_included(scores, roles)
-                still = still_for(episode, scene) if max(scores) >= STILL_FLOOR else ""
+                best = max(answered)
+                still = still_for(episode, scene) if best >= STILL_FLOOR else ""
                 emit({"type": "clip", "searchId": search_id, "episodeId": episode.id, "clipId": scene["id"],
                       "sceneIndex": scene["index"], "start": scene["start"], "end": scene["end"],
                       "sourceStart": scene["sourceStart"], "sourceEnd": scene["sourceEnd"], "fps": scene.get("fps"),
-                      "score": round(score, 6), "characters": [{"score": round(s, 6)} for s in scores],
+                      "score": round(best, 6),
+                      "characters": [{"score": None if s is None else round(s, 6)} for s in scores],
                       "status": "scored", "still": still, "stills": [], "cached": cached,
                       "detail": {"route": "gemini", "piece": index + 1}})
-                with counts_lock:
-                    counts["scored"] += 1
-                    if score >= DEFAULT_CUTOFF:
-                        counts["matches"] += 1
+                if final:
+                    with counts_lock:
+                        counts["scored"] += 1
+                        if best >= DEFAULT_CUTOFF:
+                            counts["matches"] += 1
+            if not final:
+                return
             with counts_lock:
                 episode.done += len(piece)
                 counts["pieces"] += 1
@@ -487,32 +568,38 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                   "done": min(done, total), "total": total, "percent": round(100.0 * min(done, total) / total, 1),
                   "piecesDone": pieces_done, "pieces": total_pieces, "elapsedSeconds": elapsed()})
 
-        # 1. Saved answers: shown at once, nothing sent. Stills a cleared
-        # cache lost are made again, a few at a time.
-        todo, replays = [], []
+        # 1. Saved answers, per piece and question: shown at once, nothing
+        # sent. A piece missing only some questions shows what it has now and
+        # asks for the rest below. Stills a cleared cache lost are made again.
+        todo, replays, partial = [], [], []
         for episode in episodes:
             for index, piece in enumerate(episode.pieces):
-                saved_key = piece_key(episode.fingerprint, piece, spec, video_settings)
-                saved = store.load(episode.fingerprint, saved_key)
-                if saved is not None:
-                    replays.append((episode, index, saved["answers"]))
+                saved_key = piece_key(episode.fingerprint, piece, video_settings)
+                saved = {}
+                for question in unique_questions(questions):
+                    answers = store.load(episode.fingerprint, saved_key, question["key"])
+                    if answers is not None:
+                        saved[question["key"]] = answers
+                missing = [q for q in unique_questions(questions) if not is_complete(piece, saved.get(q["key"]))]
+                if not missing:
+                    replays.append((episode, index, saved, True))
+                elif replay_only:
+                    replays.append((episode, index, saved, False))
                 else:
-                    todo.append((episode, index, saved_key))
-        if replays:
-            def replay(item):
+                    todo.append((episode, index, saved_key, saved, missing))
+                    if saved:
+                        partial.append((episode, index, saved))
+        if replays or partial:
+            def replay(item, final):
                 if token.cancelled():
                     raise gemini_api.Cancelled()
-                report(item[0], item[1], item[2], True)
+                report(item[0], item[1], item[2], True, final)
 
+            jobs = [(item, True) for item in replays] + [(item, False) for item in partial]
             with ThreadPoolExecutor(max_workers=3) as pool:
-                for future in [pool.submit(replay, item) for item in replays]:
+                for future in [pool.submit(replay, item, final) for item, final in jobs]:
                     future.result()
-            counts["replayed"] = len(replays)
-        if replay_only:
-            for episode, index, _key in todo:
-                with counts_lock:
-                    counts["unanswered"] += len(episode.pieces[index])
-            todo = []
+            counts["replayed"] = sum(1 for item in replays if item[3])
 
         # 2. The rest: build, ask, save, show. Building runs a few pieces ahead
         # of the answers; the token window sets the pace.
@@ -565,7 +652,7 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                     raise
 
             def piece_job(task):
-                episode, index, saved_key = task
+                episode, index, saved_key, saved, missing = task
                 piece = episode.pieces[index]
                 if token.cancelled():
                     raise gemini_api.Cancelled()
@@ -587,21 +674,30 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                     if stop["error"] is not None:
                         raise Stopped()
                     length = piece[-1]["sourceEnd"] - piece[0]["sourceStart"]
-                    questions = build_questions(kind, piece, people, query)
-                    stills = sum(len(person["pictures"]) for person in people)
-                    planned = gemini_api.planned_tokens(length, stills, len(questions), PIECE_FPS)
-                    data = client.ask(build_parts(kind, video, people, clear), questions, planned)
-                    answers = normalise_answers(data.get("answers"))
-                    if not answers:
+                    # One request for every question this piece still needs: the
+                    # piece is uploaded and billed once, whatever their number.
+                    plan = ask_plan(missing)
+                    asked = build_questions(piece, plan)
+                    stills = sum(len(q["pictures"]) for q, _prefix, _label in plan if q["kind"] == "character")
+                    planned = gemini_api.planned_tokens(length, stills, len(asked), PIECE_FPS)
+                    data = client.ask(build_parts(video, plan, clear), asked, planned)
+                    fresh = split_answers(piece, plan, normalise_answers(data.get("answers")))
+                    if not any(fresh.values()):
                         raise gemini_api.DecisionError("answer", gemini_api.MESSAGES["answer"])
-                    store.save(episode.fingerprint, saved_key, answers, gemini_api.used_tokens(data, planned))
+                    share = gemini_api.used_tokens(data, planned) / len(plan)
+                    by_question = dict(saved)
+                    for asked_key, scenes in fresh.items():
+                        if not scenes:
+                            continue
+                        by_question[asked_key] = {**(saved.get(asked_key) or {}), **scenes}
+                        store.save(episode.fingerprint, saved_key, asked_key, by_question[asked_key], share)
                 finally:
                     shutil.rmtree(folder, ignore_errors=True)
-                report(episode, index, answers, False)
+                report(episode, index, by_question, False)
 
             with ThreadPoolExecutor(max_workers=senders) as pool:
                 futures = [(task, pool.submit(one_piece, task)) for task in todo]
-                for (episode, index, _key), future in futures:
+                for (episode, index, *_rest), future in futures:
                     try:
                         future.result()
                     except Stopped:
@@ -639,7 +735,8 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                 raise stop["error"]
 
         emit({"type": "done", "searchId": search_id, "route": "gemini", "scored": counts["scored"],
-              "matchesAtDefault": counts["matches"], "pieces": total_pieces, "replayedPieces": counts["replayed"],
+              "matchesAtDefault": counts["matches"], "questions": len(questions),
+              "pieces": total_pieces, "replayedPieces": counts["replayed"],
               "failedPieces": counts["failed"], "unanswered": counts["unanswered"],
               "requests": client.requests if client else 0, "tokens": client.tokens if client else 0,
               "elapsedSeconds": elapsed()})

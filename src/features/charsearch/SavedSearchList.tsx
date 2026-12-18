@@ -30,14 +30,16 @@ export function SavedSearchList({
       {searches.map((search) => {
         const shown = search.id === shownSearchId;
         const gemini = isGeminiSearch(search);
-        const words = gemini && search.kind === "text";
+        const queries = gemini ? search.queries?.length ?? 0 : 0;
+        const asked = search.characters.length + queries;
+        const words = gemini && search.characters.length === 0;
         const thumb = words ? undefined : search.characters[0]?.references[0];
         const pictures = search.characters[0]?.references.length ?? 0;
-        const what = `${gemini ? "Gemini, " : ""}${words
-          ? "words"
+        const what = gemini
+          ? `Gemini, ${asked} question${asked === 1 ? "" : "s"}`
           : search.characters.length > 1
             ? `${search.characters.length} characters`
-            : `${pictures} picture${pictures === 1 ? "" : "s"}`}`;
+            : `${pictures} picture${pictures === 1 ? "" : "s"}`;
         return (
           <div key={search.id} role="listitem" className={`charsearch-search${shown ? " is-active" : ""}`}>
             <button

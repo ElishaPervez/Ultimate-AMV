@@ -47,8 +47,6 @@ export type CharCharacter = {
 
 /** Where a search runs: on this PC (the default) or with Google's Gemini and the user's own key. */
 export type CharRoute = "local" | "gemini";
-/** A Gemini search looks for the character cards (photo) or for typed words (text). */
-export type CharGeminiKind = "photo" | "text";
 
 export type CharSavedSearch = {
   id: string;
@@ -60,10 +58,9 @@ export type CharSavedSearch = {
   error?: string | null;
   /** "gemini" for a Gemini (your key) search; absent for On this PC. */
   route?: string;
-  /** Gemini only. */
-  kind?: CharGeminiKind;
-  /** Gemini words search: what to look for. */
-  query?: string;
+  /** Gemini: the typed questions. The search's questions are its character
+   * cards, then these, in this order (see geminiQuestions). */
+  queries?: string[];
   /** Gemini: only people or things clearly on screen count. */
   clearShots?: boolean;
 };
@@ -96,6 +93,7 @@ export type CharSearchSnapshot = {
     geminiPieceSeconds?: number | null;
     geminiCrf?: number | null;
     geminiCutoff?: number | null;
+    geminiWordsCutoff?: number | null;
   } | null;
   /** The Gemini route: whether a key is saved (never the key) and the plan. */
   gemini?: { keySaved: boolean; tier: "free" | "paid" };

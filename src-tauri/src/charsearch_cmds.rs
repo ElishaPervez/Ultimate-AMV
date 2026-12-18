@@ -115,10 +115,13 @@ pub(crate) struct SearchCharacter {
 const MAX_CHARACTERS: usize = 10;
 const MAX_PICTURES_PER_CHARACTER: usize = 10;
 const GEMINI_ROUTE: &str = "gemini";
-/// A Gemini photo search asks one question per character per scene, so it
-/// takes fewer cards (backend gemini_video.MAX_CHARACTERS); only the first
-/// 3 pictures of each card are sent.
+/// A Gemini search is a list of questions: characters (reference pictures,
+/// labelled Person A to D, so at most 4; only the first 3 pictures of each are
+/// sent) and typed words, at most 6 together (backend gemini_video
+/// MAX_CHARACTERS and MAX_QUESTIONS_PER_SEARCH). Each question is asked once
+/// per scene in the same request per piece.
 const GEMINI_MAX_CHARACTERS: usize = 4;
+const GEMINI_MAX_QUESTIONS: usize = 6;
 const GEMINI_MAX_QUERY: usize = 200;
 const NO_GEMINI_KEY: &str = "No Gemini key saved yet. Add your key in Settings, App Settings, Character Search.";
 
@@ -143,12 +146,10 @@ struct SavedSearch {
     /// search saved before the Gemini route reads as On this PC).
     #[serde(skip_serializing_if = "String::is_empty")]
     route: String,
-    /// Gemini only: "photo" (the character cards) or "text" (typed words).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    kind: String,
-    /// Gemini words search: what to look for ("close-up of eyes").
-    #[serde(skip_serializing_if = "String::is_empty")]
-    query: String,
+    /// Gemini: the typed questions ("close-up of eyes"). The search's
+    /// questions are its character cards, then these, in this order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    queries: Vec<String>,
     /// Gemini: count only people or things clearly on screen.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     clear_shots: bool,
@@ -170,6 +171,16 @@ impl SavedSearch {
                 .map(|c| json!({ "id": c.id, "role": c.role, "images": c.references }))
                 .collect(),
         )
+    }
+
+    /// A Gemini search's questions for the job, in the page's order: each
+    /// character card, then each typed question.
+    fn gemini_questions_payload(&self) -> Value {
+        let characters = self.characters.iter().map(|c| {
+            json!({ "kind": "character", "id": c.id, "name": c.name.trim(), "images": c.references })
+        });
+        let typed = self.queries.iter().map(|text| json!({ "kind": "text", "text": text }));
+        Value::Array(characters.chain(typed).collect())
     }
 }
 
@@ -232,48 +243,69 @@ fn clean_query(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(GEMINI_MAX_QUERY).collect()
 }
 
-/// What a Gemini search may run with: the photo rules of an On this PC
-/// search with at most 4 cards, or some typed words.
-fn check_gemini_search(kind: &str, characters: &[SearchCharacter], query: &str) -> Result<(), String> {
-    if kind == "text" {
-        return if query.trim().is_empty() { Err("Type what to look for first.".to_string()) } else { Ok(()) };
+/// The typed questions of a Gemini search: one line each, blanks and
+/// repeats dropped.
+fn clean_queries(queries: Vec<String>) -> Vec<String> {
+    let mut cleaned: Vec<String> = Vec::new();
+    for query in queries {
+        let query = clean_query(&query);
+        if !query.is_empty() && !cleaned.contains(&query) {
+            cleaned.push(query);
+        }
     }
-    check_characters(characters)?;
+    cleaned
+}
+
+/// What a Gemini search may run with: 1 to 6 questions, at most 4 of them
+/// characters, every character with a picture.
+fn check_gemini_search(characters: &[SearchCharacter], queries: &[String]) -> Result<(), String> {
+    if characters.is_empty() && queries.is_empty() {
+        return Err("Add a character or type what to look for first.".to_string());
+    }
     if characters.len() > GEMINI_MAX_CHARACTERS {
         return Err(format!("A Gemini search takes up to {GEMINI_MAX_CHARACTERS} characters."));
+    }
+    if characters.len() + queries.len() > GEMINI_MAX_QUESTIONS {
+        return Err(format!("A Gemini search takes up to {GEMINI_MAX_QUESTIONS} questions in all."));
+    }
+    if let Some(empty) = characters.iter().find(|c| c.references.is_empty()) {
+        return Err(format!("{} has no picture yet. Add one, or remove that character.", empty.name.trim()));
+    }
+    if characters.iter().any(|c| c.references.len() > MAX_PICTURES_PER_CHARACTER) {
+        return Err(format!("Use at most {MAX_PICTURES_PER_CHARACTER} pictures for one character."));
     }
     Ok(())
 }
 
 /// The saved Gemini search a Search press runs: the shown Gemini search
-/// again when nothing that changes Google's answers changed (or its last run
-/// failed and the user fixed it), otherwise a new one at the top of the list.
+/// again when its questions are unchanged (or its last run failed and the
+/// user fixed it), otherwise a new one at the top of the list. A new search
+/// pays only for questions never asked before: answers are saved per question.
 fn gemini_search_for_run(
     library: &mut Library,
     search_id: Option<&str>,
-    kind: &str,
     characters: Vec<SearchCharacter>,
-    query: &str,
+    queries: Vec<String>,
     clear_shots: bool,
     name: &str,
 ) -> String {
     if let Some(existing) = search_id.and_then(|id| library.searches.iter_mut().find(|s| s.id == id && s.is_gemini())) {
-        let same_question = if kind == "text" { existing.query == query } else { same_pictures(&existing.characters, &characters) };
-        let same = existing.kind == kind && existing.clear_shots == clear_shots && same_question;
+        let same = same_pictures(&existing.characters, &characters)
+            && existing.queries == queries
+            && existing.clear_shots == clear_shots;
         if same || existing.error.is_some() {
             if !same && !name.trim().is_empty() {
                 existing.name = name.trim().to_string();
             }
-            existing.kind = kind.to_string();
             existing.characters = characters;
-            existing.query = query.to_string();
+            existing.queries = queries;
             existing.clear_shots = clear_shots;
             return existing.id.clone();
         }
     }
     let id = new_id("search");
     let name = match name.trim() {
-        "" if kind == "text" => query.to_string(),
+        "" if characters.is_empty() && !queries.is_empty() => queries.join(", "),
         "" => format!("Search {}", library.searches.len() + 1),
         given => given.to_string(),
     };
@@ -285,13 +317,29 @@ fn gemini_search_for_run(
             characters,
             created_at: now_millis(),
             route: GEMINI_ROUTE.to_string(),
-            kind: kind.to_string(),
-            query: query.to_string(),
+            queries,
             clear_shots,
             ..SavedSearch::default()
         },
     );
     id
+}
+
+/// The job request for a Gemini search (backend gemini_video): the episodes
+/// with their scenes, the questions, and the development values (always empty
+/// in a release build, see `dev_settings`).
+fn gemini_request(search: &SavedSearch, episodes: Vec<Value>, full: bool, waiting: usize, dev: &DevSettings, tier: &str) -> Value {
+    json!({
+        "searchId": search.id,
+        "episodes": episodes,
+        "questions": search.gemini_questions_payload(),
+        "clearShots": search.clear_shots,
+        "replayOnly": !full,
+        "tier": tier,
+        "pieceSeconds": dev.gemini_piece_seconds,
+        "crf": dev.gemini_crf,
+        "waitingEpisodes": waiting,
+    })
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -350,10 +398,12 @@ pub(crate) struct DevSettings {
     gpu_runtime: Option<String>,
     models_root: Option<String>,
     /// Gemini route: piece length in seconds (default 118), video quality
-    /// (x264 crf, default 34) and the page's starting cutoff (default 0.50).
+    /// (x264 crf, default 34) and the page's starting cutoffs for character
+    /// and typed questions (default 0.30 each).
     gemini_piece_seconds: Option<f64>,
     gemini_crf: Option<u32>,
     gemini_cutoff: Option<f64>,
+    gemini_words_cutoff: Option<f64>,
 }
 
 #[derive(Default)]
@@ -2138,20 +2188,7 @@ fn start_gemini_job(app: &AppHandle, search_id: &str, full: bool) {
         emit_state(app);
         return;
     }
-    let dev = dev_settings();
-    let request = json!({
-        "searchId": search.id,
-        "episodes": items,
-        "kind": if search.kind == "text" { "text" } else { "photo" },
-        "characters": search.characters_payload(),
-        "query": search.query,
-        "clearShots": search.clear_shots,
-        "replayOnly": !full,
-        "tier": gemini_key::tier(),
-        "pieceSeconds": dev.gemini_piece_seconds,
-        "crf": dev.gemini_crf,
-        "waitingEpisodes": waiting,
-    });
+    let request = gemini_request(&search, items, full, waiting, &dev_settings(), gemini_key::tier());
     let key = if full { gemini_key::read_key() } else { None };
     with_state(|state| state.search_running = Some(search.id.clone()));
     emit_state(app);
@@ -2879,21 +2916,25 @@ pub(crate) fn charsearch_dev_set(app: AppHandle, gpu_runtime: Option<String>, mo
 }
 
 /// Development builds only: the Gemini route's piece length, video quality
-/// and starting cutoff. Empty or out-of-range values mean the defaults.
+/// and starting cutoffs (character questions, typed questions). Empty or
+/// out-of-range values mean the defaults.
 #[tauri::command]
 pub(crate) fn charsearch_dev_set_gemini(
     app: AppHandle,
     piece_seconds: Option<f64>,
     crf: Option<u32>,
     cutoff: Option<f64>,
+    words_cutoff: Option<f64>,
 ) -> Result<Value, String> {
     if !cfg!(debug_assertions) {
         return Err("Development setting only.".to_string());
     }
+    let cutoff_in_range = |v: &f64| v.is_finite() && (0.0..=1.0).contains(v);
     let settings = DevSettings {
         gemini_piece_seconds: piece_seconds.filter(|v| v.is_finite() && (10.0..=600.0).contains(v)),
         gemini_crf: crf.filter(|v| (18..=51).contains(v)),
-        gemini_cutoff: cutoff.filter(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+        gemini_cutoff: cutoff.filter(cutoff_in_range),
+        gemini_words_cutoff: words_cutoff.filter(cutoff_in_range),
         ..saved_dev_settings()
     };
     write_json_atomic(&dev_file(), &settings)?;
@@ -2903,34 +2944,38 @@ pub(crate) fn charsearch_dev_set_gemini(
 }
 
 /// Run a Gemini search (the page's Search with "Gemini (your key)" chosen):
-/// a photo search with the character cards, or a words search. The shown
-/// Gemini search runs again when its question is unchanged (only what was
-/// not answered yet is sent); otherwise a new saved search is made.
+/// its questions are the character cards and the typed questions, in any
+/// mix. The shown Gemini search runs again when its questions are unchanged
+/// (only what was not answered yet is sent); otherwise a new saved search is
+/// made, which still pays only for questions never asked before.
 #[tauri::command]
 pub(crate) fn charsearch_start_gemini_search(
     app: AppHandle,
     search_id: Option<String>,
-    kind: String,
     characters: Vec<SearchCharacter>,
-    query: String,
+    queries: Vec<String>,
     clear_shots: bool,
     name: String,
 ) -> Result<Value, String> {
-    let kind = if kind == "text" { "text" } else { "photo" };
-    let characters = if kind == "photo" { clean_characters(characters) } else { Vec::new() };
-    let query = if kind == "text" { clean_query(&query) } else { String::new() };
-    check_gemini_search(kind, &characters, &query)?;
+    // Gemini answers per question; Include / Exclude does not apply.
+    let characters: Vec<SearchCharacter> = clean_characters(characters)
+        .into_iter()
+        .map(|c| SearchCharacter { role: "include".to_string(), ..c })
+        .collect();
+    let queries = clean_queries(queries);
+    check_gemini_search(&characters, &queries)?;
     if !gemini_key::key_saved() {
         return Err(NO_GEMINI_KEY.to_string());
     }
+    let counts = json!({ "characters": characters.len(), "typed": queries.len() });
     let id = with_state(|state| {
         ensure_loaded(state);
-        let id = gemini_search_for_run(&mut state.library, search_id.as_deref(), kind, characters, &query, clear_shots, &name);
+        let id = gemini_search_for_run(&mut state.library, search_id.as_deref(), characters, queries, clear_shots, &name);
         save_library(&state.library);
         state.gemini_armed = Some(id.clone());
         id
     });
-    log_info("charsearch.gemini.start", "Gemini search started", json!({ "searchId": &id, "kind": kind }));
+    log_info("charsearch.gemini.start", "Gemini search started", json!({ "searchId": &id, "questions": counts }));
     start_gemini_job(&app, &id, true);
     emit_state(&app);
     Ok(with_state(|state| snapshot(state)))
@@ -3008,7 +3053,7 @@ mod tests {
         assert!(!library.searches[0].is_gemini());
         // On this PC searches are saved exactly as before (no new keys).
         let saved = serde_json::to_value(&library.searches[0]).unwrap();
-        for key in ["route", "kind", "query", "clearShots"] {
+        for key in ["route", "queries", "clearShots"] {
             assert!(saved.get(key).is_none(), "{key} written for an On this PC search");
         }
     }
@@ -3025,42 +3070,86 @@ mod tests {
         assert!(is_gemini_search(&state, "g") && !is_gemini_search(&state, "l"));
     }
 
-    #[test]
-    fn a_gemini_search_is_checked_for_its_own_limits() {
-        assert!(check_gemini_search("text", &[], "close-up of eyes").is_ok());
-        assert_eq!(check_gemini_search("text", &[], "  ").unwrap_err(), "Type what to look for first.");
-        let four: Vec<_> = (0..4).map(|n| card(&format!("c{n}"), "include", &["a.png"])).collect();
-        assert!(check_gemini_search("photo", &four, "").is_ok());
-        let five: Vec<_> = (0..5).map(|n| card(&format!("c{n}"), "include", &["a.png"])).collect();
-        assert!(check_gemini_search("photo", &five, "").unwrap_err().contains("up to 4"));
-        assert!(check_gemini_search("photo", &[], "").is_err());
-        assert_eq!(clean_query("  close-up\n of   eyes "), "close-up of eyes");
-        assert_eq!(clean_query(&"x".repeat(500)).len(), GEMINI_MAX_QUERY);
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
-    fn a_gemini_search_runs_again_only_when_its_question_is_unchanged() {
+    fn a_gemini_search_is_checked_for_its_own_limits() {
+        assert!(check_gemini_search(&[], &words(&["close-up of eyes"])).is_ok());
+        assert_eq!(check_gemini_search(&[], &[]).unwrap_err(), "Add a character or type what to look for first.");
+        let four: Vec<_> = (0..4).map(|n| card(&format!("c{n}"), "include", &["a.png"])).collect();
+        assert!(check_gemini_search(&four, &words(&["rain", "eyes"])).is_ok());
+        assert!(check_gemini_search(&four, &words(&["rain", "eyes", "sky"])).unwrap_err().contains("up to 6"));
+        let five: Vec<_> = (0..5).map(|n| card(&format!("c{n}"), "include", &["a.png"])).collect();
+        assert!(check_gemini_search(&five, &[]).unwrap_err().contains("up to 4"));
+        assert!(check_gemini_search(&[card("a", "include", &[])], &[]).unwrap_err().contains("no picture"));
+        assert_eq!(clean_query("  close-up\n of   eyes "), "close-up of eyes");
+        assert_eq!(clean_query(&"x".repeat(500)).len(), GEMINI_MAX_QUERY);
+        assert_eq!(clean_queries(words(&[" rain ", "", "rain", "eyes"])), words(&["rain", "eyes"]));
+    }
+
+    #[test]
+    fn a_gemini_search_runs_again_only_when_its_questions_are_unchanged() {
         let mut library = Library::default();
         let cards = vec![card("a", "include", &["a.png"])];
-        let first = gemini_search_for_run(&mut library, None, "photo", cards.clone(), "", false, "Chinatsu");
+        let first = gemini_search_for_run(&mut library, None, cards.clone(), Vec::new(), false, "Chinatsu");
         assert_eq!(library.searches[0].route, GEMINI_ROUTE);
-        // Same pictures: the same saved search (its answers are reused).
-        assert_eq!(gemini_search_for_run(&mut library, Some(&first), "photo", cards.clone(), "", false, ""), first);
+        // Same questions: the same saved search (its answers are reused).
+        assert_eq!(gemini_search_for_run(&mut library, Some(&first), cards.clone(), Vec::new(), false, ""), first);
         // "Clear shots only" changes Google's answers: a new search.
-        let clear = gemini_search_for_run(&mut library, Some(&first), "photo", cards.clone(), "", true, "");
+        let clear = gemini_search_for_run(&mut library, Some(&first), cards.clone(), Vec::new(), true, "");
         assert_ne!(clear, first);
-        let words = gemini_search_for_run(&mut library, Some(&clear), "text", Vec::new(), "close-up of eyes", false, "");
-        assert_ne!(words, clear);
-        assert_eq!(library.searches[0].name, "close-up of eyes");
-        assert_eq!(gemini_search_for_run(&mut library, Some(&words), "text", Vec::new(), "close-up of eyes", false, ""), words);
-        assert_eq!(library.searches.len(), 3);
+        // A typed question added: a new entry (the character's answers are still reused by the job).
+        let mixed = gemini_search_for_run(&mut library, Some(&clear), cards.clone(), words(&["close-up of eyes"]), true, "");
+        assert_ne!(mixed, clear);
+        let typed = gemini_search_for_run(&mut library, Some(&mixed), Vec::new(), words(&["close-up of eyes", "rain"]), false, "");
+        assert_eq!(library.searches[0].name, "close-up of eyes, rain");
+        assert_eq!(gemini_search_for_run(&mut library, Some(&typed), Vec::new(), words(&["close-up of eyes", "rain"]), false, ""), typed);
+        assert_eq!(library.searches.len(), 4);
+        // The earlier searches keep their own questions.
+        let kept = library.searches.iter().find(|s| s.id == first).unwrap();
+        assert!(kept.queries.is_empty() && kept.characters.len() == 1);
+    }
+
+    #[test]
+    fn the_gemini_request_carries_every_question_in_order() {
+        let mut library = Library::default();
+        let mut chinatsu = card("a", "include", &["c1.png", "c2.png"]);
+        chinatsu.name = " Chinatsu ".to_string();
+        let id = gemini_search_for_run(&mut library, None, vec![chinatsu], words(&["close-up of eyes"]), true, "");
+        let search = library.searches.iter().find(|s| s.id == id).unwrap().clone();
+        let episode = json!({ "episodeId": "e1", "episode": "C:\\ep.mkv", "scenes": [{ "index": 0, "start": 0.0, "end": 2.0 }], "fps": 23.976 });
+        let dev = DevSettings { gemini_piece_seconds: Some(298.0), gemini_crf: Some(30), ..DevSettings::default() };
+        let request = gemini_request(&search, vec![episode.clone()], true, 2, &dev, "free");
+        // The keys backend gemini_video.run_gemini_search reads.
+        assert_eq!(request["searchId"], json!(id));
+        assert_eq!(request["episodes"], json!([episode]));
+        assert_eq!(
+            request["questions"],
+            json!([
+                { "kind": "character", "id": "a", "name": "Chinatsu", "images": ["c1.png", "c2.png"] },
+                { "kind": "text", "text": "close-up of eyes" }
+            ])
+        );
+        assert_eq!(request["clearShots"], json!(true));
+        assert_eq!(request["replayOnly"], json!(false));
+        assert_eq!(request["tier"], json!("free"));
+        assert_eq!(request["pieceSeconds"], json!(298.0));
+        assert_eq!(request["crf"], json!(30));
+        assert_eq!(request["waitingEpisodes"], json!(2));
+        // Opening a saved search only replays; without dev values the job uses its defaults.
+        let opened = gemini_request(&search, Vec::new(), false, 0, &DevSettings::default(), "paid");
+        assert_eq!(opened["replayOnly"], json!(true));
+        assert!(opened["pieceSeconds"].is_null() && opened["crf"].is_null());
+        assert_eq!(opened["tier"], json!("paid"));
     }
 
     #[test]
     fn an_on_this_pc_search_never_reuses_a_gemini_search() {
         let mut library = Library::default();
         let cards = vec![card("a", "include", &["a.png"])];
-        let gemini = gemini_search_for_run(&mut library, None, "photo", cards.clone(), "", false, "");
+        let gemini = gemini_search_for_run(&mut library, None, cards.clone(), Vec::new(), false, "");
         let local = search_for_run(&mut library, Some(&gemini), cards, "");
         assert_ne!(local, gemini);
         assert!(!library.searches.iter().find(|s| s.id == local).unwrap().is_gemini());

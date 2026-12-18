@@ -1,13 +1,17 @@
-import type { CharGeminiKind, CharRoute } from "../../types/charsearch";
+import { TextSearch, X } from "lucide-react";
+import type { CharRoute } from "../../types/charsearch";
+import type { GeminiJoin, GeminiQuestion } from "./charSearchResults";
 import { openSettingsAt } from "../settings/settingsRequest";
 
-/** A Gemini photo search takes fewer cards and pictures than On this PC
- * (backend gemini_video.MAX_CHARACTERS / MAX_PICTURES). */
+/** A Gemini search is a list of questions: character cards (Person A to D,
+ * so at most 4) and typed words, at most 6 together; only the first 3
+ * pictures of a card are sent (backend gemini_video). */
 export const GEMINI_MAX_CHARACTERS = 4;
+export const GEMINI_MAX_QUESTIONS = 6;
 export const GEMINI_PICTURES_SENT = 3;
 export const GEMINI_MAX_WORDS = 200;
 
-const CLEAR_HELP = "Asks Gemini to skip tiny, far-away and partly hidden shots. New, not tested much yet.";
+const CLEAR_HELP = "Asks Gemini to skip tiny, far-away and partly hidden shots. Finds fewer scenes. Not tested much yet.";
 const PRIVACY =
   "Small, low-quality pieces of each episode go to Google with your key. On a free key, Google may use them to improve its products, and people may review them.";
 
@@ -36,46 +40,50 @@ export function RouteSwitch({ route, onRoute }: { route: CharRoute; onRoute: (ro
   );
 }
 
-/** Photo (the character cards) / Words (typed). */
-export function KindSwitch({ kind, onKind }: { kind: CharGeminiKind; onKind: (kind: CharGeminiKind) => void }) {
-  return (
-    <div className="charsearch-role charsearch-kind" role="radiogroup" aria-label="Look for">
-      {([["photo", "Photo"], ["text", "Words"]] as const).map(([value, label]) => (
-        <button
-          key={value}
-          type="button"
-          role="radio"
-          aria-checked={kind === value}
-          className={kind === value ? "is-active" : ""}
-          onClick={() => onKind(value)}
-        >
-          {label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/** The words of a Gemini words search. Enter runs the search. */
-export function WordsBox({
+/** One typed question of a Gemini search, as a row among the character
+ * cards. Enter runs the search. */
+export function WordsCard({
   value,
+  number,
+  autoFocus = false,
   onChange,
+  onRemove,
   onSubmit,
 }: {
   value: string;
+  number: number;
+  /** A row just added: the cursor goes straight into it. */
+  autoFocus?: boolean;
   onChange: (value: string) => void;
+  onRemove: () => void;
   onSubmit: () => void;
 }) {
   return (
-    <div className="charsearch-words">
+    <div className="charsearch-card charsearch-words-card" role="listitem">
+      <header className="charsearch-card-head">
+        <span className="charsearch-words-label">
+          <TextSearch size={14} aria-hidden="true" />
+          Words
+        </span>
+        <button
+          type="button"
+          className="charsearch-card-remove"
+          aria-label={`Remove typed question ${number}`}
+          title="Remove"
+          onClick={onRemove}
+        >
+          <X size={14} />
+        </button>
+      </header>
       <textarea
         className="charsearch-words-input"
         value={value}
-        rows={3}
+        rows={2}
         maxLength={GEMINI_MAX_WORDS}
         spellCheck
+        autoFocus={autoFocus}
         placeholder="close-up of eyes"
-        aria-label="What to look for"
+        aria-label={`Typed question ${number}`}
         onChange={(event) => onChange(event.currentTarget.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !event.shiftKey) {
@@ -84,10 +92,18 @@ export function WordsBox({
           }
         }}
       />
-      <p className="charsearch-refs-note">
-        Say what should be on screen, in a few words. For example: rain at night, two people holding hands, a phone screen.
-      </p>
     </div>
+  );
+}
+
+/** "Add words": a typed question next to the character cards. */
+export function AddWordsButton({ onAdd }: { onAdd: () => void }) {
+  return (
+    <button type="button" className="charsearch-card-add" onClick={onAdd}>
+      <TextSearch size={16} aria-hidden="true" />
+      <span>Add words</span>
+      <small>what should be on screen, like rain at night</small>
+    </button>
   );
 }
 
@@ -135,5 +151,75 @@ export function GeminiFoot({
       </div>
       <p className="charsearch-gemini-privacy">{PRIVACY}</p>
     </>
+  );
+}
+
+/**
+ * The shown Gemini search's questions as filters, each with its live match
+ * count. None picked: every scene that matched any question. Two or more
+ * picked: scenes matching all of them (two characters together) or any.
+ */
+export function GeminiFilters({
+  questions,
+  counts,
+  anyCount,
+  picked,
+  join,
+  onPick,
+  onClear,
+  onJoin,
+}: {
+  questions: GeminiQuestion[];
+  counts: number[];
+  anyCount: number;
+  picked: number[];
+  join: GeminiJoin;
+  onPick: (index: number) => void;
+  onClear: () => void;
+  onJoin: (join: GeminiJoin) => void;
+}) {
+  return (
+    <div className="charsearch-filters" role="group" aria-label="Show scenes that match">
+      <button
+        type="button"
+        className={`clip-cols-tick charsearch-filter${picked.length === 0 ? " is-active" : ""}`}
+        aria-pressed={picked.length === 0}
+        onClick={onClear}
+      >
+        All matches ({anyCount})
+      </button>
+      {questions.map((question, index) => {
+        const on = picked.includes(index);
+        return (
+          <button
+            key={`${index}-${question.label}`}
+            type="button"
+            className={`clip-cols-tick charsearch-filter${on ? " is-active" : ""}`}
+            aria-pressed={on}
+            title={question.kind === "text" ? `Typed: ${question.label}` : `Character: ${question.label}`}
+            onClick={() => onPick(index)}
+          >
+            {question.kind === "text" && <TextSearch size={13} aria-hidden="true" />}
+            <span className="charsearch-filter-label">{question.label}</span> ({counts[index] ?? 0})
+          </button>
+        );
+      })}
+      {picked.length >= 2 && (
+        <div className="charsearch-role charsearch-join" role="radiogroup" aria-label="Scenes that match">
+          {([["all", "All of these"], ["any", "Any of these"]] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={join === value}
+              className={join === value ? "is-active" : ""}
+              onClick={() => onJoin(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
