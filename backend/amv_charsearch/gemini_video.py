@@ -428,7 +428,7 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
         total_pieces = sum(len(e.pieces) for e in episodes)
         emit({"type": "started", "searchId": search_id, "route": "gemini", "episodeCount": len(episodes),
               "pieceCount": total_pieces, "pieceSeconds": seconds, "defaultThreshold": DEFAULT_CUTOFF,
-              "replayOnly": replay_only})
+              "replayOnly": replay_only, "waitingEpisodes": int(request.get("waitingEpisodes") or 0)})
 
         tool = ffmpeg
         stills_lock = threading.Lock()
