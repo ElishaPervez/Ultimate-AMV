@@ -7,12 +7,14 @@ function. ffmpeg is faked too, except in the one test that builds a real
 piece (skipped when the tools folder has no ffmpeg with the subtitles filter).
 """
 
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -730,3 +732,120 @@ def test_a_real_piece_is_854_by_560_at_one_frame_per_second(tmp_path, monkeypatc
                                       capture_output=True, text=True, timeout=60).stdout)["streams"][0]
     assert (probe["width"], probe["height"]) == (854, 560)
     assert int(probe["nb_read_frames"]) == 12
+
+
+# -- the job program, started the way the desktop shell starts it ----------------
+# Its input is a pipe that stays open. On Windows, loading a compiled library
+# while the cancel reader sat in a read on that pipe froze every search before
+# its first piece (2026-12-19).
+
+def start_with_open_input(arguments, env=None):
+    return subprocess.Popen([sys.executable, "-I", *map(str, arguments)], cwd=str(BACKEND.parent), env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def finish(child, seconds, what):
+    try:
+        child.wait(seconds)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+        raise AssertionError(f"{what} froze with its input pipe left open (no end after {seconds} s).") from None
+    output = child.stdout.read().decode("utf-8")
+    child.stdin.close()
+    return output, child.stderr.read().decode("utf-8", "replace")
+
+
+def test_the_job_program_searches_with_its_input_left_open(tmp_path):
+    ffmpeg = _ffmpeg_with_subtitles()
+    source = tmp_path / "source.mkv"
+    subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc=size=320x240:rate=24:duration=8", "-c:v", "mpeg4", str(source)], check=True, timeout=120)
+    asked = []
+
+    class Google(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            asked.append(self.headers["x-goog-api-key"])
+            answer = answer_body(body["questions"], lambda _qid: 0.9).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Google)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # The real entry point; only Google's address is swapped, for this machine.
+    launcher = tmp_path / "launcher.py"
+    launcher.write_text(
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {str(BACKEND)!r})\n"
+        "from amv_charsearch import gemini_api\n"
+        f"gemini_api.URL = 'http://127.0.0.1:{server.server_port}/'\n"
+        "sys.argv = sys.argv[1:]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n", encoding="utf-8")
+    request = request_for(tmp_path, source, kind="text")
+    request["episodes"][0].update(scenes=scene_list(2), fps=24.0)
+    request_file = tmp_path / "gemini-request.json"
+    request_file.write_text(json.dumps(request), encoding="utf-8")
+    env = dict(os.environ, NO_PROXY="127.0.0.1", **{gemini_api.KEY_ENV: KEY})
+    try:
+        child = start_with_open_input([launcher, BACKEND / "charsearch_cli.py", "gemini", "--request", request_file], env)
+        output, errors = finish(child, 60, "The Gemini search")
+    finally:
+        server.shutdown()
+        server.server_close()
+    lines = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert lines and lines[-1]["type"] == "done", (lines, errors[-2000:])
+    assert asked == [KEY] and len(of_type(lines, "clip")) == 2
+    assert KEY not in output + errors
+
+
+WATCHER = f"""import sys, time
+sys.path.insert(0, {str(BACKEND)!r})
+import charsearch_cli
+
+class Token:
+    stopped = False
+    def cancel(self):
+        self.stopped = True
+
+token = Token()
+charsearch_cli.watch_stdin_for_cancel(token, grace_seconds=60, poll=True)
+time.sleep(0.5)
+"""
+
+
+def test_a_library_can_load_while_the_input_is_watched():
+    child = start_with_open_input(["-c", WATCHER + "import numpy\nprint('loaded', token.stopped)"])
+    output, errors = finish(child, 60, "Loading numpy")
+    assert output.split() == ["loaded", "False"], errors[-2000:]
+
+
+@pytest.mark.parametrize("parts, close", [((b"can", b"cel\n"), False), ((b"cancel\n",), True)],
+                         ids=["in two halves", "then the pipe closes"])
+def test_cancel_is_heard(parts, close):
+    child = start_with_open_input(["-c", WATCHER + (
+        "end = time.monotonic() + 10\n"
+        "while not token.stopped and time.monotonic() < end:\n    time.sleep(0.05)\n"
+        "print('stopped', token.stopped)")])
+    for part in parts:
+        child.stdin.write(part)
+        child.stdin.flush()
+        if not close:
+            time.sleep(0.4)
+    if close:
+        child.stdin.close()
+    output, errors = finish(child, 60, "The cancel watcher")
+    assert output.split() == ["stopped", "True"], errors[-2000:]
+
+
+def test_a_closed_input_does_not_cancel():
+    child = start_with_open_input(["-c", WATCHER + "time.sleep(1)\nprint('stopped', token.stopped)"])
+    child.stdin.close()
+    child.wait(60)
+    assert child.stdout.read().split() == [b"stopped", b"False"]

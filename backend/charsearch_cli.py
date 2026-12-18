@@ -69,15 +69,54 @@ def emit(payload):
         print(json.dumps(payload), flush=True)
 
 
-def watch_stdin_for_cancel(token, grace_seconds=3.0, commands=None):
+def polled_stdin_lines(interval=0.1):
+    """The lines written to stdin, without ever sitting in a read on an empty
+    pipe. On Windows a compiled library can freeze for good while it loads if
+    another thread is blocked reading the open stdin pipe (numpy did: every
+    Gemini search hung before its first piece, 2026-12-19). Here the pipe is
+    looked at first and read only once something is in it. Ends when the pipe
+    closes; a stdin that is not a pipe is read the plain way."""
+    if os.name != "nt":
+        yield from iter(sys.stdin.buffer.readline, b"")
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    peek.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                     ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    peek.restype = wintypes.BOOL
+    broken_pipe = 109
+    try:
+        handle = msvcrt.get_osfhandle(0)
+    except OSError:
+        return
+    waiting, pending = wintypes.DWORD(0), b""
+    while True:
+        if not peek(handle, None, 0, None, ctypes.byref(waiting), None):
+            if ctypes.get_last_error() != broken_pipe:
+                yield from iter(sys.stdin.buffer.readline, b"")
+            return
+        if not waiting.value:
+            time.sleep(interval)
+            continue
+        pending += os.read(0, waiting.value)
+        *lines, pending = pending.split(b"\n")
+        yield from lines
+
+
+def watch_stdin_for_cancel(token, grace_seconds=3.0, commands=None, poll=False):
     """'cancel' on stdin stops the job; a hung job is force-exited after the
     grace period (its ffmpeg children die with it through the job object).
     End of stdin does NOT cancel, so callers that never write are fine.
     Load any compiled library the job needs (scipy) BEFORE calling this: on
     Windows a library load can freeze for good while this thread is blocked
-    reading an open pipe (see gallery.load_native_parts).
+    reading an open pipe (see gallery.load_native_parts). poll=True has no
+    such limit: it never blocks on the pipe (polled_stdin_lines).
     commands: a queue that receives every other line that is a JSON object
     (the scan job's "set-search"); other lines are ignored."""
+    polled = polled_stdin_lines() if poll else None
 
     def watch():
         # Read the raw byte stream: clip_cli (imported for its ffmpeg kill
@@ -86,8 +125,8 @@ def watch_stdin_for_cancel(token, grace_seconds=3.0, commands=None):
         # (measured: the job ran on to the end, 179 s).
         stream = getattr(sys.stdin, "buffer", sys.stdin)
         while True:
-            raw = stream.readline()
-            if not raw:
+            raw = next(polled, None) if poll else stream.readline()
+            if raw is None or (not raw and not poll):
                 return
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8", "replace")
@@ -159,8 +198,18 @@ def run_gemini_command(args):
         import clip_cli  # noqa: F401 - its ffmpeg kill job; imported before stdin is watched
     except Exception:  # noqa: BLE001 - best effort, as in the search command
         pass
+    try:
+        # The compiled libraries this job uses: numpy (frames.py) and the
+        # HTTPS ones. Loaded before stdin is watched; poll=True covers any
+        # that a worker thread still loads later.
+        import ssl  # noqa: F401
+        import urllib.request  # noqa: F401
+
+        from amv_charsearch import frames  # noqa: F401
+    except Exception:  # noqa: BLE001 - the job reports a missing part itself
+        pass
     token = gemini_video.JobToken()
-    watch_stdin_for_cancel(token)
+    watch_stdin_for_cancel(token, poll=True)
     code = gemini_video.run_gemini_search(request, emit, token, environ=environ)
     token.cancel()
     sys.stdout.flush()
