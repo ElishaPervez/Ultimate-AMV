@@ -4,12 +4,13 @@ import { formatBytes } from "../../lib/format";
 import type { CharEpisode, CharRoute } from "../../types/charsearch";
 import { deviceLabel, elapsedSeconds, episodeUsable, formatDuration, formatElapsed, stepLabel } from "./charSearchResults";
 
-function statusText(episode: CharEpisode, now: number, paused: boolean, route: CharRoute): string {
+function statusText(episode: CharEpisode, now: number, paused: boolean, route: CharRoute, searchNote: string): string {
   const percent = episode.percent == null ? "" : ` ${Math.floor(episode.percent)}%`;
   // Gemini needs the episode's scenes and nothing else, scanned or not.
   if (route === "gemini" && !BUSY.has(episode.status) && episode.status !== "error") {
     if (episodeUsable(episode, route)) {
-      return episode.scenesFound != null ? `${episode.scenesFound} scenes, ready for Gemini` : "Ready for Gemini";
+      const text = episode.scenesFound != null ? `${episode.scenesFound} scenes, ${searchNote}` : searchNote;
+      return text.charAt(0).toUpperCase() + text.slice(1);
     }
     if (!episode.interrupted) return paused ? "Waiting for its scenes (paused)" : "Waiting for its scenes";
   }
@@ -99,6 +100,7 @@ export function EpisodeList({
   route = "local",
   tickable,
   excluded,
+  searchNote = () => "ready for Gemini",
   onAdd,
   onRemove,
   onRetry,
@@ -117,6 +119,8 @@ export function EpisodeList({
   /** Each row has a tick box. */
   tickable: boolean;
   excluded: Set<string>;
+  /** Gemini route: where an episode with its scenes stands ("not searched yet"). */
+  searchNote?: (episodeId: string) => string;
   onAdd: () => void;
   onRemove: (episodeId: string) => void;
   onRetry: (episodeId: string) => void;
@@ -188,7 +192,7 @@ export function EpisodeList({
                 {busy && <Loader2 size={12} className="audio-spin" aria-hidden="true" />}
                 {usable && <Check size={12} aria-hidden="true" />}
                 {failed && <AlertTriangle size={12} aria-hidden="true" />}
-                {statusText(episode, now, paused, route)}
+                {statusText(episode, now, paused, route, searchNote(episode.id))}
               </span>
               {busy && (
                 <span className="audio-progress-track charsearch-episode-progress" aria-hidden="true">

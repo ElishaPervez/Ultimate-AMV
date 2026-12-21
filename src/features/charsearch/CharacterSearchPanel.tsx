@@ -35,6 +35,7 @@ import {
   geminiScenesLine,
   geminiSearchLine,
   geminiTags,
+  geminiUnsearched,
   geminiVisible,
   stepLabel,
   pictureProblems,
@@ -824,14 +825,32 @@ export function CharacterSearchPanel({
       && samePictures(cards, shownSearch.characters)
       && sameList(typed, shownSearch.queries ?? []),
   );
-  // These very questions are being asked right now.
-  const geminiBusy = geminiRoute && geminiDraftMatches && shownIsLive;
-  if (geminiRoute && canSearch && liveSearch && !geminiBusy) {
+  // Ticked episodes the shown Gemini search has no answers for and is not
+  // asking about: added after Search was pressed. They wait for the next press.
+  const answered = React.useMemo(() => new Set([...results.values()].map((result) => result.episodeId)), [results]);
+  const unsearched = geminiRoute && shownIsGemini
+    ? geminiUnsearched(episodes, { excluded, asked: shownIsLive ? geminiRun!.episodes : null, answered, run })
+    : [];
+  const unsearchedIds = new Set(unsearched.map((episode) => episode.id));
+  /** Where an episode with its scenes stands in the open Gemini search. */
+  function searchNote(episodeId: string): string {
+    if (shownIsGemini && excluded.has(episodeId)) return "not in this search";
+    return unsearchedIds.has(episodeId) ? "not searched yet" : "ready for Gemini";
+  }
+  // These very questions are being asked right now, for every ticked episode.
+  const askingNow = geminiRoute && geminiDraftMatches && shownIsLive;
+  const geminiBusy = askingNow && unsearched.length === 0;
+  if (geminiRoute && canSearch && liveSearch && !askingNow) {
     cardsNote = `One Gemini search runs at a time: this one cancels "${liveSearch.name}". Its answers so far stay saved.`;
   }
 
   async function runSearch() {
     if (!canSearch || geminiBusy) return;
+    if (askingNow && shownSearch) {
+      // The search at work goes on, and takes these in right after.
+      for (const episode of unsearched) await actions.setIncluded(shownSearch.id, episode.id, true);
+      return;
+    }
     const state = geminiRoute
       ? await actions.startGeminiSearch({
         characters: cards,
@@ -839,7 +858,7 @@ export function CharacterSearchPanel({
         clearShots,
         name: geminiSearchName(cards, typed),
         searchId: geminiDraftMatches ? draftSearchId : null,
-        excludedEpisodes: [...excluded],
+        tickedEpisodes: ticked.map((episode) => episode.id),
       })
       : await actions.startSearch(cards, searchNameFor(cards), draftMatchesShown || fixingFailed ? draftSearchId : null);
     if (state?.activeSearchId) {
@@ -958,6 +977,10 @@ export function CharacterSearchPanel({
   /** What the status of a Gemini search reads from the episode list. */
   function geminiViewOf(search: CharSavedSearch): GeminiView {
     const left = new Set(search.excludedEpisodes);
+    // While it is at work: what the Search press covers, and nothing else.
+    if (geminiRun?.searchId === search.id) {
+      for (const episode of episodes) if (!geminiRun.episodes.includes(episode.id)) left.add(episode.id);
+    }
     return {
       episodeName: (episodeId) => {
         const path = episodePaths.get(episodeId);
@@ -1009,6 +1032,12 @@ export function CharacterSearchPanel({
     ? `${episodeTag(busyEpisode.path)} is still scanning; its matches appear as it goes.`
     : null;
   const geminiNotes = shownSearch && shownIsGemini && run ? geminiRunNotes(run, geminiViewOf(shownSearch)) : [];
+  // Those the last run did take on have their own message (cancelled, failed, still need answers).
+  const newcomers = unsearched.filter((episode) => !run?.episodes[episode.id]);
+  if (newcomers.length > 0) {
+    const one = newcomers.length === 1;
+    geminiNotes.push(`${one ? `${episodeTag(newcomers[0].path)} is` : `${newcomers.length} episodes are`} not searched yet. Press Search to send ${one ? "it" : "them"} too.`);
+  }
   // The running Gemini search has its status in the results bar. While
   // something else is there, it is told over the side list, with its Cancel.
   const awayLine = liveSearch && (!shownIsLive || galleryEpisode)
@@ -1193,6 +1222,7 @@ export function CharacterSearchPanel({
                 route={route}
                 tickable={ticksShown}
                 excluded={excluded}
+                searchNote={searchNote}
                 onAdd={() => void pickEpisodes()}
                 onRemove={(id) => void actions.removeEpisode(id)}
                 onRetry={(id) => void actions.retryEpisode(id)}
@@ -1396,7 +1426,7 @@ export function CharacterSearchPanel({
             ? geminiBusy
             : Boolean(run?.running && draftMatchesShown))}
           searchLabel={geminiRoute
-            ? `Search${tickedCount > 0 ? ` ${tickedCount} episode${tickedCount === 1 ? "" : "s"}` : ""}${geminiDraftMatches ? " again" : ""}`
+            ? `Search${tickedCount > 0 ? ` ${tickedCount} episode${tickedCount === 1 ? "" : "s"}` : ""}${geminiDraftMatches && unsearched.length === 0 ? " again" : ""}`
             : draftMatchesShown ? "Search again" : "Search"}
           title={geminiRoute ? "Questions" : "Characters"}
           route={<RouteSwitch route={route} onRoute={pickRoute} />}

@@ -195,15 +195,15 @@ export function useCharSearchState(route: CharRoute) {
     startSearch: (characters: CharCharacter[], name: string, searchId: string | null) =>
       start("charsearch_start_search", { characters, name, searchId }),
     /** The Gemini (your key) route: every question in one search, the
-     * character cards first, then the typed words. Only episodes not in
-     * `excludedEpisodes` are ever sent. */
+     * character cards first, then the typed words. Only the episodes in
+     * `tickedEpisodes` are sent. */
     startGeminiSearch: (search: {
       characters: CharCharacter[];
       queries: string[];
       clearShots: boolean;
       name: string;
       searchId: string | null;
-      excludedEpisodes: string[];
+      tickedEpisodes: string[];
     }) => start("charsearch_start_gemini_search", search),
     /** Names and Include / Exclude only; the results update without a new job. */
     updateCharacters: (searchId: string, characters: CharCharacter[]) =>

@@ -89,8 +89,9 @@ export type CharSearchSnapshot = {
    * search showing its saved answers). */
   searchRunning: string | null;
   /** The Gemini search still at work, shown or not: asking Google (running),
-   * or waiting for the scenes of ticked episodes. */
-  geminiRun?: { searchId: string; running: boolean } | null;
+   * or waiting for the scenes of its episodes. `episodes`: the ones the
+   * user's Search press covers; no other episode is ever sent by it. */
+  geminiRun?: { searchId: string; running: boolean; episodes: string[] } | null;
   scanningEpisodeId: string | null;
   /** The device jobs are asked to use; each job still reports what really ran. */
   jobDevice: "cpu" | "gpu";

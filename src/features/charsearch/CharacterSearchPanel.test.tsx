@@ -873,7 +873,8 @@ describe("CharacterSearchPanel, Gemini route", () => {
 
   /** The shell while the Gemini search g1 runs, shown. */
   const running = (overrides: Partial<CharSearchSnapshot> = {}) => snapshot({
-    searches: [MIXED], activeSearchId: "g1", geminiRun: { searchId: "g1", running: true }, gemini: GEMINI, ...overrides,
+    searches: [MIXED], activeSearchId: "g1", gemini: GEMINI,
+    geminiRun: { searchId: "g1", running: true, episodes: ["ep-a", "ep-b", "ep-c"] }, ...overrides,
   });
   const resultsTitle = () => document.querySelector(".charsearch-results-title") as HTMLElement;
 
@@ -972,7 +973,7 @@ describe("CharacterSearchPanel, Gemini route", () => {
       clearShots: false,
       name: "Kaguya 2, close-up of eyes",
       searchId: null,
-      excludedEpisodes: [],
+      tickedEpisodes: ["ep-a", "ep-b", "ep-c"],
     });
 
     sendLines([
@@ -1030,7 +1031,7 @@ describe("CharacterSearchPanel, Gemini route", () => {
     const waiting = { ...snapshot().episodes[2], scenesFound: null };
     const finding = { ...waiting, id: "ep-b", path: "C:\\anime\\Show - 10.mkv", status: "detecting" as const, percent: 45 };
     const waitingState = (extra: Partial<CharSearchSnapshot>) =>
-      act(() => dispatchTauriEvent("charsearch-state", running({ geminiRun: { searchId: "g1", running: false }, ...extra })));
+      act(() => dispatchTauriEvent("charsearch-state", running({ geminiRun: { searchId: "g1", running: false, episodes: ["ep-b", "ep-c"] }, ...extra })));
     waitingState({ episodes: [finding, waiting] });
     expect(resultsTitle()).toHaveTextContent("Finding scenes in E10, 45%. The search goes on once they are found.");
     waitingState({ episodes: [waiting], paused: true });
@@ -1111,7 +1112,57 @@ describe("CharacterSearchPanel, Gemini route", () => {
     expect(start).not.toHaveBeenCalled();
     fireEvent.click(box("Show - 09.mkv"));
     fireEvent.click(screen.getByRole("button", { name: "Search 1 episode" }));
-    await waitFor(() => expect(start).toHaveBeenCalledWith(expect.objectContaining({ excludedEpisodes: ["ep-b", "ep-c"] })));
+    await waitFor(() => expect(start).toHaveBeenCalledWith(expect.objectContaining({ tickedEpisodes: ["ep-a"] })));
+  });
+
+  it("offers an episode added after the search finished, and sends it only on Search", async () => {
+    const { start } = await startMixedSearch();
+    sendLines([
+      { type: "started", searchId: "g1", episodes: [{ episodeId: "ep-a", scenes: 377, pieces: 4 }] },
+      answer("1", 10, [0.9, 0.1]),
+      { type: "done", searchId: "g1", elapsedSeconds: 20, requests: 1, replayedPieces: 0, unanswered: 0 },
+    ]);
+    const [first, second] = snapshot().episodes;
+    const added = { ...second, status: "waiting" as const, percent: null, scenesFound: 407 };
+    act(() => dispatchTauriEvent("charsearch-state", running({ geminiRun: null, scanningEpisodeId: null, episodes: [first] })));
+    expect(screen.getByRole("button", { name: "Search 1 episode again" })).toBeEnabled();
+    act(() => dispatchTauriEvent("charsearch-state", running({ geminiRun: null, scanningEpisodeId: null, episodes: [first, added] })));
+    expect(screen.getByText("E10 is not searched yet. Press Search to send it too.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /^Episodes/ }));
+    expect(screen.getByText("407 scenes, not searched yet")).toBeInTheDocument();
+    expect(screen.getByText("Ready for Gemini")).toBeInTheDocument(); // the searched one
+
+    expect(start).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Search 2 episodes" }));
+    await waitFor(() => expect(start).toHaveBeenLastCalledWith(
+      expect.objectContaining({ searchId: "g1", tickedEpisodes: ["ep-a", "ep-b"] }),
+    ));
+  });
+
+  it("shows an episode added during the search as not in it, and a tick or Search takes it in", async () => {
+    const { start } = await startMixedSearch();
+    const [first, second] = snapshot().episodes;
+    const added = { ...second, status: "waiting" as const, percent: null, scenesFound: 407 };
+    const during = (excludedEpisodes: string[], asked: string[]) => running({
+      scanningEpisodeId: null, episodes: [first, added], searches: [{ ...MIXED, excludedEpisodes }],
+      geminiRun: { searchId: "g1", running: true, episodes: asked },
+    });
+    const tick = vi.fn((_args: unknown) => during([], ["ep-a", "ep-b"]));
+    mockInvoke("charsearch_set_episode_included", tick);
+    act(() => dispatchTauriEvent("charsearch-state", during(["ep-b"], ["ep-a"])));
+    fireEvent.click(screen.getByRole("tab", { name: /^Episodes/ }));
+    expect(screen.getByText("407 scenes, not in this search")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Include Show - 10.mkv in this search" })).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Search 1 episode again" })).toBeDisabled();
+
+    // Ticked while On this PC was chosen: the run does not cover it, and Search offers it.
+    act(() => dispatchTauriEvent("charsearch-state", during([], ["ep-a"])));
+    expect(screen.getByText("407 scenes, not searched yet")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Search 2 episodes" }));
+    await waitFor(() => expect(tick).toHaveBeenCalledWith({ searchId: "g1", episodeId: "ep-b", included: true }));
+    expect(await screen.findByText("407 scenes, ready for Gemini")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Search 2 episodes again" })).toBeDisabled();
+    expect(start).toHaveBeenCalledTimes(1);
   });
 
   it("does not count an episode that cannot be searched, and New search keeps the ticks", async () => {

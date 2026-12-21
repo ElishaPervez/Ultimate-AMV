@@ -191,11 +191,14 @@ pub(crate) fn charsearch_gemini_save_key(key: String) -> Result<Value, String> {
     Ok(summary())
 }
 
+/// Removes the saved key. A Gemini search at work stops: it was handed the key
+/// when it started.
 #[tauri::command]
-pub(crate) fn charsearch_gemini_remove_key() -> Result<Value, String> {
+pub(crate) fn charsearch_gemini_remove_key(app: tauri::AppHandle) -> Result<Value, String> {
     delete_key()?;
     set_saved(false);
     log_info("charsearch.gemini.key", "Gemini key removed", Value::Null);
+    crate::charsearch_cmds::stop_gemini_search_without_key(&app);
     Ok(summary())
 }
 

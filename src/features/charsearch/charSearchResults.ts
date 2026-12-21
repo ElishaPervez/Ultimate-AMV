@@ -596,7 +596,7 @@ export type GeminiView = {
   waiting: CharEpisode[];
   /** Ticked episodes whose scenes could not be found, with the reason. */
   failed: CharEpisode[];
-  /** The search is still at work: more episodes join it by themselves. */
+  /** The search is still at work: the episodes it waits for join it by themselves. */
   live: boolean;
   now: number;
 };
@@ -609,6 +609,20 @@ export function geminiEpisodes(episodes: CharEpisode[], excluded: Set<string>): 
     waiting: missing.filter((episode) => episode.status !== "error"),
     failed: missing.filter((episode) => episode.status === "error"),
   };
+}
+
+/** The ticked episodes a Gemini search could use but has no answer for and is
+ * not about to ask: added or ticked after the user pressed Search. They wait
+ * for the next press. `asked`: what the press at work covers (null when the
+ * search is not at work). Empty while the search is still showing what it has. */
+export function geminiUnsearched(
+  episodes: CharEpisode[],
+  options: { excluded: Set<string>; asked: string[] | null; answered: Set<string>; run: SearchRun | null },
+): CharEpisode[] {
+  const { excluded, asked, answered, run } = options;
+  if (!run || (run.running && !asked)) return [];
+  return episodes.filter((episode) => episodeUsable(episode, "gemini")
+    && !excluded.has(episode.id) && !answered.has(episode.id) && !asked?.includes(episode.id));
 }
 
 /** Which part of the search to report: the first piece still on its way, in
@@ -647,6 +661,8 @@ function pieceText(run: SearchRun, piece: GeminiPiece, view: GeminiView): string
 /** The status of a Gemini search that only waits for scenes right now. */
 export function geminiScenesLine(view: GeminiView, paused: boolean): string {
   const { waiting } = view;
+  // Its last scenes were found a moment ago and the job is starting.
+  if (waiting.length === 0) return "Starting the search";
   const busy = waiting.find((episode) => episode.status === "detecting");
   if (busy) {
     const percent = busy.percent == null ? "" : `, ${Math.floor(busy.percent)}%`;
