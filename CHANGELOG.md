@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.18.0] : 2026-12-19
 
 ### Added
-- Added Character Search. Pick a character from a batch of episodes and it finds every scene they appear in. It runs on your own PC, nothing is uploaded.
+- Added Character Search. Pick a character from a batch of episodes and it finds every scene they appear in. It runs on your own PC, and nothing is uploaded unless you choose the Gemini option below.
+- Character Search can also search with Google's Gemini, if you switch it on and add your own Gemini API key in Settings. It takes characters and typed words, such as "close-up of eyes", up to 6 in one search. It sends video from the episodes you tick to Google, along with your character pictures and words. You see which part it is at, and you can cancel at any time and keep the answers so far.
 - Character Search shows a gallery of the faces it found so you can pick the right character, scene cards with previews, and filters to narrow the results.
 - Scenes you find in Character Search export through the same export as Scene Splitter.
 - Added a "Repair graphics card engine" button in Settings > AI Engine. The engine check at startup offers the same repair. It downloads about 333 MB, and you don't need to restart.
