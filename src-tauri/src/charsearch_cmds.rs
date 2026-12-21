@@ -127,6 +127,8 @@ pub(crate) struct SearchCharacter {
 const MAX_CHARACTERS: usize = 10;
 const MAX_PICTURES_PER_CHARACTER: usize = 10;
 const GEMINI_ROUTE: &str = "gemini";
+/// The Gemini searches' own copy of their fields, next to library.json.
+const GEMINI_SEARCHES_FILE: &str = "gemini-searches.json";
 /// A Gemini search is a list of questions: characters (reference pictures,
 /// labelled Person A to D, so at most 4; only the first 3 pictures of each are
 /// sent) and typed words, at most 6 together (backend gemini_video
@@ -662,7 +664,58 @@ fn save_library_in(dir: &Path, library: &Library) -> Result<(), String> {
     if read_library(&file).is_ok() {
         let _ = fs::rename(&file, with_suffix(&file, ".bak"));
     }
-    fs::rename(&tmp, &file).map_err(|e| e.to_string())
+    fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+    keep_gemini_searches(dir, library);
+    Ok(())
+}
+
+/// What makes a saved search a Gemini search. Builds from before the Gemini
+/// route share the data folder, do not know these fields and leave them out
+/// when they save the list, so they are kept in a file of their own too.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct GeminiSearchFields {
+    queries: Vec<String>,
+    clear_shots: bool,
+}
+
+type GeminiSearches = std::collections::BTreeMap<String, GeminiSearchFields>;
+
+fn read_gemini_searches(dir: &Path) -> GeminiSearches {
+    fs::read(dir.join(GEMINI_SEARCHES_FILE)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// Writes the Gemini fields of every saved Gemini search, when they changed.
+fn keep_gemini_searches(dir: &Path, library: &Library) {
+    let now: GeminiSearches = library
+        .searches
+        .iter()
+        .filter(|s| s.is_gemini())
+        .map(|s| (s.id.clone(), GeminiSearchFields { queries: s.queries.clone(), clear_shots: s.clear_shots }))
+        .collect();
+    if now == read_gemini_searches(dir) {
+        return;
+    }
+    if let Err(error) = write_json_atomic(&dir.join(GEMINI_SEARCHES_FILE), &now) {
+        log_warn("charsearch.library.gemini.save.error", "Could not keep the Gemini searches' own copy", json!({ "error": error }));
+    }
+}
+
+/// Gives saved Gemini searches back what another build's save left out. A
+/// search deleted there stays deleted. That build could only fail to run
+/// one, so its reason goes. Returns how many were restored.
+fn restore_gemini_searches(dir: &Path, library: &mut Library) -> usize {
+    let mut kept = read_gemini_searches(dir);
+    let mut restored = 0;
+    for search in library.searches.iter_mut().filter(|s| !s.is_gemini()) {
+        let Some(fields) = kept.remove(&search.id) else { continue };
+        search.route = GEMINI_ROUTE.to_string();
+        search.queries = fields.queries;
+        search.clear_shots = fields.clear_shots;
+        search.error = None;
+        restored += 1;
+    }
+    restored
 }
 
 fn save_library(library: &Library) {
@@ -739,6 +792,17 @@ fn ensure_loaded(state: &mut State) {
     state.library_notice = notice;
     state.paused = state.library.paused;
     remove_leftover_tmp_files(&library_dir());
+    let restored = restore_gemini_searches(&library_dir(), &mut state.library);
+    if restored > 0 {
+        log_info(
+            "charsearch.library.gemini.restored",
+            "Gemini searches another version of the app had saved without their questions were restored",
+            json!({ "searches": restored }),
+        );
+        save_library(&state.library);
+    } else {
+        keep_gemini_searches(&library_dir(), &state.library);
+    }
     if upgrade_episode_paths(&mut state.library, full_path) {
         log_info("charsearch.library.paths", "Episode paths rewritten to their full names", json!({}));
         save_library(&state.library);
@@ -4206,6 +4270,52 @@ mod tests {
             assert_ne!(damaged_bytes, original);
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn gemini_searches_survive_a_save_by_a_build_that_does_not_know_them() {
+        let dir = scratch("library-older-build");
+        let file = dir.join("library.json");
+        let gemini = |id: &str, words: &str| SavedSearch {
+            id: id.into(),
+            name: words.into(),
+            route: GEMINI_ROUTE.into(),
+            queries: vec![words.into()],
+            clear_shots: true,
+            excluded_episodes: vec!["ep-2".into()],
+            ..SavedSearch::default()
+        };
+        let mut library = library_with(&["ep-1", "ep-2"]);
+        library.searches.extend([gemini("g1", "close-up of eyes"), gemini("g2", "a sunset")]);
+        save_library_in(&dir, &library).unwrap();
+
+        // The other build drops the fields it does not know, fails to run one
+        // of the searches and deletes the other.
+        let mut value: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let searches = value["searches"].as_array_mut().unwrap();
+        searches.retain(|s| s["id"] != "g2");
+        for search in searches.iter_mut() {
+            let search = search.as_object_mut().unwrap();
+            for field in ["route", "queries", "clearShots"] {
+                search.remove(field);
+            }
+        }
+        searches[1]["error"] = json!("Add a picture of the character first.");
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let (mut library, _) = load_library_in(&dir);
+        assert_eq!(restore_gemini_searches(&dir, &mut library), 1);
+        assert_eq!(library.searches.len(), 2, "the deleted search stays deleted");
+        assert!(!library.searches[0].is_gemini(), "an On this PC search stays one");
+        let back = &library.searches[1];
+        assert!(back.is_gemini() && back.clear_shots && back.error.is_none());
+        assert_eq!(back.queries, ["close-up of eyes"]);
+        assert_eq!(back.excluded_episodes, ["ep-2"]);
+        // Nothing left to restore, and the deleted one leaves the copy too.
+        assert_eq!(restore_gemini_searches(&dir, &mut library), 0);
+        save_library_in(&dir, &library).unwrap();
+        assert_eq!(read_gemini_searches(&dir).keys().collect::<Vec<_>>(), ["g1"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
