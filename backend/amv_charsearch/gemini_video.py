@@ -57,6 +57,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -871,6 +872,55 @@ def default_root():
     return Path(STATE_DIR) / "character_search_gemini"
 
 
+def process_running(pid):
+    """Whether a process with this number runs. When Windows does not say, yes."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
+    # Never os.kill here: on Windows it ends the process, whatever the signal.
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() != 87                # ERROR_INVALID_PARAMETER: no such process
+    try:
+        return kernel32.WaitForSingleObject(handle, 0) != 0  # 0: it has ended
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def remove_stale_work(work_root):
+    """Removes the work folders ("<process number>-<time>") of jobs that ended
+    without tidying up, because the app was closed in the middle of a search.
+    A folder whose job still runs, and anything else in there, is left alone.
+    Saved answers and kept videos live elsewhere."""
+    try:
+        folders = [entry for entry in Path(work_root).iterdir() if re.fullmatch(r"\d{1,9}-\d+", entry.name)]
+    except OSError:
+        return 0
+    removed = 0
+    for folder in folders:
+        try:
+            if folder.is_dir() and not process_running(int(folder.name.split("-")[0])):
+                shutil.rmtree(folder)
+                removed += 1
+        except OSError:
+            continue  # in use after all, or gone: the next search looks again
+    return removed
+
+
 class _Episode:
     def __init__(self, item):
         self.id = item.get("episodeId")
@@ -921,6 +971,7 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
         seconds = float(request.get("pieceSeconds") or DEFAULT_PIECE_SECONDS)
         crf = int(request.get("crf") or DEFAULT_CRF)
         root = Path(request.get("stateRoot") or default_root())
+        remove_stale_work(root / "work")
         scans_root = Path(request.get("cacheRoot") or cache.default_root())
         store = AnswerStore(root)
         video_settings = video_settings_for(crf)

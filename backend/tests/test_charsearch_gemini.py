@@ -910,6 +910,35 @@ def test_cancel_stops_an_answer_in_flight_and_saves_nothing(tmp_path, episode, r
 
 # -- key check and the command line ----------------------------------------------
 
+def test_only_leftovers_of_ended_jobs_are_removed(tmp_path, episode, reference, fake_tools):
+    """The app was closed in the middle of a search: the next one tidies up."""
+    request = request_for(tmp_path, episode, reference)
+    code, lines = run(request, FakePost())
+    assert code == 0 and of_type(lines, "done")
+    root = tmp_path / "gemini-state"
+    saved = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert saved
+    running = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait(timeout=60)   # its handle is still open here, so its number is not given to another program
+    try:
+        keep = [root / "work" / name for name in (f"{running.pid}-1700000000", f"{os.getpid()}-1", "notes", f"{ended.pid}")]
+        stale = root / "work" / f"{ended.pid}-1700000000"
+        for folder in [*keep, stale]:
+            (folder / "abc-000").mkdir(parents=True)
+            (folder / "abc-000" / "piece.mp4").write_bytes(b"half")
+        # Opening the saved search is enough, and nothing is sent.
+        post = FakePost()
+        code, _ = run({**request, "replayOnly": True}, post)
+        assert code == 0 and not post.calls
+        assert not stale.exists()
+        assert all((folder / "abc-000" / "piece.mp4").is_file() for folder in keep)
+        assert {path: path.read_bytes() for path in saved} == saved
+    finally:
+        running.communicate(b"\n", timeout=60)
+    assert running.returncode == 0, "looking at it never ends it"
+
+
 def test_key_check_reports_plain_results():
     ok = gemini_api.check_key(KEY, post=lambda body, key, timeout: (200, {}, answer_body(body["questions"], lambda q: 0.9)))
     assert ok[0] is True and ok[1] == "ok"
