@@ -36,11 +36,16 @@ Per episode:
 Request: {"searchId", "episodes": [{"episodeId", "episode", "scenes", "fps"}],
           "questions": [{"kind": "character", "id", "name", "images"} | {"kind": "text", "text"}],
           "clearShots": bool, "replayOnly": bool,
+          "leftOut": [{"episodeId", "message"}] (episodes the shell could not hand over),
           "tier": "free" | "paid", "pieceSeconds", "crf", "cacheRoot", "stateRoot"}
           (older requests with "kind", "characters" and "query" are read too)
-Lines: started, progress, wait, clip, piece-error, episode-error, done |
+Lines: started, stage (where each piece is; the page's live status, and kept in
+the app log), progress, wait, clip, piece-error, episode-error, done |
 cancelled | error | search-error (a problem every piece would hit: no key, bad
 key, region, daily limit, no connection).
+Stdin, while it runs (JobToken.put): {"type": "drop-episode", "episodeId"}, no
+further piece of that episode is sent; {"type": "resend"}, print the lines the
+page needs once more.
 """
 
 import hashlib
@@ -161,6 +166,16 @@ class JobToken:
         self._event = threading.Event()
         self.processes = set()
         self.slots = threading.Semaphore(TOOLS_AT_ONCE)
+        self.dropped = set()            # episodes unticked or removed while the search runs
+        self.resend = lambda: None      # set by the job (PageLines.resend)
+
+    def put(self, command):
+        """A JSON command from the shell's stdin (see the module docstring).
+        Takes effect at once, also before the job has read its request."""
+        if command.get("type") == "drop-episode":
+            self.dropped.add(command.get("episodeId"))
+        elif command.get("type") == "resend":
+            self.resend()
 
     def cancel(self):
         self._event.set()
@@ -177,6 +192,38 @@ class JobToken:
 
 class Stopped(Exception):
     """Another piece hit a problem that stops the whole search."""
+
+
+class PageLines:
+    """Prints the job's lines and remembers what the page builds its results
+    from, so a page that was loaded again can get it once more (JobToken.resend).
+    Only the newest progress of each episode and stage of each piece is kept,
+    so a resend never moves the page's numbers back."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.lock = threading.Lock()
+        self.kept = {}
+
+    def __call__(self, line):
+        kind = line.get("type")
+        key = {
+            "started": (kind,),
+            "clip": (kind, line.get("episodeId"), line.get("clipId")),
+            "progress": (kind, line.get("episodeId")),
+            "stage": (kind, line.get("episodeId"), line.get("piece")),
+            "piece-error": (kind, line.get("episodeId"), line.get("piece")),
+            "episode-error": (kind, line.get("episodeId")),
+        }.get(kind)
+        with self.lock:
+            if key:
+                self.kept[key] = line
+            self.emit(line)
+
+    def resend(self):
+        with self.lock:
+            for line in self.kept.values():
+                self.emit({**line, "resent": True})
 
 
 # -- pieces ----------------------------------------------------------------------
@@ -209,7 +256,9 @@ def scene_number(window):
 
 
 def ass_time(seconds):
-    centi = max(0, round(float(seconds) * 100))
+    """Rounded down: rounded up, a caption started just after its scene's first
+    frame, which then still carried the previous clip's number."""
+    centi = max(0, int(float(seconds) * 100 + 1e-6))
     return f"{centi // 360000}:{centi // 6000 % 60:02d}:{centi // 100 % 60:02d}.{centi % 100:02d}"
 
 
@@ -788,7 +837,10 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
     """Returns the exit code: 0 done, 1 error, 2 cancelled."""
     started = clock()
     token = token or JobToken()
+    emit = PageLines(emit)
+    token.resend = emit.resend
     search_id = request.get("searchId") if isinstance(request, dict) else None
+    key = gemini_api.read_api_key(environ)
     counts = {"scored": 0, "matches": 0, "pieces": 0, "replayed": 0, "failed": 0, "unanswered": 0, "reused": 0}
     counts_lock = threading.Lock()
     stop = {"error": None}
@@ -796,6 +848,15 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
 
     def elapsed():
         return round(clock() - started, 2)
+
+    def stage(name, episode=None, index=None, **details):
+        """Where the search is: "ready" (how much is left to ask), then per
+        piece "building", "built" or "kept" (made by an earlier search),
+        "pacing", "sending", "waiting" (for Google's answer), "retry",
+        "reading" and "finished", "failed" or "dropped". Never holds the key."""
+        where = {} if episode is None else {"episodeId": episode.id, "piece": index + 1}
+        details = {k: gemini_api.scrub(v, key) if isinstance(v, str) else v for k, v in details.items()}
+        emit({"type": "stage", "searchId": search_id, "stage": name, "at": elapsed(), **where, **details})
 
     try:
         if not isinstance(request, dict):
@@ -810,9 +871,9 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
         scans_root = Path(request.get("cacheRoot") or cache.default_root())
         store = AnswerStore(root)
         video_settings = video_settings_for(crf)
-        key = gemini_api.read_api_key(environ)
 
         episodes = []
+        problems = [(item.get("episodeId"), str(item.get("message"))) for item in request.get("leftOut") or []]
         for item in list(request.get("episodes") or []):
             episode = _Episode(item)
             try:
@@ -822,7 +883,7 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                     raise ValueError("The episode has no scenes.")
                 episode.fingerprint = cache.content_fingerprint(episode.path)
             except (OSError, ValueError) as error:
-                emit({"type": "episode-error", "searchId": search_id, "episodeId": episode.id, "message": str(error)})
+                problems.append((episode.id, str(error)))
                 continue
             # Planned for the most questions a search can hold, so the pieces (and
             # their saved answers) stay the same when questions are added.
@@ -832,7 +893,10 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
         emit({"type": "started", "searchId": search_id, "route": "gemini", "episodeCount": len(episodes),
               "pieceCount": total_pieces, "pieceSeconds": seconds, "defaultThreshold": DEFAULT_CUTOFF,
               "questions": len(questions), "replayOnly": replay_only,
-              "waitingEpisodes": int(request.get("waitingEpisodes") or 0)})
+              "episodes": [{"episodeId": e.id, "scenes": e.total, "pieces": len(e.pieces)} for e in episodes]})
+        # After "started": the page starts a run's problems from nothing there.
+        for episode_id, message in problems:
+            emit({"type": "episode-error", "searchId": search_id, "episodeId": episode_id, "message": message})
 
         tool = ffmpeg
         stills_lock = threading.Lock()
@@ -977,20 +1041,30 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                                    crf)
             pieces_kept = PieceStore(scans_root)
             senders = 6 if tier == "paid" else 4
+            stage("ready", toAsk=len(todo), saved=len(replays), pieces=total_pieces, tier=tier)
 
-            def piece_video(episode, piece, folder, kept_key):
+            def piece_video(episode, index, folder, kept_key):
                 """The piece's video: kept from an earlier search, or built now
                 (with the pictures its scenes do not have yet) and kept."""
+                piece = episode.pieces[index]
                 video = pieces_kept.load(episode.fingerprint, kept_key)
                 if video is not None:
                     with counts_lock:
                         counts["reused"] += 1
+                    stage("kept", episode, index, bytes=len(video))
                     return video
                 with builders:
                     if halted():
                         raise Stopped()
+                    if episode.id in token.dropped:
+                        raise gemini_api.Withdrawn()
+                    stage("building", episode, index)
+                    build_started = clock()
                     wanted = [scene for scene in piece if not cache.is_complete_jpeg(still_path(episode, scene))]
+                    on_gpu = builder.on_gpu
                     video, pictures = builder.build(episode.path, piece, folder, wanted)
+                    stage("built", episode, index, seconds=round(clock() - build_started, 2), bytes=len(video),
+                          device="gpu" if builder.on_gpu > on_gpu else "cpu")
                 pieces_kept.save(episode.fingerprint, kept_key, video)
                 for scene in wanted:
                     if scene["index"] in pictures:
@@ -1011,20 +1085,26 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
             def piece_job(task):
                 episode, index, saved_key, saved, missing = task
                 piece = episode.pieces[index]
+
+                def withdrawn():
+                    return episode.id in token.dropped
+
                 if token.cancelled():
                     raise gemini_api.Cancelled()
                 if stop["error"] is not None:
                     raise Stopped()
+                if withdrawn():
+                    raise gemini_api.Withdrawn()
                 folder = work / f"{episode.fingerprint[:12]}-{index:03d}"
                 folder.mkdir(parents=True, exist_ok=True)
                 kept_key = pieces_kept.key(piece, crf)
                 pieces_kept.in_use.add(kept_key)    # never removed for space while it is read or sent
                 try:
                     try:
-                        video = piece_video(episode, piece, folder, kept_key)
+                        video = piece_video(episode, index, folder, kept_key)
                     except ValueError as problem:
-                        emit({"type": "log", "message": f"Piece {index + 1} of {episode.path}: {str(problem)[-600:]}"})
-                        raise gemini_api.DecisionError("refused", "This part of the episode could not be read.") from None
+                        raise gemini_api.DecisionError("refused", "This part of the episode could not be read.",
+                                                       detail=f"{str(problem)[-450:]} ({episode.path})") from None
                     if stop["error"] is not None:
                         raise Stopped()
                     length = piece[-1]["sourceEnd"] - piece[0]["sourceStart"]
@@ -1034,7 +1114,11 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                     asked = build_questions(piece, plan)
                     stills = sum(len(q["pictures"]) for q, _prefix, _label in plan if q["kind"] == "character")
                     planned = gemini_api.planned_tokens(length, stills, len(asked), PIECE_FPS)
-                    data = client.ask(build_parts(video, plan, clear), asked, planned)
+                    ask_started = clock()
+                    data = client.ask(build_parts(video, plan, clear), asked, planned, withdrawn=withdrawn,
+                                      on_stage=lambda name, **details: stage(name, episode, index, **details))
+                    stage("reading", episode, index, seconds=round(clock() - ask_started, 2),
+                          tokens=gemini_api.used_tokens(data, planned))
                     fresh = split_answers(piece, plan, normalise_answers(data.get("answers")))
                     if not any(fresh.values()):
                         raise gemini_api.DecisionError("answer", gemini_api.MESSAGES["answer"])
@@ -1049,6 +1133,18 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                     pieces_kept.in_use.discard(kept_key)
                     shutil.rmtree(folder, ignore_errors=True)
                 report(episode, index, by_question, False)
+                stage("finished", episode, index)
+
+            def piece_failed(episode, index, kind, message, reason):
+                """One piece's failure: the reason for the app log, a plain
+                message for the page. The search goes on without it."""
+                piece = episode.pieces[index]
+                with counts_lock:
+                    counts["failed"] += 1
+                    counts["unanswered"] += len(piece)
+                stage("failed", episode, index, kind=kind, reason=str(reason) or message)
+                emit({"type": "piece-error", "searchId": search_id, "episodeId": episode.id, "piece": index + 1,
+                      "from": piece[0]["sourceStart"], "to": piece[-1]["sourceEnd"], "kind": kind, "message": message})
 
             with ThreadPoolExecutor(max_workers=senders) as pool:
                 futures = [(task, pool.submit(one_piece, task)) for task in todo]
@@ -1056,6 +1152,9 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                     try:
                         future.result()
                     except Stopped:
+                        continue
+                    except gemini_api.Withdrawn:
+                        stage("dropped", episode, index)
                         continue
                     except gemini_api.Cancelled:
                         with counts_lock:
@@ -1065,25 +1164,14 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                     except gemini_api.DecisionError as error:
                         if error.fatal or stop["error"] is not None:
                             continue  # the search is stopping (reported once, below)
-                        piece = episode.pieces[index]
-                        with counts_lock:
-                            counts["failed"] += 1
-                            counts["unanswered"] += len(piece)
-                        if error.detail:
-                            emit({"type": "log", "message": f"Piece {index + 1} failed: {error.detail}"})
-                        emit({"type": "piece-error", "searchId": search_id, "episodeId": episode.id, "piece": index + 1,
-                              "from": piece[0]["sourceStart"], "to": piece[-1]["sourceEnd"], "kind": error.kind,
-                              "message": error.args[0] if error.args else gemini_api.MESSAGES["refused"]})
+                        piece_failed(episode, index, error.kind,
+                                     error.args[0] if error.args else gemini_api.MESSAGES["refused"], error.detail)
                     except Exception as error:  # noqa: BLE001 - one broken piece never ends the batch
                         if stop["error"] is not None:
                             continue
-                        piece = episode.pieces[index]
-                        with counts_lock:
-                            counts["failed"] += 1
-                            counts["unanswered"] += len(piece)
-                        emit({"type": "piece-error", "searchId": search_id, "episodeId": episode.id, "piece": index + 1,
-                              "from": piece[0]["sourceStart"], "to": piece[-1]["sourceEnd"], "kind": "refused",
-                              "message": f"This part could not be checked: {gemini_api.scrub(error, key)}"})
+                        piece_failed(episode, index, "refused",
+                                     f"This part could not be checked: {gemini_api.scrub(error, key)}",
+                                     f"{type(error).__name__}: {error}")
             if token.cancelled() or stop["error"] == "cancelled":
                 raise gemini_api.Cancelled()
             if isinstance(stop["error"], gemini_api.DecisionError):
@@ -1103,14 +1191,13 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
         emit({"type": "cancelled", "searchId": search_id, "scoredSoFar": counts["scored"], "elapsedSeconds": elapsed()})
         return 2
     except gemini_api.DecisionError as error:
+        stage("stopped", kind=error.kind, reason=error.detail or str(error))
         emit({"type": "search-error", "searchId": search_id, "code": error.kind,
               "message": error.args[0] if error.args else gemini_api.MESSAGES.get(error.kind, "The search failed."),
               "scoredSoFar": counts["scored"]})
-        if error.detail:
-            emit({"type": "log", "message": f"Gemini search stopped: {error.detail}"})
         return 1
     except Exception as error:  # noqa: BLE001 - reported to the page as one error line
-        emit({"type": "error", "searchId": search_id, "message": f"{error}" or type(error).__name__})
+        emit({"type": "error", "searchId": search_id, "message": gemini_api.scrub(error, key) or type(error).__name__})
         return 1
     finally:
         if work is not None:

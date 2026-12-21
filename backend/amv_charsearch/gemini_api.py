@@ -17,6 +17,7 @@ again by itself; a daily quota stops the search.
 """
 
 import base64
+import io
 import json
 import os
 import threading
@@ -54,14 +55,18 @@ class Cancelled(Exception):
     """The user pressed Cancel."""
 
 
+class Withdrawn(Exception):
+    """The piece's episode was unticked or removed: it must not be sent."""
+
+
 class DecisionError(RuntimeError):
     """A request that failed. kind says what the page should tell the user:
-    "no-key", "bad-key", "region", "billing", "model", "daily-quota",
+    "no-key", "bad-key", "region", "billing", "credit", "model", "daily-quota",
     "rate-limit", "offline", "server", "refused" (the piece itself was
     refused, e.g. too big) or "answer" (an answer we could not read).
     fatal: every other request would fail the same way, so the search stops."""
 
-    FATAL = {"no-key", "bad-key", "region", "billing", "model", "daily-quota", "offline"}
+    FATAL = {"no-key", "bad-key", "region", "billing", "credit", "model", "daily-quota", "offline"}
 
     def __init__(self, kind, message, status=None, detail=""):
         super().__init__(message)
@@ -80,8 +85,10 @@ MESSAGES = {
     "bad-key": "Google did not accept the Gemini key. Check it in Settings, or make a new one in Google AI Studio.",
     "region": ("Google does not offer the free Gemini tier where you are. Turn on billing for the key's project "
                "in Google AI Studio (a paid key), then search again."),
-    "billing": ("Google needs billing or credit on the key's project before it answers. Check billing in "
-                "Google AI Studio, then search again."),
+    "billing": ("Google needs billing on the key's project before it answers. Turn it on in Google AI Studio, "
+                "then search again."),
+    "credit": ("Your Gemini account is out of credit. Add credit in Google AI Studio, then press Search again. "
+               "Finished parts are saved and will not be paid for again."),
     "model": ("Google's Gemini Decision 2 model is not available to this key right now. Try again later, or "
               "use the On this PC search."),
     "daily-quota": ("The key's daily Gemini limit is used up. Try again after it resets (midnight, Pacific time), "
@@ -213,6 +220,12 @@ def classify(status, text):
     code = str(error.get("code", "")).lower()
     state = str(error.get("status", "")).upper()
     message = str(error.get("message", text)).lower()
+    if 300 <= status < 400:
+        # Google's API never redirects: a sign-in page or a proxy answered.
+        return "offline", False
+    if status == 402 or code == "payment_required" or ("credit" in message and "depleted" in message):
+        # "Your prepayment credits are depleted": waiting never fixes it, whatever the status.
+        return "credit", False
     if status == 429:
         if is_daily_quota(text):
             return "daily-quota", False
@@ -221,8 +234,6 @@ def classify(status, text):
         return "server", True
     if status == 401 or code == "authentication" or state == "UNAUTHENTICATED":
         return "bad-key", False
-    if status == 402 or code == "payment_required":
-        return "billing", False
     region_words = ("location", "country", "region", "territory")
     if status in (400, 403) and any(word in message for word in region_words) and "not supported" in message:
         return "region", False
@@ -263,15 +274,45 @@ def retry_delay(status, headers, text, attempt):
 
 # -- HTTPS -----------------------------------------------------------------------
 
-def default_post(body, key, timeout):
+class _Upload(io.BytesIO):
+    """The request body. Calls on_uploaded once, when the last of it was
+    handed to the connection: from then on we wait for Google's answer."""
+
+    def __init__(self, data, on_uploaded):
+        super().__init__(data)
+        self.on_uploaded = on_uploaded
+
+    def read(self, size=-1):
+        chunk = super().read(size)
+        if not chunk and self.on_uploaded:
+            tell, self.on_uploaded = self.on_uploaded, None
+            tell()
+        return chunk
+
+
+def _opener():
+    """urllib without redirects: following one would send the key and the
+    video to whatever address it names. A 3xx answer comes back as it is."""
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_args, **_kwargs):
+            return None
+
+    return urllib.request.build_opener(NoRedirect)
+
+
+def default_post(body, key, timeout, on_uploaded=None):
     """POST the body; returns (status, headers, text). No connection raises OSError."""
     import urllib.error
     import urllib.request
 
-    request = urllib.request.Request(URL, data=json.dumps(body).encode("utf-8"), method="POST",
-                                     headers={"x-goog-api-key": key, "Content-Type": "application/json"})
+    data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(URL, data=_Upload(data, on_uploaded), method="POST",
+                                     headers={"x-goog-api-key": key, "Content-Type": "application/json",
+                                              "Content-Length": str(len(data))})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _opener().open(request, timeout=timeout) as response:
             return response.status, dict(response.headers), response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as error:
         try:
@@ -376,35 +417,45 @@ class DecisionClient:
         self.tokens = 0
         self.lock = threading.Lock()
 
-    def _wait(self, seconds):
+    def _check(self, withdrawn):
+        if self.cancelled():
+            raise Cancelled()
+        if withdrawn():
+            raise Withdrawn()
+
+    def _wait(self, seconds, withdrawn):
         """Sleep in small steps so a cancel is noticed within 0.2 s."""
         end = self.clock() + float(seconds)
         while True:
-            if self.cancelled():
-                raise Cancelled()
+            self._check(withdrawn)
             left = end - self.clock()
             if left <= 0:
                 return
             self.sleep(min(0.2, left))
 
-    def _reserve(self, planned):
+    def _reserve(self, planned, withdrawn, on_stage):
+        told = False
         while True:
-            if self.cancelled():
-                raise Cancelled()
+            self._check(withdrawn)
             entry, wait = self.window.try_reserve(planned)
             if entry is not None:
                 return entry
+            if not told:
+                told = True
+                on_stage("pacing", wait=round(wait, 1))
             self.on_wait("pace", wait)
-            self._wait(min(wait, 5.0))
+            self._wait(min(wait, 5.0), withdrawn)
 
-    def _post_once(self, body):
+    def _post_once(self, body, on_stage):
         """One POST on a helper thread, so Cancel is noticed while it is in
         flight (checked every 0.1 s)."""
         outcome = {}
+        # Only the real post can tell when the upload ends (tests hand in simpler ones).
+        extra = {"on_uploaded": lambda: on_stage("waiting")} if self.post is default_post else {}
 
         def run():
             try:
-                outcome["value"] = self.post(body, self.key, self.timeout)
+                outcome["value"] = self.post(body, self.key, self.timeout, **extra)
             except Exception as error:  # noqa: BLE001 - reported by the caller
                 outcome["error"] = error
 
@@ -416,23 +467,36 @@ class DecisionClient:
             worker.join(0.1)
         return outcome
 
-    def ask(self, parts, questions, planned):
-        """Returns the parsed answer (a dict). Raises DecisionError or Cancelled."""
+    def ask(self, parts, questions, planned, on_stage=None, withdrawn=lambda: False):
+        """Returns the parsed answer (a dict). Raises DecisionError, Cancelled
+        or Withdrawn. on_stage(name, **details) hears "pacing" (held back for
+        the per-minute limit), "sending", "waiting" (sent, Google is working)
+        and "retry" with its reason (key scrubbed) and wait. withdrawn() is
+        asked right before every request, retries included: once it is true
+        nothing more is sent. A request already on its way is left to finish."""
+        on_stage = on_stage or (lambda name, **details: None)
         if not self.key:
             raise DecisionError("no-key", MESSAGES["no-key"])
         body = {"model": self.model, "input": parts, "questions": questions}
         rate_waits = server_tries = network_tries = 0
         while True:
-            entry = self._reserve(planned)
-            outcome = self._post_once(body)
+            entry = self._reserve(planned, withdrawn, on_stage)
+            on_stage("sending")
+            try:
+                self._check(withdrawn)
+            except (Cancelled, Withdrawn):
+                self.window.correct(entry, 0)
+                raise
+            outcome = self._post_once(body, on_stage)
             if "error" in outcome:
                 network_tries += 1
                 if network_tries > NETWORK_RETRIES:
                     raise DecisionError("offline", MESSAGES["offline"],
                                         detail=scrub(outcome["error"], self.key))
                 delay = BACKOFF_SECONDS[network_tries - 1]
+                on_stage("retry", kind="offline", reason=scrub(outcome["error"], self.key), wait=delay)
                 self.on_wait("offline", delay)
-                self._wait(delay)
+                self._wait(delay, withdrawn)
                 continue
             status, headers, text = outcome["value"]
             with self.lock:
@@ -456,14 +520,16 @@ class DecisionClient:
             if kind == "rate-limit" and rate_waits < RATE_LIMIT_WAITS:
                 rate_waits += 1
                 delay = retry_delay(status, headers, text, rate_waits - 1)
+                on_stage("retry", kind=kind, reason=detail, wait=delay)
                 self.on_wait("rate-limit", delay)
-                self._wait(delay)
+                self._wait(delay, withdrawn)
                 continue
             if kind == "server" and retryable and server_tries < SERVER_RETRIES:
                 delay = retry_delay(status, headers, text, server_tries)
                 server_tries += 1
+                on_stage("retry", kind=kind, reason=detail, wait=delay)
                 self.on_wait("server", delay)
-                self._wait(delay)
+                self._wait(delay, withdrawn)
                 continue
             message = MESSAGES.get(kind, MESSAGES["refused"])
             if kind == "refused":
@@ -483,10 +549,11 @@ def check_key(key, post=None, timeout=60.0):
         "input": [text_part("The sky is blue.")],
         "questions": {"check": {"type": "noul", "instructions": "Is this sentence about the sky?"}},
     }
+    offline = "No connection to Google. Check the internet connection, then try again."
     try:
         status, _headers, text = (post or default_post)(body, key, timeout)
     except Exception:  # noqa: BLE001 - no connection (the reason is not needed for the message)
-        return False, "offline", "No connection to Google. Check the internet connection, then try again."
+        return False, "offline", offline
     if status == 200:
         try:
             data = json.loads(text)
@@ -495,6 +562,10 @@ def check_key(key, post=None, timeout=60.0):
             return False, "answer", "Google answered, but not in the expected way. Try again in a moment."
         return True, "ok", "The key works. Gemini Decision 2 answered."
     kind, _retryable = classify(status, text)
+    if kind == "offline":
+        return False, kind, offline
+    if kind == "credit":
+        return False, kind, "The key works, but its Gemini account is out of credit. Add credit in Google AI Studio."
     if kind == "rate-limit":
         return True, "rate-limit", "The key works, but its per-minute limit is busy right now."
     if kind == "daily-quota":

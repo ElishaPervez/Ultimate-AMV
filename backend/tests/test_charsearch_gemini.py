@@ -7,6 +7,7 @@ function. ffmpeg is faked too, except in the one test that builds a real
 piece (skipped when the tools folder has no ffmpeg with the subtitles filter).
 """
 
+import contextlib
 import http.server
 import json
 import os
@@ -252,7 +253,9 @@ def google_error(code, message, status="", details=None):
     (400, google_error(400, "User location is not supported for the API use.", "FAILED_PRECONDITION"), "region"),
     (403, google_error("permission_denied", "This country or region is not supported"), "region"),
     (400, google_error(400, "Billing is required for this model.", "FAILED_PRECONDITION"), "billing"),
-    (402, google_error("payment_required", "Add credit"), "billing"),
+    (402, google_error("payment_required", "Add credit"), "credit"),
+    (402, google_error(402, "Your prepayment credits are depleted."), "credit"),
+    (429, google_error(429, "Your prepayment credits are depleted.", "RESOURCE_EXHAUSTED"), "credit"),
     (404, google_error("model_not_found", "models/gemini-decision-2 is not found"), "model"),
     (503, google_error(503, "The model is overloaded.", "UNAVAILABLE"), "server"),
     (429, google_error("rate_limit_exceeded", "Too many tokens per minute"), "rate-limit"),
@@ -270,6 +273,80 @@ def test_google_errors_become_plain_kinds(status, text, kind):
     assert gemini_api.classify(status, text)[0] == kind
 
 
+@contextlib.contextmanager
+def local_server(answer):
+    """A web server on this PC; answer(handler) replies to every request."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            answer(self)
+
+        do_GET = do_POST
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def reply(handler, status, body=b"{}", **headers):
+    handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+    handler.send_response(status)
+    for name, value in headers.items():
+        handler.send_header(name, value)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_the_key_never_follows_a_redirect(monkeypatch, status):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    elsewhere = []
+    with local_server(lambda handler: (elsewhere.append(dict(handler.headers)), reply(handler, 200))) as other, \
+            local_server(lambda handler: reply(handler, status, Location=other)) as google:
+        monkeypatch.setattr(gemini_api, "URL", google)
+        assert gemini_api.default_post({"model": "x"}, KEY, 10)[0] == status
+        # The search stops and says there is no connection to Google.
+        client = gemini_api.DecisionClient(KEY, gemini_api.TokenWindow(10_000))
+        with pytest.raises(gemini_api.DecisionError) as error:
+            client.ask([gemini_api.text_part("x")], {"q_1": {"type": "noul", "instructions": "?"}}, 500)
+        assert error.value.kind == "offline" and error.value.fatal and f"HTTP {status}" in error.value.detail
+        assert gemini_api.check_key(KEY)[:2] == (False, "offline")
+    assert elsewhere == []
+
+
+def test_waiting_for_google_starts_when_the_upload_ends(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    received, answer_now = [], threading.Event()
+
+    def google(handler):
+        received.append(json.loads(handler.rfile.read(int(handler.headers["Content-Length"]))))
+        handler.headers.replace_header("Content-Length", "0")
+        answer_now.wait(10)
+        reply(handler, 200, answer_body(received[0]["questions"], lambda _qid: 0.9).encode())
+
+    stages = []
+
+    def on_stage(name, **_details):
+        stages.append(name)
+        if name == "waiting":
+            answer_now.set()        # Google answers only after the page was told we wait for it
+
+    with local_server(google) as url:
+        monkeypatch.setattr(gemini_api, "URL", url)
+        client = gemini_api.DecisionClient(KEY, gemini_api.TokenWindow(10_000))
+        parts = [gemini_api.text_part("x" * 3_000_000)]
+        data = client.ask(parts, {"q_1": {"type": "noul", "instructions": "?"}}, 500, on_stage=on_stage)
+    assert stages == ["sending", "waiting"] and data["answers"]["q_1"]["noul"] == 0.9
+    assert received[0]["input"] == parts
+
+
 def test_only_rate_limits_and_server_trouble_are_retried():
     assert gemini_api.classify(429, google_error("rate_limit_exceeded", "x")) == ("rate-limit", True)
     assert gemini_api.classify(500, "") == ("server", True)
@@ -277,7 +354,7 @@ def test_only_rate_limits_and_server_trouble_are_retried():
 
 
 def test_fatal_kinds_stop_the_whole_search():
-    for kind in ("no-key", "bad-key", "region", "billing", "model", "daily-quota", "offline"):
+    for kind in ("no-key", "bad-key", "region", "billing", "credit", "model", "daily-quota", "offline"):
         assert gemini_api.DecisionError(kind, "x").fatal
     for kind in ("rate-limit", "server", "refused", "answer"):
         assert not gemini_api.DecisionError(kind, "x").fatal
@@ -315,7 +392,17 @@ def test_captions_use_raw_times_inside_the_piece():
     text = gemini_video.captions(windows)
     assert "Dialogue: 0,0:00:00.00,0:00:05.50,N,,0,0,0,,CLIP 41" in text
     assert "Dialogue: 0,0:00:05.50,0:00:11.25,N,,0,0,0,,CLIP 42" in text
-    assert gemini_video.ass_time(3725.456) == "1:02:05.46"
+    assert gemini_video.ass_time(3725.456) == "1:02:05.45"
+
+
+def test_a_caption_never_starts_after_its_scenes_first_frame():
+    """Rounded up, the first frame after a cut still said the previous clip."""
+    for frame in range(1, 3000):
+        cut = frame * 1001 / 24000
+        hours, minutes, seconds = gemini_video.ass_time(cut).split(":")
+        shown = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+        assert cut - 0.0101 < shown <= cut + 1e-6
+    assert gemini_video.ass_time(5.5) == "0:00:05.50" and gemini_video.ass_time(0.29) == "0:00:00.29"
 
 
 def mixed_questions(tmp_path, *texts, pictures=("chinatsu.jpg", "taiki.jpg")):
@@ -671,14 +758,132 @@ def test_a_bad_key_stops_the_search_once(tmp_path, episode, reference, fake_tool
     assert not list((tmp_path / "gemini-state" / "answers").rglob("*.json"))
 
 
+def test_an_account_out_of_credit_stops_the_search_and_keeps_its_answers(tmp_path, episode, reference, fake_tools, monkeypatch):
+    monkeypatch.setitem(gemini_api.TOKEN_BUDGET, "free", 1)     # one request at a time
+    empty = (402, {}, google_error(402, "Your prepayment credits are depleted."))
+    post = FakePost(plan={n: empty for n in range(3, 30)})
+    code, lines = run(request_for(tmp_path, episode, reference), post)
+    assert code == 1 and len(post.calls) == 3       # two answers, then one refusal: nothing is tried again
+    errors = of_type(lines, "search-error")
+    assert len(errors) == 1 and errors[0]["code"] == "credit" and "out of credit" in errors[0]["message"]
+    assert of_type(lines, "wait")[-1]["reason"] == "pace" and of_type(lines, "piece-error") == []
+    assert "HTTP 402" in [line for line in of_type(lines, "stage") if line["stage"] == "stopped"][0]["reason"]
+    # The two answered parts stay saved: with credit again, only the other four are asked.
+    again = FakePost()
+    code, lines = run(request_for(tmp_path, episode, reference), again)
+    assert code == 0 and len(again.calls) == 4 and of_type(lines, "done")[0]["replayedPieces"] == 2
+
+
 def test_a_missing_episode_is_reported_and_the_rest_carry_on(tmp_path, episode, reference, fake_tools):
     request = request_for(tmp_path, episode, reference)
     request["episodes"].insert(0, {"episodeId": "gone", "episode": str(tmp_path / "gone.mkv"), "scenes": scene_list(3),
                                    "fps": 24.0})
+    # One the desktop shell could not even hand over (its file is gone).
+    request["leftOut"] = [{"episodeId": "moved", "message": "The episode file is missing."}]
     code, lines = run(request, FakePost())
     assert code == 0
-    assert of_type(lines, "episode-error")[0]["episodeId"] == "gone"
+    # Said after "started", which is where the page starts a run's problems from nothing.
+    kinds = [line["type"] for line in lines]
+    assert kinds[:3] == ["started", "episode-error", "episode-error"]
+    assert [line["episodeId"] for line in of_type(lines, "episode-error")] == ["moved", "gone"]
+    assert of_type(lines, "started")[0]["episodes"] == [{"episodeId": "ep-1", "scenes": 30, "pieces": 6}]
     assert len(of_type(lines, "clip")) == 30
+
+
+# -- episodes unticked or removed while the search runs --------------------------
+
+def two_episodes(tmp_path, episode, reference):
+    """ep-1 has scenes 1 to 30, ep-2 scenes 101 to 130: a request's question
+    ids say which episode it is for."""
+    other = tmp_path / "other.mkv"
+    other.write_bytes(b"another episode " * 50)
+    request = request_for(tmp_path, episode, reference)
+    scenes = [{**scene, "index": scene["index"] + 100} for scene in scene_list(30)]
+    request["episodes"].append({"episodeId": "ep-2", "episode": str(other), "scenes": scenes, "fps": 23.976})
+    return request
+
+
+def asked_episode(questions):
+    return "ep-2" if min(map(scene_of, questions)) > 100 else "ep-1"
+
+
+@pytest.mark.parametrize("refused_first", [False, True], ids=["answered", "refused, would be sent again"])
+def test_no_piece_of_an_unticked_episode_is_sent(tmp_path, episode, reference, fake_tools, monkeypatch, refused_first):
+    # One request at a time, so what happens after the first one is certain.
+    monkeypatch.setitem(gemini_api.TOKEN_BUDGET, "free", 1)
+    token = gemini_video.JobToken()
+
+    def untick(body):
+        first = asked_episode(body["questions"])
+        assert first == "ep-1"
+        token.put({"type": "drop-episode", "episodeId": "ep-1"})
+        return (429, {"Retry-After": "2"}, google_error("rate_limit_exceeded", "x")) if refused_first else None
+
+    post = FakePost(plan={1: untick})
+    code, lines = run(two_episodes(tmp_path, episode, reference), post, token=token)
+    assert code == 0, lines
+    asked = [asked_episode(call["questions"]) for call in post.calls]
+    assert asked == ["ep-1"] + ["ep-2"] * 6
+    dropped = [line["piece"] for line in of_type(lines, "stage") if line["stage"] == "dropped"]
+    assert len(dropped) == (6 if refused_first else 5)
+    # Not an error, and the other episode is whole.
+    assert of_type(lines, "piece-error") == [] and of_type(lines, "done")[0]["failedPieces"] == 0
+    assert len([clip for clip in of_type(lines, "clip") if clip["episodeId"] == "ep-2"]) == 30
+
+
+def test_an_episode_unticked_before_the_job_read_its_request_is_never_sent(tmp_path, episode, reference, fake_tools):
+    token = gemini_video.JobToken()
+    token.put({"type": "drop-episode", "episodeId": "ep-1"})
+    post = FakePost()
+    code, _lines = run(two_episodes(tmp_path, episode, reference), post, token=token)
+    assert code == 0 and {asked_episode(call["questions"]) for call in post.calls} == {"ep-2"}
+    assert len(fake_tools) == 6     # nor is its video prepared
+
+
+# -- live status -----------------------------------------------------------------
+
+def test_each_piece_says_where_it_is(tmp_path, episode, reference, fake_tools):
+    post = FakePost(plan={1: (503, {}, google_error(503, f"overloaded {KEY}", "UNAVAILABLE"))})
+    code, lines = run(request_for(tmp_path, episode, reference, pieceSeconds=200), post)
+    assert code == 0
+    stages = of_type(lines, "stage")
+    assert [line["stage"] for line in stages] == [
+        "ready", "building", "built", "sending", "retry", "sending", "reading", "finished"]
+    assert stages[0]["toAsk"] == 1
+    assert all(line["episodeId"] == "ep-1" and line["piece"] == 1 and line["at"] >= 0 for line in stages[1:])
+    retry = stages[4]
+    assert retry["kind"] == "server" and "overloaded ***" in retry["reason"] and retry["wait"] > 0
+    assert KEY not in json.dumps(lines)
+    # A second search on the episode says its piece was made before.
+    code, lines = run(request_for(tmp_path, episode, kind="text", pieceSeconds=200), FakePost())
+    assert [line["stage"] for line in of_type(lines, "stage")][:3] == ["ready", "kept", "sending"]
+
+
+def test_the_log_says_why_a_piece_failed(tmp_path, episode, reference, fake_tools, monkeypatch):
+    refused = (400, {}, google_error(400, "The video could not be processed.", "INVALID_ARGUMENT"))
+    _code, lines = run(request_for(tmp_path, episode, reference, pieceSeconds=200), FakePost(plan={1: refused}))
+    failed = [line for line in of_type(lines, "stage") if line["stage"] == "failed"]
+    assert len(failed) == 1 and "HTTP 400: The video could not be processed." in failed[0]["reason"]
+    # A piece ffmpeg cannot make: its message is in the reason, the page gets plain words.
+    monkeypatch.setattr(gemini_video, "run_tool", lambda *args, **kwargs: "moov atom not found")
+    _code, lines = run(request_for(tmp_path, episode, reference, pieceSeconds=100), FakePost())
+    failed = [line for line in of_type(lines, "stage") if line["stage"] == "failed"]
+    assert failed and "moov atom not found" in failed[0]["reason"] and str(episode) in failed[0]["reason"]
+    assert of_type(lines, "piece-error")[0]["message"] == "This part of the episode could not be read."
+
+
+def test_a_page_loaded_again_gets_every_line_it_needs_once_more(tmp_path, episode, reference, fake_tools):
+    token = gemini_video.JobToken()
+    code, lines = run(request_for(tmp_path, episode, reference), FakePost(), token=token)
+    assert code == 0 and not any(line.get("resent") for line in lines)
+    before = len(lines)
+    # run() keeps the job's own list: what a resend prints lands in it.
+    token.put({"type": "resend"})
+    again = lines[before:]
+    assert all(line["resent"] for line in again) and again[0]["type"] == "started"
+    assert len(of_type(again, "clip")) == 30
+    progress = of_type(again, "progress")
+    assert len(progress) == 1 and progress[0]["percent"] == 100.0     # only the newest: numbers never go back
 
 
 def test_cancel_stops_an_answer_in_flight_and_saves_nothing(tmp_path, episode, reference, fake_tools):
@@ -784,7 +989,7 @@ def test_the_job_program_makes_itself_light(monkeypatch, tmp_path):
 
     order = []
     monkeypatch.setattr(gemini_video, "keep_job_light", lambda: order.append("light"))
-    monkeypatch.setattr(charsearch_cli, "watch_stdin_for_cancel", lambda token, poll=False: None)
+    monkeypatch.setattr(charsearch_cli, "watch_stdin_for_cancel", lambda token, commands=None, poll=False: None)
     monkeypatch.setattr(gemini_video, "run_gemini_search", lambda *a, **k: order.append("search") or 0)
     monkeypatch.setattr(os, "_exit", lambda code: order.append(code))
     request = tmp_path / "request.json"
@@ -1183,64 +1388,112 @@ def start_with_open_input(arguments, env=None):
 
 
 def finish(child, seconds, what):
+    # Read while it runs, as the desktop shell does: a full output pipe would block the job.
+    read = {}
+    readers = [threading.Thread(target=lambda name=name: read.update({name: getattr(child, name).read()}), daemon=True)
+               for name in ("stdout", "stderr")]
+    for reader in readers:
+        reader.start()
     try:
         child.wait(seconds)
     except subprocess.TimeoutExpired:
         child.kill()
         child.wait()
         raise AssertionError(f"{what} froze with its input pipe left open (no end after {seconds} s).") from None
-    output = child.stdout.read().decode("utf-8")
+    for reader in readers:
+        reader.join(10)
     child.stdin.close()
-    return output, child.stderr.read().decode("utf-8", "replace")
+    return read["stdout"].decode("utf-8"), read["stderr"].decode("utf-8", "replace")
 
 
-def test_the_job_program_searches_with_its_input_left_open(tmp_path):
-    ffmpeg = _ffmpeg_with_subtitles()
-    source = tmp_path / "source.mkv"
+def test_video(ffmpeg, path, seconds, rate=24):
     subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i",
-                    "testsrc=size=320x240:rate=24:duration=8", "-c:v", "mpeg4", str(source)], check=True, timeout=120)
-    asked = []
+                    f"testsrc=size=320x240:rate={rate}:duration={seconds}", "-c:v", "mpeg4", str(path)],
+                   check=True, timeout=120)
+    return path
 
-    class Google(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            asked.append(self.headers["x-goog-api-key"])
-            answer = answer_body(body["questions"], lambda _qid: 0.9).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(answer)))
-            self.end_headers()
-            self.wfile.write(answer)
 
-        def log_message(self, *_args):
-            pass
+test_video.__test__ = False     # a helper, not a test
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Google)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+def start_gemini_job(tmp_path, request, google_url):
     # The real entry point; only Google's address is swapped, for this machine.
     launcher = tmp_path / "launcher.py"
     launcher.write_text(
         "import runpy, sys\n"
         f"sys.path.insert(0, {str(BACKEND)!r})\n"
         "from amv_charsearch import gemini_api\n"
-        f"gemini_api.URL = 'http://127.0.0.1:{server.server_port}/'\n"
+        f"gemini_api.URL = {google_url!r}\n"
         "sys.argv = sys.argv[1:]\n"
         "runpy.run_path(sys.argv[0], run_name='__main__')\n", encoding="utf-8")
-    request = request_for(tmp_path, source, kind="text")
-    request["episodes"][0].update(scenes=scene_list(2), fps=24.0)
     request_file = tmp_path / "gemini-request.json"
     request_file.write_text(json.dumps(request), encoding="utf-8")
     # No graphics card for this run: a test must not depend on (or disturb) the PC's own.
     env = dict(os.environ, NO_PROXY="127.0.0.1", CUDA_VISIBLE_DEVICES="-1", **{gemini_api.KEY_ENV: KEY})
-    try:
-        child = start_with_open_input([launcher, BACKEND / "charsearch_cli.py", "gemini", "--request", request_file], env)
-        output, errors = finish(child, 60, "The Gemini search")
-    finally:
-        server.shutdown()
-        server.server_close()
-    lines = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    return start_with_open_input([launcher, BACKEND / "charsearch_cli.py", "gemini", "--request", request_file], env)
+
+
+def job_lines(output):
+    return [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+
+
+def test_the_job_program_searches_with_its_input_left_open(tmp_path):
+    source = test_video(_ffmpeg_with_subtitles(), tmp_path / "source.mkv", 8)
+    asked = []
+
+    def google(handler):
+        body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+        handler.headers.replace_header("Content-Length", "0")
+        asked.append(handler.headers["x-goog-api-key"])
+        reply(handler, 200, answer_body(body["questions"], lambda _qid: 0.9).encode())
+
+    request = request_for(tmp_path, source, kind="text")
+    request["episodes"][0].update(scenes=scene_list(2), fps=24.0)
+    with local_server(google) as url:
+        output, errors = finish(start_gemini_job(tmp_path, request, url), 60, "The Gemini search")
+    lines = job_lines(output)
     assert lines and lines[-1]["type"] == "done", (lines, errors[-2000:])
     assert asked == [KEY] and len(of_type(lines, "clip")) == 2
+    assert [line["stage"] for line in of_type(lines, "stage")] == [
+        "ready", "building", "built", "sending", "waiting", "reading", "finished"]
     assert KEY not in output + errors
+
+
+def test_unticking_an_episode_reaches_the_running_job_program(tmp_path):
+    """The whole way: the line the desktop shell writes, a fake Google that
+    counts, and an episode of 8 pieces unticked while the first ones are out."""
+    ffmpeg = _ffmpeg_with_subtitles()
+    first, second = (test_video(ffmpeg, tmp_path / name, 80, rate) for name, rate in (("a.mkv", 12), ("b.mkv", 10)))
+    asked, first_asked, answer_now = [], threading.Event(), threading.Event()
+
+    def google(handler):
+        body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+        handler.headers.replace_header("Content-Length", "0")
+        asked.append(asked_episode(body["questions"]))
+        first_asked.set()
+        answer_now.wait(30)
+        reply(handler, 200, answer_body(body["questions"], lambda _qid: 0.9).encode())
+
+    request = request_for(tmp_path, first, kind="text", pieceSeconds=10)
+    request["episodes"][0].update(scenes=scene_list(8, 10.0), fps=12.0)
+    scenes = [{**scene, "index": scene["index"] + 100} for scene in scene_list(8, 10.0)]
+    request["episodes"].append({"episodeId": "ep-2", "episode": str(second), "scenes": scenes, "fps": 10.0})
+    with local_server(google) as url:
+        child = start_gemini_job(tmp_path, request, url)
+        assert first_asked.wait(40)
+        child.stdin.write(b'{"type":"drop-episode","episodeId":"ep-1"}\n')
+        child.stdin.flush()
+        time.sleep(1.0)
+        sent_before = asked.count("ep-1")
+        answer_now.set()
+        output, errors = finish(child, 60, "The Gemini search")
+    lines = job_lines(output)
+    assert lines and lines[-1]["type"] == "done", (lines, errors[-2000:])
+    # At most the four requests that were already open; not one more of ep-1 after the untick.
+    assert 1 <= sent_before <= 4 and asked.count("ep-1") == sent_before
+    assert asked.count("ep-2") == 8 and lines[-1]["failedPieces"] == 0
+    dropped = [line for line in of_type(lines, "stage") if line["stage"] == "dropped"]
+    assert len(dropped) == 8 - sent_before and {line["episodeId"] for line in dropped} == {"ep-1"}
 
 
 WATCHER = f"""import sys, time

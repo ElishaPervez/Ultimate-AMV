@@ -24,7 +24,8 @@
   python -I backend\\charsearch_cli.py gemini --request <file.json>
       The "Gemini (your key)" search (amv_charsearch/gemini_video.py): numbered
       video pieces sent to Google's Gemini Decision 2. Same output and cancel
-      rules. The key comes from ULTIMATE_AMV_GEMINI_KEY (set by the app from
+      rules; a JSON line on stdin such as {"type": "drop-episode", "episodeId":
+      "e1"} stops sending that episode. The key comes from ULTIMATE_AMV_GEMINI_KEY (set by the app from
       Windows Credential Manager), never from the request file.
   python -I backend\\charsearch_cli.py gemini-check
       One tiny request that proves the key in ULTIMATE_AMV_GEMINI_KEY works.
@@ -114,8 +115,9 @@ def watch_stdin_for_cancel(token, grace_seconds=3.0, commands=None, poll=False):
     Windows a library load can freeze for good while this thread is blocked
     reading an open pipe (see gallery.load_native_parts). poll=True has no
     such limit: it never blocks on the pipe (polled_stdin_lines).
-    commands: a queue that receives every other line that is a JSON object
-    (the scan job's "set-search"); other lines are ignored."""
+    commands: a queue (or anything with put) that receives every other line
+    that is a JSON object (the scan job's "set-search", the Gemini job's
+    "drop-episode"); other lines are ignored."""
     polled = polled_stdin_lines() if poll else None
 
     def watch():
@@ -210,7 +212,8 @@ def run_gemini_command(args):
         pass
     token = gemini_video.JobToken()
     gemini_video.keep_job_light()
-    watch_stdin_for_cancel(token, poll=True)
+    # JobToken takes the shell's other commands ("drop-episode", "resend") too.
+    watch_stdin_for_cancel(token, commands=token, poll=True)
     code = gemini_video.run_gemini_search(request, emit, token, environ=environ)
     token.cancel()
     sys.stdout.flush()
