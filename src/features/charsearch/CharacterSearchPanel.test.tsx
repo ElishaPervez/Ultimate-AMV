@@ -852,9 +852,9 @@ describe("CharacterSearchPanel, Gemini route", () => {
     mockInvoke("charsearch_state", () => snapshot({ gemini: GEMINI }));
     mockInvoke("charsearch_import_reference", () => KAGUYA_REF);
     mockInvoke("scene_clip_render", () => JSON.stringify({ type: "done", sceneId: "x", path: "C:\\cache\\scene.mp4", duration: 1.7, cached: false }));
-    const start = vi.fn((_args: unknown) => snapshot({ searches: [MIXED], activeSearchId: "g1", searchRunning: "g1", gemini: GEMINI }));
+    const start = vi.fn((_args: unknown) => running());
     mockInvoke("charsearch_start_gemini_search", start);
-    const cancel = vi.fn(() => snapshot({ searches: [MIXED], activeSearchId: "g1", searchRunning: "g1", gemini: GEMINI }));
+    const cancel = vi.fn((_args: unknown) => running({ geminiRun: null }));
     mockInvoke("charsearch_cancel_search", cancel);
     render(<CharacterSearchPanel active />);
     await screen.findByText("Show - 09.mkv", { exact: false });
@@ -864,10 +864,26 @@ describe("CharacterSearchPanel, Gemini route", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add a picture of Character 1" }));
     fireEvent.click(screen.getByRole("button", { name: /^Add words/ }));
     fireEvent.change(screen.getByRole("textbox", { name: "Typed question 1" }), { target: { value: " close-up   of eyes " } });
-    await waitFor(() => expect(screen.getByRole("button", { name: /^Search$/ })).not.toBeDisabled());
-    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Search 3 episodes" })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: "Search 3 episodes" }));
     await waitFor(() => expect(start).toHaveBeenCalled());
+    await screen.findByRole("button", { name: "Cancel" });
     return { start, cancel };
+  }
+
+  /** The shell while the Gemini search g1 runs, shown. */
+  const running = (overrides: Partial<CharSearchSnapshot> = {}) => snapshot({
+    searches: [MIXED], activeSearchId: "g1", geminiRun: { searchId: "g1", running: true }, gemini: GEMINI, ...overrides,
+  });
+  const resultsTitle = () => document.querySelector(".charsearch-results-title") as HTMLElement;
+
+  /** The page as it opens with saved searches, on the Gemini route. */
+  async function openPage(state: CharSearchSnapshot) {
+    window.localStorage.setItem("charsearch.route", "gemini");
+    mockInvoke("get_config", () => JSON.stringify({ type: "config", clip_extraction_mode: "gpu" }));
+    mockInvoke("charsearch_state", () => state);
+    render(<CharacterSearchPanel active />);
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Searches" })).toBeInTheDocument());
   }
 
   afterEach(() => {
@@ -956,6 +972,7 @@ describe("CharacterSearchPanel, Gemini route", () => {
       clearShots: false,
       name: "Kaguya 2, close-up of eyes",
       searchId: null,
+      excludedEpisodes: [],
     });
 
     sendLines([
@@ -974,7 +991,7 @@ describe("CharacterSearchPanel, Gemini route", () => {
 
     // Cancel is there while the search runs.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(cancel).toHaveBeenCalled());
+    await waitFor(() => expect(cancel).toHaveBeenCalledWith({ searchId: "g1" }));
 
     const filters = screen.getByRole("group", { name: "Show scenes that match" });
     expect(within(filters).getByRole("button", { name: "All matches (3)" })).toHaveAttribute("aria-pressed", "true");
@@ -1008,9 +1025,111 @@ describe("CharacterSearchPanel, Gemini route", () => {
   });
 
   it("says when no episode has its scenes yet", async () => {
+    const { cancel } = await startMixedSearch();
+    // No job yet: the search waits for the first scenes. Never a blank status.
+    const waiting = { ...snapshot().episodes[2], scenesFound: null };
+    const finding = { ...waiting, id: "ep-b", path: "C:\\anime\\Show - 10.mkv", status: "detecting" as const, percent: 45 };
+    const waitingState = (extra: Partial<CharSearchSnapshot>) =>
+      act(() => dispatchTauriEvent("charsearch-state", running({ geminiRun: { searchId: "g1", running: false }, ...extra })));
+    waitingState({ episodes: [finding, waiting] });
+    expect(resultsTitle()).toHaveTextContent("Finding scenes in E10, 45%. The search goes on once they are found.");
+    waitingState({ episodes: [waiting], paused: true });
+    expect(resultsTitle()).toHaveTextContent("Paused: E11 still needs its scenes. Press Resume above the list to go on.");
+    // Cancel is there all along.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(cancel).toHaveBeenCalledWith({ searchId: "g1" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull());
+  });
+
+  it("clicking a running search only shows it, with the progress it has", async () => {
     await startMixedSearch();
-    sendLines([{ type: "done", searchId: "g1", noReadyEpisodes: true, waitingEpisodes: 2, replayOnly: false }]);
-    expect(await screen.findByText("No episode has its scenes yet. The search starts as soon as one does.")).toBeInTheDocument();
+    const open = vi.fn((_args: unknown) => running());
+    mockInvoke("charsearch_open_search", open);
+    sendLines([
+      { type: "started", searchId: "g1", episodes: [{ episodeId: "ep-a", scenes: 40, pieces: 4 }] },
+      { type: "progress", searchId: "g1", episodeId: "ep-a", done: 10, total: 40 },
+      { type: "stage", searchId: "g1", stage: "waiting", episodeId: "ep-a", piece: 2 },
+    ]);
+    expect(resultsTitle()).toHaveTextContent(/Waiting for Google's answers on E09, part 2 of 4.*10 of 40 scenes checked/);
+    fireEvent.click(screen.getByRole("button", { name: /^Kaguya 2, close-up of eyes/ }));
+    await waitFor(() => expect(open).toHaveBeenCalledWith({ searchId: "g1", followed: true }));
+    expect(resultsTitle()).toHaveTextContent(/Waiting for Google's answers on E09, part 2 of 4.*10 of 40 scenes checked/);
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+  });
+
+  it("keeps a running search in sight while another one is open, with Show and Cancel", async () => {
+    const { cancel } = await startMixedSearch();
+    const other = { ...SEARCH, id: "s2", name: "Shirogane" };
+    act(() => dispatchTauriEvent("charsearch-state", running({ searches: [MIXED, other] })));
+    const open = vi.fn((args: { searchId: string }) => running({ searches: [MIXED, other], activeSearchId: args.searchId }));
+    mockInvoke("charsearch_open_search", open as (args: unknown) => unknown);
+    fireEvent.click(screen.getByRole("button", { name: /^Shirogane/ }));
+    await waitFor(() => expect(open).toHaveBeenCalledWith({ searchId: "s2", followed: false }));
+    expect(cancel).not.toHaveBeenCalled();
+
+    const strip = await screen.findByRole("group", { name: "Running search Kaguya 2, close-up of eyes" });
+    sendLines([
+      { type: "started", searchId: "g1", episodes: [{ episodeId: "ep-a", scenes: 40, pieces: 4 }] },
+      { type: "stage", searchId: "g1", stage: "sending", episodeId: "ep-a", piece: 3 },
+    ]);
+    expect(strip).toHaveTextContent(/Sending E09, part 3 of 4 to Google/);
+    expect(screen.getByRole("button", { name: /^Kaguya 2, close-up of eyes/ })).toHaveTextContent("Running.");
+    fireEvent.click(within(strip).getByRole("button", { name: "Show" }));
+    await waitFor(() => expect(open).toHaveBeenLastCalledWith({ searchId: "g1", followed: true }));
+    expect(resultsTitle()).toHaveTextContent(/Sending E09, part 3 of 4 to Google/);
+    expect(screen.queryByRole("group", { name: /^Running search/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Shirogane/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel the search Kaguya 2, close-up of eyes" }));
+    await waitFor(() => expect(cancel).toHaveBeenCalledWith({ searchId: "g1" }));
+  });
+
+  it("has tick boxes before any search, counts the ticked episodes, and names the unticked ones", async () => {
+    await openPage(snapshot({ gemini: GEMINI }));
+    const start = vi.fn((_args: unknown) => running());
+    mockInvoke("charsearch_start_gemini_search", start);
+    const box = (episode: string) => screen.getByRole("checkbox", { name: `Include ${episode} in this search` });
+    expect(await screen.findByRole("checkbox", { name: "Include Show - 09.mkv in this search" })).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: /^Add words/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Typed question 1" }), { target: { value: "close-up of eyes" } });
+    expect(screen.getByRole("button", { name: "Search 3 episodes" })).toBeEnabled();
+    fireEvent.click(box("Show - 10.mkv"));
+    fireEvent.click(box("Show - 11.mkv"));
+    expect(screen.getByRole("button", { name: "Search 1 episode" })).toBeEnabled();
+    fireEvent.click(box("Show - 09.mkv"));
+    expect(screen.getByRole("button", { name: "Search" })).toBeDisabled();
+    expect(screen.getByText("Tick at least one episode under Episodes.")).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Typed question 1" }), { key: "Enter" });
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.click(box("Show - 09.mkv"));
+    fireEvent.click(screen.getByRole("button", { name: "Search 1 episode" }));
+    await waitFor(() => expect(start).toHaveBeenCalledWith(expect.objectContaining({ excludedEpisodes: ["ep-b", "ep-c"] })));
+  });
+
+  it("does not count an episode that cannot be searched, and New search keeps the ticks", async () => {
+    const [a, b, c] = snapshot().episodes;
+    const missing = { ...c, status: "error" as const, error: "The episode file is missing. Was it moved or renamed?" };
+    const saved = { ...MIXED, excludedEpisodes: ["ep-b"] };
+    const state = running({ searches: [saved], geminiRun: null, episodes: [a, b, missing] });
+    await openPage({ ...state, activeSearchId: null });
+    mockInvoke("charsearch_open_search", () => state);
+    mockInvoke("charsearch_new_search", () => ({ ...state, activeSearchId: null }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Kaguya 2, close-up of eyes/ }));
+    expect(await screen.findByRole("button", { name: "Search 1 episode again" })).toBeEnabled();
+    sendLines([{ type: "started", searchId: "g1" }, { type: "done", searchId: "g1", elapsedSeconds: 3 }]);
+    expect(screen.getByText("E11 was left out: The episode file is missing. Was it moved or renamed?")).toBeInTheDocument();
+    expect(screen.queryByText(/still waiting for its scenes/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "New search" }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Episodes/ }));
+    expect(screen.getByRole("checkbox", { name: "Include Show - 10.mkv in this search" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Include Show - 09.mkv in this search" })).toBeChecked();
+  });
+
+  it("says that starting another Gemini search cancels the running one", async () => {
+    await startMixedSearch();
+    fireEvent.change(screen.getByRole("textbox", { name: "Typed question 1" }), { target: { value: "a sunset" } });
+    expect(screen.getByText(/One Gemini search runs at a time: this one cancels "Kaguya 2, close-up of eyes"/)).toBeInTheDocument();
   });
 
   it("needs a saved key, and takes up to 6 questions in all", async () => {
@@ -1031,7 +1150,7 @@ describe("CharacterSearchPanel, Gemini route", () => {
     expect(screen.queryByRole("button", { name: /^Add words/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Add character" })).toBeNull();
     expect(screen.getByText(/No Gemini key saved yet/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Search$/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Search 3 episodes" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Remove typed question 5" }));
     expect(screen.getByText("5 of 6")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Add words/ })).toBeInTheDocument();

@@ -85,7 +85,12 @@ export type CharSearchSnapshot = {
   searches: CharSavedSearch[];
   paused: boolean;
   activeSearchId: string | null;
+  /** The shown search's job, while it runs (On this PC, or a saved Gemini
+   * search showing its saved answers). */
   searchRunning: string | null;
+  /** The Gemini search still at work, shown or not: asking Google (running),
+   * or waiting for the scenes of ticked episodes. */
+  geminiRun?: { searchId: string; running: boolean } | null;
   scanningEpisodeId: string | null;
   /** The device jobs are asked to use; each job still reports what really ran. */
   jobDevice: "cpu" | "gpu";

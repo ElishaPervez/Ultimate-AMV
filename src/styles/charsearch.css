@@ -65,6 +65,17 @@
   padding: 0;
 }
 
+/* The running Gemini search while something else is on screen: the same row,
+   its name first, then Show and Cancel. */
+.charsearch-scan-status strong {
+  color: #dce6ec;
+  font-weight: 700;
+}
+
+.charsearch-panel .charsearch-scan-status .charsearch-status-show {
+  flex: 0 0 auto;
+}
+
 .charsearch-panel .conversion-pick-btn {
   grid-column: auto;
   min-height: 30px;
@@ -506,9 +517,14 @@
   color: var(--amber);
 }
 
-.charsearch-search-failed svg {
+.charsearch-search-failed svg,
+.charsearch-search-running svg {
   margin-right: 4px;
   vertical-align: -2px;
+}
+
+.charsearch-search-copy .charsearch-search-running {
+  color: rgb(var(--theme-accent-rgb));
 }
 
 .charsearch-export .conversion-run-btn {
@@ -685,11 +701,20 @@
   gap: 1px;
 }
 
-.charsearch-results-title strong,
-.charsearch-results-title span {
+.charsearch-results-title strong {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The status reads in full: a Gemini search names the part it is at and how
+   far along it is, which takes a second line in a narrow window. */
+.charsearch-results-title span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.35;
 }
 
 .charsearch-results-title strong {

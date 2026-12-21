@@ -13,7 +13,7 @@ export const GEMINI_MAX_WORDS = 200;
 
 const CLEAR_HELP = "Asks Gemini to skip tiny, far-away and partly hidden shots. Finds fewer scenes. Not tested much yet.";
 const PRIVACY =
-  "Small, low-quality pieces of each episode go to Google with your key. On a free key, Google may use them to improve its products, and people may review them.";
+  "Small, low-quality pieces of each ticked episode go to Google with your key. On a free key, Google may use them to improve its products, and people may review them.";
 
 /** Opens Settings, App Settings, at the Character Search group. */
 export function openGeminiSettings() {

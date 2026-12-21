@@ -36,7 +36,8 @@ async function readClipMode(): Promise<"cpu" | "gpu" | undefined> {
  * The Character Search page's link to the desktop shell: the episode list and
  * saved searches (state events), and every scored scene of every search
  * (line events), kept per search so switching back to a search shows its
- * scenes at once while its saved scores are replayed.
+ * scenes at once while its saved scores are replayed. A Gemini search goes on
+ * while another one is shown; `runOf` gives any search's progress.
  *
  * `route`: the page's route. It goes out with every call that can start the
  * queue, so the queue never begins work the route does not need.
@@ -48,17 +49,21 @@ export function useCharSearchState(route: CharRoute) {
   const [run, setRun] = React.useState<SearchRun | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
+  // A search that is not shown moved on: draw its status again.
+  const [, redraw] = React.useReducer((count: number) => count + 1, 0);
+
   const routeRef = React.useRef(route);
   routeRef.current = route;
+  const snapshotRef = React.useRef(snapshot);
+  snapshotRef.current = snapshot;
   const shownRef = React.useRef<string | null>(null);
   const resultsBySearch = React.useRef(new Map<string, Map<string, SceneResult>>());
   const runsBySearch = React.useRef(new Map<string, SearchRun>());
   const buffer = React.useRef<CharClipLine[]>([]);
 
-  const show = React.useCallback((searchId: string | null, restart: boolean) => {
+  const show = React.useCallback((searchId: string | null) => {
     shownRef.current = searchId;
     setShownSearchId(searchId);
-    if (searchId && restart) runsBySearch.current.set(searchId, newSearchRun(searchId));
     setResults(searchId ? new Map(resultsBySearch.current.get(searchId) ?? []) : new Map());
     setRun(searchId ? runsBySearch.current.get(searchId) ?? null : null);
   }, []);
@@ -105,6 +110,7 @@ export function useCharSearchState(route: CharRoute) {
       const next = reduceSearchLine(current, line);
       runsBySearch.current.set(searchId, next);
       if (searchId === shownRef.current) setRun(next);
+      else redraw();
     }).then((unlisten) => (disposed ? unlisten() : unlisteners.push(unlisten)));
 
     const timer = window.setInterval(flush, FLUSH_MS);
@@ -155,6 +161,23 @@ export function useCharSearchState(route: CharRoute) {
     }
   }, []);
 
+  /** Starts a search and shows it. Its first lines can arrive before the
+   * command answers; they are kept (`searchId`: the saved search it may run
+   * again, whose last run is over now). */
+  const start = React.useCallback(async (command: string, args: { searchId: string | null; [key: string]: unknown }) => {
+    const runs = runsBySearch.current;
+    const before = args.searchId ? runs.get(args.searchId) : undefined;
+    if (args.searchId) runs.delete(args.searchId);
+    const state = await call(command, args);
+    const started = state?.activeSearchId ?? null;
+    if (args.searchId && before && started !== args.searchId && !runs.has(args.searchId)) runs.set(args.searchId, before);
+    if (started) {
+      if (!runs.has(started)) runs.set(started, newSearchRun(started));
+      show(started);
+    }
+    return state;
+  }, [call, show]);
+
   const actions = React.useMemo(() => ({
     addEpisodes: async (paths: string[]) => {
       if (paths.length === 0) return;
@@ -169,44 +192,58 @@ export function useCharSearchState(route: CharRoute) {
     keepScan: () => call("charsearch_keep_scan"),
     retryEpisode: (episodeId: string) => call("charsearch_retry_episode", { episodeId }),
     setPaused: (paused: boolean) => call("charsearch_set_paused", { paused }),
-    startSearch: async (characters: CharCharacter[], name: string, searchId: string | null) => {
-      const state = await call("charsearch_start_search", { characters, name, searchId });
-      if (state?.activeSearchId) show(state.activeSearchId, true);
-      return state;
-    },
+    startSearch: (characters: CharCharacter[], name: string, searchId: string | null) =>
+      start("charsearch_start_search", { characters, name, searchId }),
     /** The Gemini (your key) route: every question in one search, the
-     * character cards first, then the typed words. */
-    startGeminiSearch: async (search: {
+     * character cards first, then the typed words. Only episodes not in
+     * `excludedEpisodes` are ever sent. */
+    startGeminiSearch: (search: {
       characters: CharCharacter[];
       queries: string[];
       clearShots: boolean;
       name: string;
       searchId: string | null;
-    }) => {
-      const state = await call("charsearch_start_gemini_search", search);
-      if (state?.activeSearchId) show(state.activeSearchId, true);
-      return state;
-    },
+      excludedEpisodes: string[];
+    }) => start("charsearch_start_gemini_search", search),
     /** Names and Include / Exclude only; the results update without a new job. */
     updateCharacters: (searchId: string, characters: CharCharacter[]) =>
       call("charsearch_update_characters", { searchId, characters }),
+    /** A search that is at work, and whose progress this page followed, is
+     * only shown. Any other shows its saved results. */
     openSearch: async (searchId: string) => {
-      show(searchId, true);
-      await call("charsearch_open_search", { searchId });
+      const known = runsBySearch.current.get(searchId);
+      const state = snapshotRef.current;
+      const followed = Boolean(known) && (state?.geminiRun?.searchId === searchId
+        || (known!.running && state?.searchRunning === searchId));
+      if (!followed) runsBySearch.current.set(searchId, newSearchRun(searchId));
+      show(searchId);
+      await call("charsearch_open_search", { searchId, followed });
     },
-    cancelSearch: () => call("charsearch_cancel_search"),
+    cancelSearch: (searchId: string) => call("charsearch_cancel_search", { searchId }),
     newSearch: async () => {
-      show(null, false);
+      show(null);
       await call("charsearch_new_search");
     },
     deleteSearch: async (searchId: string) => {
-      if (shownRef.current === searchId) show(null, false);
+      if (shownRef.current === searchId) show(null);
       resultsBySearch.current.delete(searchId);
       runsBySearch.current.delete(searchId);
       await call("charsearch_delete_search", { searchId });
     },
-    setIncluded: (searchId: string, episodeId: string, included: boolean) =>
-      call("charsearch_set_episode_included", { searchId, episodeId, included }),
+    setIncluded: (searchId: string, episodeId: string, included: boolean) => {
+      // The box answers the click at once, so a Search pressed right after
+      // it goes by what is on screen.
+      setSnapshot((current) => current && {
+        ...current,
+        searches: current.searches.map((search) => (search.id !== searchId ? search : {
+          ...search,
+          excludedEpisodes: included
+            ? search.excludedEpisodes.filter((id) => id !== episodeId)
+            : [...search.excludedEpisodes.filter((id) => id !== episodeId), episodeId],
+        })),
+      });
+      return call("charsearch_set_episode_included", { searchId, episodeId, included });
+    },
     setDev: (gpuRuntime: string | null, modelsRoot: string | null) =>
       call("charsearch_dev_set", { gpuRuntime, modelsRoot }),
     setDevGemini: (
@@ -223,7 +260,10 @@ export function useCharSearchState(route: CharRoute) {
       }),
     clearError: () => setError(null),
     showError: (message: string) => setError(message),
-  }), [call, show]);
+  }), [call, show, start]);
 
-  return { snapshot, shownSearchId, results, run, error, actions };
+  /** How any search is getting on, shown or not; null when this page has not heard of it. */
+  const runOf = (searchId: string) => runsBySearch.current.get(searchId) ?? null;
+
+  return { snapshot, shownSearchId, results, run, runOf, error, actions };
 }

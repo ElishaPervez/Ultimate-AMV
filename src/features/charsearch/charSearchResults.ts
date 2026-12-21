@@ -172,8 +172,9 @@ export type SearchRun = {
   searchId: string;
   running: boolean;
   startedAt: number;
-  /** Scenes checked so far per episode, and each episode's scene count. */
-  episodes: Record<string, { done: number; total: number }>;
+  /** Scenes checked so far per episode, and each episode's scene count (and,
+   * for Gemini, in how many pieces it goes out). */
+  episodes: Record<string, { done: number; total: number; pieces?: number }>;
   episodeCount: number | null;
   /** First run only: percent of the model download, while it runs. */
   preparingPercent: number | null;
@@ -199,8 +200,10 @@ export type SearchRun = {
   pieceError: string | null;
   /** Gemini route: episodes that could not be searched, with the reason. */
   episodeErrors: Array<{ episodeId: string; message: string }>;
-  /** Gemini route: episodes whose scenes are not found yet. */
-  waitingEpisodes: number;
+  /** Gemini route: where each piece still on its way is, by "episode:piece". */
+  pieces: Record<string, GeminiPiece>;
+  /** The user cancelled this run. */
+  cancelled: boolean;
   /** Gemini route, at the end: requests sent, parts shown from saved answers,
    * scenes never checked (a saved search opened without asking Google). */
   requests: number | null;
@@ -211,6 +214,20 @@ export type SearchRun = {
 };
 
 export type GeminiWait = { reason: string; seconds: number };
+
+/** One piece of an episode on its way through a Gemini search (the job's
+ * stage lines, backend gemini_video). */
+export type GeminiPiece = {
+  episodeId: string;
+  /** 1-based, as shown. */
+  piece: number;
+  /** "building" | "built" | "kept" | "pacing" | "sending" | "waiting" | "retry" | "reading" */
+  stage: string;
+  /** Why it is being sent again ("offline", "server", "rate-limit"). */
+  kind: string | null;
+  /** When it entered this stage (ms since 1970). */
+  since: number;
+};
 
 /** A card picture the search job left out (backend jobs.prepare_reference). */
 export type RefusedPicture = { character: number; characterId: string; picture: number; path: string };
@@ -237,7 +254,8 @@ export function newSearchRun(searchId: string, now = Date.now()): SearchRun {
     failedPieces: 0,
     pieceError: null,
     episodeErrors: [],
-    waitingEpisodes: 0,
+    pieces: {},
+    cancelled: false,
     requests: null,
     replayedPieces: null,
     unanswered: null,
@@ -269,24 +287,69 @@ function deviceOf(line: Record<string, unknown>): string | null {
   return text(devices?.matcher) ?? text(devices?.detector);
 }
 
+/** Every episode of a starting run at nothing done, so the totals are right
+ * from the first moment (Gemini; an On this PC run reports them as it goes). */
+function startedEpisodes(value: unknown): SearchRun["episodes"] {
+  const episodes: SearchRun["episodes"] = {};
+  if (!Array.isArray(value)) return episodes;
+  for (const item of value) {
+    const episodeId = text(item?.episodeId);
+    if (episodeId) episodes[episodeId] = { done: 0, total: count(item.scenes) ?? 0, pieces: count(item.pieces) ?? undefined };
+  }
+  return episodes;
+}
+
+/** Stages in which a piece is no longer on its way. */
+const PIECE_ENDS = new Set(["finished", "failed", "dropped"]);
+
+function movePiece(run: SearchRun, line: Record<string, unknown>, now: number): SearchRun {
+  const episodeId = text(line.episodeId);
+  const piece = count(line.piece);
+  const stage = text(line.stage);
+  if (!episodeId || piece == null || !stage) return run;
+  const key = `${episodeId}:${piece}`;
+  const pieces = { ...run.pieces };
+  if (PIECE_ENDS.has(stage)) {
+    delete pieces[key];
+    return { ...run, pieces };
+  }
+  const before = pieces[key];
+  const since = before?.stage === stage ? before.since : now;
+  pieces[key] = { episodeId, piece, stage, kind: text(line.kind), since };
+  // Google is being talked to again.
+  const wait = stage === "sending" || stage === "waiting" || stage === "reading" ? null : run.wait;
+  return { ...run, pieces, wait };
+}
+
 /** Fold one search-job line (or a scan job's search error) into the run. */
-export function reduceSearchLine(run: SearchRun, line: { type: string; [key: string]: unknown }): SearchRun {
+export function reduceSearchLine(
+  run: SearchRun,
+  line: { type: string; [key: string]: unknown },
+  now = Date.now(),
+): SearchRun {
   if (line.searchId !== undefined && line.searchId !== run.searchId) return run;
   switch (line.type) {
     case "started":
       return {
         ...run,
         running: true,
+        episodes: startedEpisodes(line.episodes),
         episodeCount: typeof line.episodeCount === "number" ? line.episodeCount : null,
         // A Gemini search runs again by itself when more episodes get their
         // scenes: each run reports its own problems.
-        waitingEpisodes: count(line.waitingEpisodes) ?? run.waitingEpisodes,
         wait: null,
         failedPieces: 0,
         pieceError: null,
         episodeErrors: [],
+        pieces: {},
+        cancelled: false,
+        noReadyEpisodes: false,
+        error: null,
+        errorCode: null,
         replayOnly: line.replayOnly === true,
       };
+    case "stage":
+      return movePiece(run, line, now);
     case "progress": {
       if (line.stage === "models") {
         const percent = typeof line.percent === "number" ? line.percent : 0;
@@ -296,7 +359,7 @@ export function reduceSearchLine(run: SearchRun, line: { type: string; [key: str
       if (!episodeId || typeof line.done !== "number" || typeof line.total !== "number") return run;
       return {
         ...run,
-        episodes: { ...run.episodes, [episodeId]: { done: line.done, total: line.total } },
+        episodes: { ...run.episodes, [episodeId]: { ...run.episodes[episodeId], done: line.done, total: line.total } },
         device: deviceOf(line) ?? run.device,
         wait: null,
       };
@@ -320,17 +383,17 @@ export function reduceSearchLine(run: SearchRun, line: { type: string; [key: str
         ...run,
         running: false,
         wait: null,
+        pieces: {},
         elapsedSeconds: typeof line.elapsedSeconds === "number" ? line.elapsedSeconds : run.elapsedSeconds,
         device: deviceOf(line) ?? run.device,
         noReadyEpisodes: line.noReadyEpisodes === true,
-        waitingEpisodes: count(line.waitingEpisodes) ?? run.waitingEpisodes,
         requests: count(line.requests),
         replayedPieces: count(line.replayedPieces),
         unanswered: count(line.unanswered),
         replayOnly: typeof line.replayOnly === "boolean" ? line.replayOnly : run.replayOnly,
       };
     case "cancelled":
-      return { ...run, running: false, wait: null };
+      return { ...run, running: false, wait: null, pieces: {}, cancelled: true };
     case "reference-note":
       // The search goes on without the pictures it names.
       return { ...run, refused: refusedList(line.refused), skipped: skippedList(line.skipped) };
@@ -340,6 +403,7 @@ export function reduceSearchLine(run: SearchRun, line: { type: string; [key: str
         ...run,
         running: false,
         wait: null,
+        pieces: {},
         error: text(line.message) ?? "The search failed.",
         errorCode: text(line.code),
         errorReference: text(line.reference),
@@ -522,23 +586,107 @@ export function geminiWaitText(wait: GeminiWait): string {
   }
 }
 
-/** The status line of a Gemini search: while it runs, and once it ended. */
-export function geminiSearchLine(run: SearchRun, scoredCount: number): string | null {
-  const parts = Object.values(run.episodes);
+/** What a Gemini search's status needs to know besides its own run. */
+export type GeminiView = {
+  /** "E03" for an episode. */
+  episodeName: (episodeId: string) => string;
+  /** Whether the search covers the episode now (listed and ticked). */
+  covers: (episodeId: string) => boolean;
+  /** Ticked episodes whose scenes are not found yet, in list order. */
+  waiting: CharEpisode[];
+  /** Ticked episodes whose scenes could not be found, with the reason. */
+  failed: CharEpisode[];
+  /** The search is still at work: more episodes join it by themselves. */
+  live: boolean;
+  now: number;
+};
+
+/** The ticked episodes a Gemini search still waits for, and those it cannot
+ * search. Read from the episode list, so it is never out of date. */
+export function geminiEpisodes(episodes: CharEpisode[], excluded: Set<string>): Pick<GeminiView, "waiting" | "failed"> {
+  const missing = episodes.filter((episode) => !excluded.has(episode.id) && !episodeUsable(episode, "gemini"));
+  return {
+    waiting: missing.filter((episode) => episode.status !== "error"),
+    failed: missing.filter((episode) => episode.status === "error"),
+  };
+}
+
+/** Which part of the search to report: the first piece still on its way, in
+ * episode order. The others are in the same few steps right behind it. */
+function currentPiece(run: SearchRun, view: GeminiView): GeminiPiece | null {
+  const order = Object.keys(run.episodes);
+  const pieces = Object.values(run.pieces).filter((piece) => view.covers(piece.episodeId));
+  pieces.sort((a, b) => (order.indexOf(a.episodeId) - order.indexOf(b.episodeId)) || a.piece - b.piece);
+  return pieces[0] ?? null;
+}
+
+function pieceText(run: SearchRun, piece: GeminiPiece, view: GeminiView): string {
+  const total = run.episodes[piece.episodeId]?.pieces;
+  const where = `${view.episodeName(piece.episodeId)}, part ${piece.piece}${total ? ` of ${total}` : ""}`;
+  const elapsed = Math.floor((view.now - piece.since) / 1000);
+  const took = elapsed >= 1 ? `, ${formatElapsed(elapsed)}` : "";
+  switch (piece.stage) {
+    case "building":
+      return `Preparing the video of ${where}${took}`;
+    case "built":
+    case "kept":
+      return `Video ready for ${where}`;
+    case "pacing":
+      return `${geminiWaitText({ reason: "pace", seconds: 0 })} (${where})`;
+    case "retry":
+      return `${geminiWaitText({ reason: piece.kind ?? "server", seconds: 0 })} (${where})`;
+    case "sending":
+      return `Sending ${where} to Google${took}`;
+    case "reading":
+      return `Reading the answers for ${where}`;
+    default:
+      return `Waiting for Google's answers on ${where}${took}`;
+  }
+}
+
+/** The status of a Gemini search that only waits for scenes right now. */
+export function geminiScenesLine(view: GeminiView, paused: boolean): string {
+  const { waiting } = view;
+  const busy = waiting.find((episode) => episode.status === "detecting");
+  if (busy) {
+    const percent = busy.percent == null ? "" : `, ${Math.floor(busy.percent)}%`;
+    return `Finding scenes in ${view.episodeName(busy.id)}${percent}. The search goes on once they are found.`;
+  }
+  const names = waiting.length === 1 ? view.episodeName(waiting[0].id) : `${waiting.length} episodes`;
+  const whose = waiting.length === 1 ? "its" : "their";
+  return paused
+    ? `Paused: ${names} still need${waiting.length === 1 ? "s" : ""} ${whose} scenes. Press Resume above the list to go on.`
+    : `Waiting to find the scenes of ${names}`;
+}
+
+/** The status line of a Gemini search: while it runs, and once it ended. It
+ * always says something, except when the error message says it all. */
+export function geminiSearchLine(run: SearchRun, scoredCount: number, view?: GeminiView): string | null {
+  const parts = Object.entries(run.episodes).filter(([episodeId]) => !view || view.covers(episodeId)).map(([, e]) => e);
   const checked = parts.reduce((sum, e) => sum + e.done, 0);
   const total = parts.reduce((sum, e) => sum + e.total, 0);
   if (run.running) {
+    const piece = view ? currentPiece(run, view) : null;
+    if (view && piece) return `${pieceText(run, piece, view)}. ${checked} of ${total} scenes checked.`;
     if (run.wait) return `${geminiWaitText(run.wait)}. ${checked} of ${total} scenes checked.`;
+    if (run.replayOnly) return total > 0 ? `Showing saved answers, ${checked} of ${total} scenes` : "Reading the saved answers";
     return total > 0 ? `Asking Gemini, ${checked} of ${total} scenes checked` : "Starting the search";
   }
   if (run.error) return null;
-  if (run.noReadyEpisodes) {
-    if (run.waitingEpisodes === 0) return "No episode to search. Add episodes under Episodes.";
-    return run.replayOnly
-      ? "No episode has its scenes yet. Press Search once they do."
-      : "No episode has its scenes yet. The search starts as soon as one does.";
+  if (run.cancelled) {
+    return scoredCount > 0
+      ? `Cancelled. ${scoredCount} scenes checked, and their answers are saved.`
+      : "Cancelled before any scene was checked.";
   }
-  if (run.elapsedSeconds == null) return null;
+  if (run.noReadyEpisodes) {
+    if (view?.waiting.length) return "No episode has its scenes yet. Press Search once they do.";
+    return run.episodeErrors.length > 0 || view?.failed.length
+      ? "None of the ticked episodes could be searched."
+      : "No episode to search. Add or tick episodes under Episodes.";
+  }
+  if (run.elapsedSeconds == null) {
+    return scoredCount > 0 ? `${scoredCount} scenes checked.` : "Nothing checked yet. Press Search to ask Google.";
+  }
   if (run.requests === 0 && (run.replayedPieces ?? 0) > 0) {
     return run.unanswered
       ? `${scoredCount} scenes from saved answers, ${run.unanswered} still need answers. Press Search to ask Google.`
@@ -550,18 +698,22 @@ export function geminiSearchLine(run: SearchRun, scoredCount: number): string | 
 
 /** Problems of a Gemini run that did not stop it: parts or episodes left out,
  * and episodes still waiting for their scenes. */
-export function geminiRunNotes(run: SearchRun, episodeName: (episodeId: string) => string): string[] {
+export function geminiRunNotes(run: SearchRun, view: GeminiView): string[] {
   const notes: string[] = [];
   if (run.failedPieces > 0) {
     const parts = run.failedPieces === 1 ? "1 part of an episode" : `${run.failedPieces} parts of episodes`;
     notes.push(`${parts} could not be checked${run.pieceError ? ` (${run.pieceError.replace(/\.$/, "")})` : ""}. Press Search again to retry ${run.failedPieces === 1 ? "it" : "them"}.`);
   }
-  for (const item of run.episodeErrors) notes.push(`${episodeName(item.episodeId)} was left out: ${item.message}`);
-  if (run.waitingEpisodes > 0 && !run.noReadyEpisodes) {
-    const one = run.waitingEpisodes === 1;
-    notes.push(run.replayOnly
-      ? `${run.waitingEpisodes} episode${one ? " does" : "s do"} not have ${one ? "its" : "their"} scenes yet.`
-      : `${run.waitingEpisodes} episode${one ? " is" : "s are"} still waiting for ${one ? "its" : "their"} scenes and will be searched when ready.`);
+  const leftOut = new Map(run.episodeErrors.filter((item) => view.covers(item.episodeId)).map((item) => [item.episodeId, item.message]));
+  for (const episode of view.failed) leftOut.set(episode.id, episode.error || "Its scenes could not be found.");
+  for (const [episodeId, message] of leftOut) notes.push(`${view.episodeName(episodeId)} was left out: ${message}`);
+  const waiting = view.waiting.length;
+  // With nothing else to report, the status line already says it.
+  if (waiting > 0 && !run.noReadyEpisodes && (run.running || !view.live)) {
+    const one = waiting === 1;
+    notes.push(view.live
+      ? `${waiting} episode${one ? " is" : "s are"} still waiting for ${one ? "its" : "their"} scenes and will be searched when ready.`
+      : `${waiting} episode${one ? " does" : "s do"} not have ${one ? "its" : "their"} scenes yet.`);
   }
   return notes;
 }

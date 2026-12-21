@@ -1,4 +1,4 @@
-import type { CharClipLine, CharJunkReason } from "../../types/charsearch";
+import type { CharClipLine, CharEpisode, CharJunkReason } from "../../types/charsearch";
 import {
   characterScore,
   deviceLabel,
@@ -6,9 +6,11 @@ import {
   formatDuration,
   geminiCounts,
   geminiCutoff,
+  geminiEpisodes,
   geminiMatched,
   geminiQuestions,
   geminiRunNotes,
+  geminiScenesLine,
   geminiSearchLine,
   geminiSearchName,
   geminiTags,
@@ -26,6 +28,7 @@ import {
   visibleResults,
   type CastMember,
   type GeminiJoin,
+  type GeminiView,
   type SceneResult,
 } from "./charSearchResults";
 
@@ -372,8 +375,16 @@ describe("face must be visible", () => {
 });
 
 describe("Gemini route", () => {
-  const fold = (lines: Array<{ type: string; [key: string]: unknown }>) =>
-    lines.reduce(reduceSearchLine, newSearchRun("s1", 0));
+  const fold = (lines: Array<{ type: string; [key: string]: unknown }>, now = 0) =>
+    lines.reduce((run, item) => reduceSearchLine(run, item, now), newSearchRun("s1", 0));
+  const episode = (id: string, extra: Partial<CharEpisode> = {}): CharEpisode => ({
+    id, path: `C:\\${id}.mkv`, name: `${id}.mkv`, addedAt: 1, ready: false, sceneCount: null, scenesFound: null,
+    scanSeconds: null, scanDevice: null, status: "waiting", percent: null, message: null, device: null, error: null, ...extra,
+  });
+  const NAMES: Record<string, string> = { "ep-a": "E01", "ep-b": "E02", "ep-c": "E03" };
+  const viewOf = (extra: Partial<GeminiView> = {}): GeminiView => ({
+    episodeName: (id) => NAMES[id] ?? "?", covers: () => true, waiting: [], failed: [], live: true, now: 0, ...extra,
+  });
 
   it("shows the per-minute wait and clears it on the next progress", () => {
     let run = fold([
@@ -393,7 +404,7 @@ describe("Gemini route", () => {
 
   it("keeps going after a failed part or episode and says so", () => {
     const run = fold([
-      { type: "started", searchId: "s1", episodeCount: 2, waitingEpisodes: 1 },
+      { type: "started", searchId: "s1", episodeCount: 2 },
       { type: "piece-error", searchId: "s1", episodeId: "ep-a", message: "Google had a problem." },
       { type: "piece-error", searchId: "s1", episodeId: "ep-a", message: "Google had a problem." },
       { type: "episode-error", searchId: "s1", episodeId: "ep-b", message: "The episode file could not be read." },
@@ -404,12 +415,85 @@ describe("Gemini route", () => {
     expect(run.error).toBeNull();
     expect(run.failedPieces).toBe(2);
     expect(run.episodeErrors).toHaveLength(1);
-    expect(geminiRunNotes(run, (id) => (id === "ep-b" ? "S01E02" : "?"))).toEqual([
+    const failedScan = episode("ep-c", { status: "error", error: "Scene detection failed." });
+    const view = viewOf({ live: false, waiting: [episode("ep-d")], failed: [failedScan] });
+    expect(geminiRunNotes(run, view)).toEqual([
       "2 parts of episodes could not be checked (Google had a problem). Press Search again to retry them.",
-      "S01E02 was left out: The episode file could not be read.",
+      "E02 was left out: The episode file could not be read.",
+      "E03 was left out: Scene detection failed.",
+      "1 episode does not have its scenes yet.",
+    ]);
+    // Unticked since: no word about it any more.
+    expect(geminiRunNotes(run, viewOf({ covers: () => false, live: false }))).toHaveLength(1);
+    expect(geminiSearchLine(run, 12)).toBe("12 scenes checked. The search took 1 min 15 s.");
+  });
+
+  it("tells a waiting episode from one that can never be searched", () => {
+    const list = [
+      episode("ep-a", { scenesFound: 40 }),
+      episode("ep-b"),
+      episode("ep-c", { status: "error", error: "The episode file is missing. Was it moved or renamed?" }),
+      episode("ep-d"),
+    ];
+    const { waiting, failed } = geminiEpisodes(list, new Set(["ep-d"]));
+    expect(waiting.map((e) => e.id)).toEqual(["ep-b"]);
+    expect(failed.map((e) => e.id)).toEqual(["ep-c"]);
+    const run = fold([{ type: "started", searchId: "s1", episodes: [{ episodeId: "ep-a", scenes: 40, pieces: 2 }] }]);
+    expect(geminiRunNotes(run, viewOf({ waiting, failed }))).toEqual([
+      "E03 was left out: The episode file is missing. Was it moved or renamed?",
       "1 episode is still waiting for its scenes and will be searched when ready.",
     ]);
-    expect(geminiSearchLine(run, 12)).toBe("12 scenes checked. The search took 1 min 15 s.");
+  });
+
+  it("says which part is where, for how long, and how far the search is", () => {
+    const started = {
+      type: "started", searchId: "s1",
+      episodes: [{ episodeId: "ep-a", scenes: 100, pieces: 3 }, { episodeId: "ep-b", scenes: 300, pieces: 12 }],
+    };
+    const stage = (episodeId: string, piece: number, name: string, extra = {}) =>
+      ({ type: "stage", searchId: "s1", stage: name, episodeId, piece, ...extra });
+    const say = (lines: Array<{ type: string; [key: string]: unknown }>, extra: Partial<GeminiView> = {}) =>
+      geminiSearchLine(fold([started, ...lines], 1000), 0, viewOf({ now: 15_000, ...extra }));
+    expect(say([stage("ep-a", 1, "building")])).toBe("Preparing the video of E01, part 1 of 3, 14 s. 0 of 400 scenes checked.");
+    expect(say([stage("ep-a", 1, "sending")])).toBe("Sending E01, part 1 of 3 to Google, 14 s. 0 of 400 scenes checked.");
+    // The first part still on its way is the one named, not the newest line.
+    expect(say([stage("ep-b", 4, "waiting"), stage("ep-a", 2, "waiting"), stage("ep-a", 3, "building")])).toBe(
+      "Waiting for Google's answers on E01, part 2 of 3, 14 s. 0 of 400 scenes checked.",
+    );
+    expect(say([
+      stage("ep-a", 2, "waiting"), stage("ep-a", 2, "finished"),
+      { type: "progress", searchId: "s1", episodeId: "ep-a", done: 100, total: 100 },
+      stage("ep-b", 4, "reading"),
+    ])).toBe("Reading the answers for E02, part 4 of 12. 100 of 400 scenes checked.");
+    expect(say([stage("ep-a", 1, "retry", { kind: "offline" })])).toBe(
+      "No connection to Google, trying again (E01, part 1 of 3). 0 of 400 scenes checked.",
+    );
+    expect(say([stage("ep-a", 1, "pacing")])).toContain("Waiting for Google's per-minute limit");
+    // An unticked episode counts for nothing, and its parts are not named.
+    expect(say([stage("ep-a", 1, "waiting"), stage("ep-b", 1, "waiting")], { covers: (id) => id === "ep-b" })).toBe(
+      "Waiting for Google's answers on E02, part 1 of 12, 14 s. 0 of 300 scenes checked.",
+    );
+    // Before the first part and between two: never blank.
+    expect(say([])).toBe("Asking Gemini, 0 of 400 scenes checked");
+  });
+
+  it("says what a search without any scenes yet is doing", () => {
+    const finding = episode("ep-b", { status: "detecting", percent: 45.6 });
+    expect(geminiScenesLine(viewOf({ waiting: [episode("ep-a"), finding] }), false)).toBe(
+      "Finding scenes in E02, 45%. The search goes on once they are found.",
+    );
+    expect(geminiScenesLine(viewOf({ waiting: [episode("ep-a")] }), false)).toBe("Waiting to find the scenes of E01");
+    expect(geminiScenesLine(viewOf({ waiting: [episode("ep-a"), episode("ep-b")] }), true)).toBe(
+      "Paused: 2 episodes still need their scenes. Press Resume above the list to go on.",
+    );
+  });
+
+  it("says that a search was cancelled and what it keeps", () => {
+    const run = fold([{ type: "started", searchId: "s1" }, { type: "cancelled", searchId: "s1" }]);
+    expect(run.running).toBe(false);
+    expect(geminiSearchLine(run, 0)).toBe("Cancelled before any scene was checked.");
+    expect(geminiSearchLine(run, 120)).toBe("Cancelled. 120 scenes checked, and their answers are saved.");
+    expect(reduceSearchLine(run, { type: "started", searchId: "s1" }).cancelled).toBe(false);
   });
 
   it("a new run starts with a clean slate of problems", () => {
@@ -443,13 +527,13 @@ describe("Gemini route", () => {
   });
 
   it("explains a run with no episode ready yet", () => {
-    const armed = fold([
-      { type: "done", searchId: "s1", noReadyEpisodes: true, waitingEpisodes: 2, replayOnly: false },
-    ]);
-    expect(geminiSearchLine(armed, 0)).toBe("No episode has its scenes yet. The search starts as soon as one does.");
-    expect(geminiRunNotes(armed, () => "?")).toEqual([]); // the status line already says it
-    const opened = fold([{ type: "done", searchId: "s1", noReadyEpisodes: true, waitingEpisodes: 2, replayOnly: true }]);
-    expect(geminiSearchLine(opened, 0)).toBe("No episode has its scenes yet. Press Search once they do.");
+    const opened = fold([{ type: "done", searchId: "s1", noReadyEpisodes: true, replayOnly: true }]);
+    const waiting = viewOf({ live: false, waiting: [episode("ep-a"), episode("ep-b")] });
+    expect(geminiSearchLine(opened, 0, waiting)).toBe("No episode has its scenes yet. Press Search once they do.");
+    expect(geminiRunNotes(opened, waiting)).toEqual([]); // the status line already says it
+    const failed = viewOf({ live: false, failed: [episode("ep-a", { status: "error", error: "x" })] });
+    expect(geminiSearchLine(opened, 0, failed)).toBe("None of the ticked episodes could be searched.");
+    expect(geminiSearchLine(opened, 0, viewOf({ live: false }))).toBe("No episode to search. Add or tick episodes under Episodes.");
   });
 
 });

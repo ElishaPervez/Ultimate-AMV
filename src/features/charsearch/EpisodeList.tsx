@@ -88,7 +88,8 @@ function RemovedScanRow({ scan, onDelete, onKeep }: { scan: RemovedScan; onDelet
 
 /**
  * The page's one episode list. Each row shows where its background scan is;
- * with a search open, the tick says whether that search covers the episode.
+ * the tick says whether the open search covers the episode or, on the Gemini
+ * route with no search open, whether the next search will send it.
  * News about one episode (its scan failed, it was removed and its saved scan
  * kept) sits on that episode's row, not in a banner over the page.
  */
@@ -96,7 +97,7 @@ export function EpisodeList({
   episodes,
   paused,
   route = "local",
-  searchOpen,
+  tickable,
   excluded,
   onAdd,
   onRemove,
@@ -113,7 +114,8 @@ export function EpisodeList({
   paused: boolean;
   /** The page's route: it decides what "ready" means for an episode. */
   route?: CharRoute;
-  searchOpen: boolean;
+  /** Each row has a tick box. */
+  tickable: boolean;
   excluded: Set<string>;
   onAdd: () => void;
   onRemove: (episodeId: string) => void;
@@ -166,9 +168,9 @@ export function EpisodeList({
           <div
             key={episode.id}
             role="listitem"
-            className={`charsearch-episode is-${usable ? "ready" : episode.status}${facesFailed ? " is-faces-failed" : ""}${searchOpen && !included ? " is-excluded" : ""}${galleryEpisodeId === episode.id ? " is-browsing" : ""}`}
+            className={`charsearch-episode is-${usable ? "ready" : episode.status}${facesFailed ? " is-faces-failed" : ""}${tickable && !included ? " is-excluded" : ""}${galleryEpisodeId === episode.id ? " is-browsing" : ""}`}
           >
-            {searchOpen && (
+            {tickable && (
               <input
                 type="checkbox"
                 className="charsearch-episode-tick"

@@ -1,18 +1,22 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { AlertTriangle, Search, TextSearch, Trash2 } from "lucide-react";
+import { AlertTriangle, Loader2, Search, TextSearch, Trash2 } from "lucide-react";
 import { isGeminiSearch, type CharSavedSearch } from "../../types/charsearch";
 
-/** Saved searches, newest first. Opening one replays its saved scores. A
- * search whose last run failed shows why, so its cards can be fixed. */
+/** Saved searches, newest first. Opening one replays its saved scores; one
+ * that is running is only shown. A search whose last run failed shows why,
+ * so its cards can be fixed. */
 export function SavedSearchList({
   searches,
   shownSearchId,
+  runningSearchId = null,
   shownMatches,
   onOpen,
   onDelete,
 }: {
   searches: CharSavedSearch[];
   shownSearchId: string | null;
+  /** The Gemini search still at work, shown or not. */
+  runningSearchId?: string | null;
   shownMatches: number | null;
   onOpen: (searchId: string) => void;
   onDelete: (searchId: string) => void;
@@ -61,6 +65,12 @@ export function SavedSearchList({
                   </span>
                 ) : (
                   <span>
+                    {search.id === runningSearchId && (
+                      <span className="charsearch-search-running">
+                        <Loader2 size={12} className="audio-spin" aria-hidden="true" />
+                        Running.{" "}
+                      </span>
+                    )}
                     {shown && shownMatches != null
                       ? `${gemini ? "Gemini, " : ""}${shownMatches} scene${shownMatches === 1 ? "" : "s"} shown`
                       : what}
