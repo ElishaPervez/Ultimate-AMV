@@ -108,6 +108,7 @@ pub(crate) static DEADFRAME_CHILD_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::
 // them and the app's close / the installer still take them down.
 pub(crate) static CHARSEARCH_SCAN_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 pub(crate) static CHARSEARCH_SEARCH_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+pub(crate) static CHARSEARCH_GEMINI_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 pub(crate) static CHARSEARCH_DETECT_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 pub(crate) static CHARSEARCH_GALLERY_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 pub(crate) static CHARSEARCH_KEYCHECK_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
@@ -305,6 +306,7 @@ fn prepare_for_update() -> Result<(), String> {
     kill_child_pid(&DEADFRAME_CHILD_PID);
     kill_child_pid(&CHARSEARCH_SCAN_PID);
     kill_child_pid(&CHARSEARCH_SEARCH_PID);
+    kill_child_pid(&CHARSEARCH_GEMINI_PID);
     kill_child_pid(&CHARSEARCH_DETECT_PID);
     kill_child_pid(&CHARSEARCH_GALLERY_PID);
     kill_child_pid(&CHARSEARCH_KEYCHECK_PID);
@@ -499,6 +501,7 @@ pub fn run() {
                 kill_child_pid(&DEADFRAME_CHILD_PID);
                 kill_child_pid(&CHARSEARCH_SCAN_PID);
                 kill_child_pid(&CHARSEARCH_SEARCH_PID);
+                kill_child_pid(&CHARSEARCH_GEMINI_PID);
                 kill_child_pid(&CHARSEARCH_DETECT_PID);
                 kill_child_pid(&CHARSEARCH_GALLERY_PID);
                 kill_child_pid(&CHARSEARCH_KEYCHECK_PID);

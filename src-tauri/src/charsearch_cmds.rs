@@ -28,7 +28,12 @@
 //!   Google's Gemini Decision 2 with the user's own key
 //!   (`charsearch_cli.py gemini`, backend amv_charsearch/gemini_video.py). A
 //!   Gemini search uses the scan queue's scene lists only: the scan job never
-//!   scores it, and it runs in the same search slot as an On this PC search.
+//!   scores it.
+//! - There are two search slots. State::view holds the job of the search shown
+//!   on the page (an On this PC search, or a saved Gemini search replaying its
+//!   saved answers); it ends when another search is shown. State::gemini holds
+//!   the one run that may ask Google. It belongs to the Search press, not to
+//!   what is shown, so looking at another search leaves it running.
 //! - The queue follows the route chosen on the page (State::gemini_route).
 //!   With Gemini chosen an episode needs its scenes and nothing else: no
 //!   character scan, no face check. "Scenes only" is never saved as a state:
@@ -63,8 +68,8 @@ use crate::gemini_key;
 use crate::{
     app_root, app_state_dir, apply_python_env, clear_child_pid, clip_cli_path, cmd, content_fingerprint, kill_child_pid,
     log_error, log_info, log_warn, python_exe_checked, short_stable_id, store_child_pid,
-    truncate_log_text, CHARSEARCH_DETECT_PID, CHARSEARCH_GALLERY_PID, CHARSEARCH_KEYCHECK_PID, CHARSEARCH_SCAN_PID,
-    CHARSEARCH_SEARCH_PID,
+    truncate_log_text, CHARSEARCH_DETECT_PID, CHARSEARCH_GALLERY_PID, CHARSEARCH_GEMINI_PID, CHARSEARCH_KEYCHECK_PID,
+    CHARSEARCH_SCAN_PID, CHARSEARCH_SEARCH_PID,
 };
 
 const LIBRARY_DIR: &str = "character_searches";
@@ -332,10 +337,29 @@ fn gemini_search_for_run(
     id
 }
 
+/// How many episodes a Gemini search would cover; an error when it is none.
+fn check_ticked(library: &Library, excluded: &[String]) -> Result<usize, String> {
+    match library.episodes.iter().filter(|e| !excluded.contains(&e.id)).count() {
+        0 if library.episodes.is_empty() => Err("Add an episode first.".to_string()),
+        0 => Err("Tick at least one episode to search.".to_string()),
+        ticked => Ok(ticked),
+    }
+}
+
+/// The search covers every episode in the list but these.
+fn set_excluded(library: &mut Library, search_id: &str, excluded: &[String]) {
+    let listed: Vec<String> =
+        library.episodes.iter().filter(|e| excluded.contains(&e.id)).map(|e| e.id.clone()).collect();
+    if let Some(search) = library.searches.iter_mut().find(|s| s.id == search_id) {
+        search.excluded_episodes = listed;
+    }
+}
+
 /// The job request for a Gemini search (backend gemini_video): the episodes
-/// with their scenes, the questions, and the development values (always empty
-/// in a release build, see `dev_settings`).
-fn gemini_request(search: &SavedSearch, episodes: Vec<Value>, full: bool, waiting: usize, dev: &DevSettings, tier: &str) -> Value {
+/// with their scenes, the ones left out with the reason, the questions, and
+/// the development values (always empty in a release build, see
+/// `dev_settings`).
+fn gemini_request(search: &SavedSearch, episodes: Vec<Value>, full: bool, left_out: &[Value], dev: &DevSettings, tier: &str) -> Value {
     json!({
         "searchId": search.id,
         "episodes": episodes,
@@ -345,7 +369,7 @@ fn gemini_request(search: &SavedSearch, episodes: Vec<Value>, full: bool, waitin
         "tier": tier,
         "pieceSeconds": dev.gemini_piece_seconds,
         "crf": dev.gemini_crf,
-        "waitingEpisodes": waiting,
+        "leftOut": left_out,
     })
 }
 
@@ -413,6 +437,87 @@ pub(crate) struct DevSettings {
     gemini_words_cutoff: Option<f64>,
 }
 
+/// The two search slots, see the top of this file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slot {
+    View,
+    Gemini,
+}
+
+impl Slot {
+    fn pid(self) -> &'static OnceLock<Mutex<Option<u32>>> {
+        match self {
+            Slot::View => &CHARSEARCH_SEARCH_PID,
+            Slot::Gemini => &CHARSEARCH_GEMINI_PID,
+        }
+    }
+}
+
+/// The job in one search slot.
+#[derive(Default)]
+struct SearchJob {
+    stdin: Option<Box<dyn Write + Send>>,
+    /// The search it runs, from the moment its episodes are chosen (the
+    /// process itself starts a little later).
+    running: Option<String>,
+    /// Moves on with every start and stop, so an older job goes silent.
+    generation: u64,
+    /// Commands given before the process was up; written as soon as it is.
+    queued: Vec<String>,
+}
+
+impl SearchJob {
+    /// Sends a command to the running job. False when it did not take it (no
+    /// job, or its process is gone).
+    fn tell(&mut self, command: &Value) -> bool {
+        if self.running.is_none() {
+            return false;
+        }
+        let line = format!("{command}\n");
+        match self.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).is_ok(),
+            None => {
+                self.queued.push(line);
+                true
+            }
+        }
+    }
+
+    /// The process is up: commands go straight to it, the queued ones first.
+    fn attach(&mut self, stdin: Option<Box<dyn Write + Send>>) {
+        self.stdin = stdin;
+        let queued = std::mem::take(&mut self.queued);
+        if let Some(stdin) = self.stdin.as_mut() {
+            for line in queued {
+                let _ = stdin.write_all(line.as_bytes());
+            }
+            let _ = stdin.flush();
+        }
+    }
+
+    /// The slot is taken for a run of this search. Returns its generation.
+    fn begin(&mut self, search_id: &str) -> u64 {
+        // The caller stopped the slot; this only matters if another start got
+        // in between, so that no job is ever left running unseen.
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"cancel\n").and_then(|_| stdin.flush());
+        }
+        self.generation += 1;
+        self.running = Some(search_id.to_string());
+        self.queued.clear();
+        self.generation
+    }
+
+    /// The run of `generation` is over (nothing happens when a newer one took the slot).
+    fn end(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.running = None;
+            self.stdin = None;
+            self.queued.clear();
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     loaded: bool,
@@ -420,13 +525,15 @@ struct State {
     live: HashMap<String, Live>,
     paused: bool,
     clip_mode: String,
+    /// The search shown on the page. Set by the user's own actions only.
     active_search: Option<String>,
     scanning: Option<String>,
     scan_cancel: bool,
     scan_stdin: Option<ChildStdin>,
-    search_stdin: Option<ChildStdin>,
-    search_running: Option<String>,
-    search_gen: u64,
+    /// The shown search's job.
+    view: SearchJob,
+    /// The run that may ask Google.
+    gemini: SearchJob,
     /// Episodes whose face check failed this session, with the reason. Not
     /// retried on its own (no endless loop when offline); Retry clears it.
     faces_failed: HashMap<String, String>,
@@ -437,15 +544,16 @@ struct State {
     /// The app is installing or repairing its Python parts: nothing of
     /// Character Search runs until it ends (its jobs use those parts).
     setup_running: bool,
-    /// The Gemini search the user pressed Search for this session. Episodes
-    /// it covers whose scenes are found later are searched too. Cleared by
-    /// Cancel, New search, opening a saved search and a failed run, so a
-    /// Gemini search never asks Google for more than the user asked for.
+    /// The Gemini search the user pressed Search for this session. Ticked
+    /// episodes whose scenes are found later are searched too. Cleared by
+    /// Cancel and a failed run, and once it has nothing left to do, by
+    /// looking at another search, so a Gemini search never asks Google for
+    /// more than the user asked for.
     gemini_armed: Option<String>,
     /// Episodes the current Gemini run covers.
     gemini_covered: HashSet<String>,
-    /// More episodes got their scenes while the Gemini run was going: run
-    /// again when it ends (saved answers are not sent again).
+    /// More episodes got their scenes, or were ticked again, while the Gemini
+    /// run was going: run again when it ends (saved answers are not sent again).
     gemini_pending: bool,
     /// The page's route is Gemini (your key): the queue only finds scenes.
     /// The page sends its route before anything is queued and on every change.
@@ -456,6 +564,19 @@ struct State {
     /// The episode being worked on is past finding its scenes (character scan
     /// or face check): work the Gemini route does not need.
     local_steps: bool,
+}
+
+impl State {
+    fn job(&mut self, slot: Slot) -> &mut SearchJob {
+        match slot {
+            Slot::View => &mut self.view,
+            Slot::Gemini => &mut self.gemini,
+        }
+    }
+
+    fn search(&self, search_id: &str) -> Option<&SavedSearch> {
+        self.library.searches.iter().find(|s| s.id == search_id)
+    }
 }
 
 /// A removed episode's saved scan, which the page offers to delete (about
@@ -801,7 +922,10 @@ fn snapshot(state: &State) -> Value {
         "searches": state.library.searches,
         "paused": state.paused,
         "activeSearchId": state.active_search,
-        "searchRunning": state.search_running,
+        "searchRunning": state.view.running,
+        // The Gemini search still at work, shown or not: asking Google
+        // ("running"), or waiting for the scenes of ticked episodes.
+        "geminiRun": gemini_live(state).map(|id| json!({ "searchId": id, "running": state.gemini.running.is_some() })),
         "scanningEpisodeId": state.scanning,
         "jobDevice": job_device(),
         "dev": if cfg!(debug_assertions) { Some(dev_settings()) } else { None },
@@ -825,7 +949,7 @@ pub(crate) fn hold_for_dependency_setup(app: &AppHandle) {
     with_state(|state| state.setup_running = true);
     log_info("charsearch.setup.hold", "Stopping character search while the app installs its parts", Value::Null);
     stop_current_scan();
-    if let Some(search_id) = stop_search_job() {
+    for search_id in stop_every_search() {
         emit_line(app, "search", json!({ "type": "error", "searchId": search_id, "message": SETUP_MESSAGE }));
     }
     kill_child_pid(&CHARSEARCH_GALLERY_PID);
@@ -1403,16 +1527,48 @@ enum Work {
     Faces(Episode),
 }
 
+/// The episode's scenes are not found yet and still can be (no error).
+fn awaits_scenes(state: &State, episode: &Episode) -> bool {
+    !episode.ready
+        && !state.scenes.contains_key(&episode.id)
+        && state.live.get(&episode.id).map(|l| l.stage != "error").unwrap_or(true)
+}
+
+/// The Gemini search the user pressed Search for waits for this episode's
+/// scenes (it is ticked, and nothing else holds it back).
+fn gemini_waits_for(state: &State, episode: &Episode) -> bool {
+    let armed = state.gemini_armed.as_deref().and_then(|id| state.search(id));
+    armed.is_some_and(|search| !search.excluded_episodes.contains(&episode.id)) && awaits_scenes(state, episode)
+}
+
+fn gemini_waiting(state: &State) -> bool {
+    state.library.episodes.iter().any(|episode| gemini_waits_for(state, episode))
+}
+
+/// The Gemini search that is still at work: its job runs, or it waits for the
+/// scenes of ticked episodes.
+fn gemini_live(state: &State) -> Option<String> {
+    let id = state.gemini_armed.as_ref()?;
+    (state.gemini.running.as_ref() == Some(id) || gemini_waiting(state)).then(|| id.clone())
+}
+
+/// The queue does only what a Gemini search needs: on the Gemini route, and
+/// as long as a running Gemini search waits for scenes while an On this PC
+/// search is shown (local scans take far longer and would hold it up).
+fn scenes_only(state: &State) -> bool {
+    state.gemini_route || gemini_waiting(state)
+}
+
 /// On this PC: every episode not scanned yet. Gemini: only those whose scenes
 /// are not found yet.
 fn needs_scan(state: &State, episode: &Episode) -> bool {
     !episode.ready
-        && !(state.gemini_route && state.scenes.contains_key(&episode.id))
+        && !(state.scenes.contains_key(&episode.id) && scenes_only(state))
         && state.live.get(&episode.id).map(|l| l.stage != "error").unwrap_or(true)
 }
 
 fn needs_faces(state: &State, episode: &Episode) -> bool {
-    !state.gemini_route && episode.ready && !episode.faces_done && !state.faces_failed.contains_key(&episode.id)
+    !scenes_only(state) && episode.ready && !episode.faces_done && !state.faces_failed.contains_key(&episode.id)
 }
 
 /// An episode's saved scene list was seen: a Gemini search can use it, and a
@@ -1443,7 +1599,7 @@ fn scenes_known(state: &mut State, episode_id: &str, mode: &str, count: u64, sav
     if saved {
         note_scenes(state, episode_id, mode, count);
     }
-    state.local_steps = !state.gemini_route;
+    state.local_steps = !scenes_only(state);
     state.local_steps
 }
 
@@ -1492,7 +1648,7 @@ fn apply_route(route: Option<&str>) {
 /// Scene Splitter) are ready at once, also while the queue is paused.
 fn find_saved_scenes(app: &AppHandle) {
     let (episodes, clip_mode) = with_state(|state| {
-        let wanted = state.gemini_route && !state.setup_running;
+        let wanted = scenes_only(state) && !state.setup_running;
         let episodes: Vec<Episode> = state
             .library
             .episodes
@@ -1525,15 +1681,17 @@ fn find_saved_scenes(app: &AppHandle) {
     }
 }
 
-/// Every episode still to scan comes first (new episodes become searchable
-/// sooner), then the face check of each scanned episode that lacks it: right
-/// after a new scan, or the one-time catch-up of older scans.
+/// Episodes a running Gemini search waits for come first, then every other
+/// episode still to scan (new episodes become searchable sooner), then the
+/// face check of each scanned episode that lacks it: right after a new scan,
+/// or the one-time catch-up of older scans.
 fn next_work(state: &State) -> Option<Work> {
     if state.paused || state.setup_running {
         return None;
     }
     let episodes = &state.library.episodes;
-    if let Some(episode) = episodes.iter().find(|e| needs_scan(state, e)) {
+    let awaited = episodes.iter().find(|e| gemini_waits_for(state, e));
+    if let Some(episode) = awaited.or_else(|| episodes.iter().find(|e| needs_scan(state, e))) {
         return Some(Work::Scan(episode.clone()));
     }
     episodes.iter().find(|e| needs_faces(state, e)).cloned().map(Work::Faces)
@@ -1829,6 +1987,15 @@ fn fail_faces(app: &AppHandle, episode_id: &str, message: String) {
     finish_scan(app, episode_id, Live::stage("ready"));
 }
 
+/// The shown search's scenes of an episode are replayed (saved scores, fast)
+/// once its face check ends, so they carry the new face flags. Gemini
+/// searches do not use faces, so a finished check never touches one.
+fn search_to_replay_after_faces(state: &State, episode_id: &str) -> Option<String> {
+    let active = state.search(state.active_search.as_deref()?)?;
+    let covered = !active.is_gemini() && !active.excluded_episodes.iter().any(|id| id == episode_id);
+    covered.then(|| active.id.clone())
+}
+
 /// The "no face visible" check of one scanned episode (`charsearch_cli.py
 /// faces`): the face model runs over the stills the scan saved. It runs in the
 /// scan's slot, so Pause, removing the episode, closing the app and updates
@@ -1919,15 +2086,7 @@ fn check_faces(app: &AppHandle, episode: Episode) {
                     }
                 }
                 save_library(&state.library);
-                // The open search's scenes of this episode are replayed (saved
-                // scores, fast) so they carry the new face flags.
-                let active = state.active_search.clone()?;
-                let covered = state
-                    .library
-                    .searches
-                    .iter()
-                    .any(|s| s.id == active && !s.excluded_episodes.contains(&episode.id));
-                covered.then_some(active)
+                search_to_replay_after_faces(state, &episode.id)
             });
             finish_scan(app, &episode.id, Live::stage("ready"));
             if let Some(search_id) = rerun {
@@ -1989,23 +2148,25 @@ fn stop_current_scan() {
 
 // -- searches ---------------------------------------------------------------------
 
-/// Stop the running search job: "cancel" on its stdin (it stops within about
+/// Stop the job in a search slot: "cancel" on its stdin (it stops within about
 /// 0.3 s), then a forced kill of that same process 1.5 s later in case it hung.
 /// The stopped run goes silent at once (the generation moves on), so its
 /// late "cancelled" or "stopped without a result" lines never reach the
 /// page. Returns the id of the search that was running, if any.
-fn stop_search_job() -> Option<String> {
+fn stop_search_job(slot: Slot) -> Option<String> {
     let (running, stopped) = with_state(|state| {
-        let running = state.search_stdin.is_some();
-        if let Some(stdin) = state.search_stdin.as_mut() {
+        let job = state.job(slot);
+        let running = job.stdin.is_some();
+        if let Some(stdin) = job.stdin.as_mut() {
             let _ = stdin.write_all(b"cancel\n");
             let _ = stdin.flush();
         }
-        state.search_stdin = None;
-        state.search_gen += 1;
-        (running, state.search_running.take())
+        let stopped = job.running.clone();
+        job.end(job.generation);
+        job.generation += 1;
+        (running, stopped)
     });
-    let pid = CHARSEARCH_SEARCH_PID.get().and_then(|m| m.lock().ok().and_then(|g| *g));
+    let pid = slot.pid().get().and_then(|m| m.lock().ok().and_then(|g| *g));
     if let (true, Some(pid)) = (running, pid) {
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(1500));
@@ -2015,8 +2176,34 @@ fn stop_search_job() -> Option<String> {
     stopped
 }
 
+/// Ends the Gemini search the user pressed Search for: its job stops and it
+/// asks for nothing more, also when it was only waiting for scenes. Returns
+/// its id when it was still at work, for the caller to say how it ended.
+fn stop_gemini_search() -> Option<String> {
+    let live = with_state(|state| {
+        let live = gemini_live(state);
+        state.gemini_armed = None;
+        state.gemini_pending = false;
+        live
+    });
+    stop_search_job(Slot::Gemini).or(live)
+}
+
+/// Stops both search slots. Returns every search that was at work.
+fn stop_every_search() -> Vec<String> {
+    let mut stopped: Vec<String> = stop_gemini_search().into_iter().collect();
+    stopped.extend(stop_search_job(Slot::View).filter(|id| !stopped.contains(id)));
+    stopped
+}
+
+fn emit_cancelled(app: &AppHandle, search_id: &str) {
+    emit_line(app, "search", json!({ "type": "cancelled", "searchId": search_id }));
+}
+
 /// What a search job's output means for the shell.
 enum SearchEvent {
+    /// A line for the app log only.
+    Log(Value),
     /// A line for the page.
     Line(Value),
     /// Its pictures were refused before anything was compared.
@@ -2041,13 +2228,14 @@ fn relay_search_lines(
     for line in lines {
         let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { continue };
         let kind = value.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        if kind == "log" {
-            continue;
-        }
         if matches!(kind.as_str(), "done" | "cancelled" | "error" | "search-error") {
             finished = true;
         }
         if !is_current() {
+            continue;
+        }
+        if kind == "log" {
+            send(SearchEvent::Log(value));
             continue;
         }
         scored_any = scored_any || kind == "clip";
@@ -2067,6 +2255,40 @@ fn relay_search_lines(
         send(SearchEvent::Line(value));
     }
     finished
+}
+
+/// What the app log keeps of a search job's line, if anything: every stage a
+/// Gemini piece goes through, every part or episode that failed with its
+/// reason, and how the run ended. The page's own lines (scenes, progress) are
+/// too many, and lines a job repeats for the page were logged the first time.
+fn logged_search_line(line: &Value) -> Option<(&'static str, String, bool)> {
+    if line.get("resent").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let part = || match line.get("piece").and_then(Value::as_u64) {
+        Some(piece) => format!(", part {piece}"),
+        None => String::new(),
+    };
+    match line.get("type").and_then(Value::as_str)? {
+        "stage" => {
+            let stage = line.get("stage").and_then(Value::as_str).unwrap_or("");
+            let failed = matches!(stage, "failed" | "retry" | "stopped");
+            Some(("charsearch.gemini.stage", format!("Gemini search: {stage}{}", part()), failed))
+        }
+        "piece-error" => Some(("charsearch.gemini.piece.error", format!("A part of an episode could not be checked{}", part()), true)),
+        "episode-error" => Some(("charsearch.search.episode.error", "An episode was left out of the search".to_string(), true)),
+        "error" | "search-error" => Some(("charsearch.search.error", "Character search failed".to_string(), true)),
+        "done" => Some(("charsearch.search.done", "Character search finished".to_string(), false)),
+        _ => None,
+    }
+}
+
+fn log_search_line(line: &Value) {
+    match logged_search_line(line) {
+        Some((code, message, true)) => log_warn(code, &message, line.clone()),
+        Some((code, message, false)) => log_info(code, &message, line.clone()),
+        None => {}
+    }
 }
 
 /// Records how a search's run ended: the reason it failed, or None once it
@@ -2105,28 +2327,23 @@ fn stop_scoring_refused_search(search_id: &str) {
     }
 }
 
-/// Run (or re-run) one saved search over every ready episode it covers, and
-/// make it the search the scan job scores live. A Gemini search goes to
-/// `start_gemini_job` instead: asking Google again only while the user's
-/// Search press of this session stands (see State::gemini_armed), else
-/// showing its saved answers only.
+/// Show one saved search and run it over every ready episode it covers; the
+/// scan job then scores it live. A Gemini search only shows its saved answers
+/// here: asking Google goes through `start_gemini_job` with `full`.
 fn start_search_job(app: &AppHandle, search_id: &str) {
-    let gemini = with_state(|state| {
-        is_gemini_search(state, search_id).then(|| state.gemini_armed.as_deref() == Some(search_id))
-    });
-    if let Some(full) = gemini {
-        return start_gemini_job(app, search_id, full);
+    if with_state(|state| is_gemini_search(state, search_id)) {
+        return start_gemini_job(app, search_id, false, true);
     }
-    stop_search_job();
+    stop_search_job(Slot::View);
     if with_state(|state| state.setup_running) {
         emit_line(app, "search", json!({ "type": "error", "searchId": search_id, "message": SETUP_MESSAGE }));
         emit_state(app);
         return;
     }
     let prepared = with_state(|state| {
-        let search = state.library.searches.iter().find(|s| s.id == search_id).cloned()?;
+        let search = state.search(search_id).cloned()?;
         state.active_search = Some(search.id.clone());
-        state.search_gen += 1;
+        let generation = state.view.begin(search_id);
         // A new run: an earlier failure no longer applies.
         if set_search_error(&mut state.library, search_id, None) {
             save_library(&state.library);
@@ -2138,7 +2355,7 @@ fn start_search_job(app: &AppHandle, search_id: &str) {
             .filter(|e| e.ready && !search.excluded_episodes.contains(&e.id))
             .cloned()
             .collect();
-        Some((search, episodes, state.search_gen, state.scanning.is_some()))
+        Some((search, episodes, generation, state.scanning.is_some()))
     });
     let Some((search, episodes, generation, scanning)) = prepared else { return };
     if scanning {
@@ -2168,6 +2385,7 @@ fn start_search_job(app: &AppHandle, search_id: &str) {
         kick_worker(app);
     }
     if items.is_empty() {
+        with_state(|state| state.view.end(generation));
         emit_line(app, "search", json!({ "type": "done", "searchId": search.id, "scored": 0, "noReadyEpisodes": true }));
         emit_state(app);
         return;
@@ -2178,19 +2396,19 @@ fn start_search_job(app: &AppHandle, search_id: &str) {
         "reference": { "characters": search.characters_payload() },
         "device": job_device(),
     });
-    with_state(|state| state.search_running = Some(search.id.clone()));
     emit_state(app);
     let app = app.clone();
-    thread::spawn(move || run_search_process(&app, &search.id, generation, "search", &request, None));
+    thread::spawn(move || run_search_process(&app, &search.id, Slot::View, generation, "search", &request, None));
 }
 
 /// Runs one search job (`charsearch_cli.py <subcommand>`, "search" or
-/// "gemini") to its end in the search slot, relaying its lines to the page
+/// "gemini") to its end in its search slot, relaying its lines to the page
 /// while the run is current. `gemini_key` goes into that one job's
 /// environment (a Gemini run that may ask Google).
 fn run_search_process(
     app: &AppHandle,
     search_id: &str,
+    slot: Slot,
     generation: u64,
     subcommand: &str,
     request: &Value,
@@ -2199,9 +2417,14 @@ fn run_search_process(
     // False once this run was replaced by a newer one or cancelled: from
     // then on nothing it prints reaches the page (it shares the search's
     // id, so its "stopped" lines would end the new run on the page).
-    let is_current = move || with_state(|state| state.search_gen == generation);
+    let is_current = move || with_state(|state| state.job(slot).generation == generation);
     let outcome = (|| -> Result<(), String> {
-        let request_path = write_request(&format!("search-{search_id}"), request)?;
+        if !is_current() {
+            return Ok(());
+        }
+        // Both slots can hold the same search (a run, and a replay of what it saved).
+        let name = if slot == Slot::Gemini { "gemini" } else { "search" };
+        let request_path = write_request(&format!("{name}-{search_id}"), request)?;
         let root = app_root()?;
         let request_arg = request_path.to_string_lossy().to_string();
         let mut command = charsearch_command(&charsearch_cli(&root), &[subcommand, "--request", &request_arg], false)?;
@@ -2210,15 +2433,15 @@ fn run_search_process(
         }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| format!("Could not start the search: {e}"))?;
-        store_child_pid(&CHARSEARCH_SEARCH_PID, child.id());
-        let stdin = child.stdin.take();
+        store_child_pid(slot.pid(), child.id());
+        let stdin = child.stdin.take().map(|stdin| Box::new(stdin) as Box<dyn Write + Send>);
         let current = with_state(|state| {
-            if state.search_gen == generation {
-                state.search_stdin = stdin;
-                true
-            } else {
-                false
+            let job = state.job(slot);
+            let current = job.generation == generation;
+            if current {
+                job.attach(stdin);
             }
+            current
         });
         if !current {
             let _ = child.kill();
@@ -2236,19 +2459,18 @@ fn run_search_process(
             SearchEvent::Refused => stop_scoring_refused_search(search_id),
             SearchEvent::Failed(message) => {
                 record_search_outcome(search_id, Some(message));
-                disarm_gemini(search_id);
+                disarm_gemini(slot, search_id);
             }
+            SearchEvent::Log(value) => log_info("charsearch.search.log", "Character search", value),
             SearchEvent::Line(value) => {
-                if value.get("type").and_then(Value::as_str) == Some("done") {
-                    log_info("charsearch.search.done", "Character search finished", value.clone());
-                }
+                log_search_line(&value);
                 emit_line(app, "search", value);
             }
         });
         let status = child.wait().map_err(|e| e.to_string())?;
-        let pid_matches = CHARSEARCH_SEARCH_PID.get().and_then(|m| m.lock().ok().and_then(|g| *g)) == Some(child.id());
+        let pid_matches = slot.pid().get().and_then(|m| m.lock().ok().and_then(|g| *g)) == Some(child.id());
         if pid_matches {
-            clear_child_pid(&CHARSEARCH_SEARCH_PID);
+            clear_child_pid(slot.pid());
         }
         let tail = tail.join().unwrap_or_default();
         // A run that was replaced or cancelled was stopped on purpose (and
@@ -2260,81 +2482,111 @@ fn run_search_process(
                 truncate_log_text(tail.trim())
             };
             record_search_outcome(search_id, Some(short_message(&message)));
-            disarm_gemini(search_id);
-            emit_line(app, "search", json!({ "type": "error", "searchId": search_id, "message": message }));
+            disarm_gemini(slot, search_id);
+            let line = json!({ "type": "error", "searchId": search_id, "message": message });
+            log_search_line(&line);
+            emit_line(app, "search", line);
         }
         Ok(())
     })();
     if let Err(error) = outcome {
         if is_current() {
             record_search_outcome(search_id, Some(short_message(&error)));
-            disarm_gemini(search_id);
-            emit_line(app, "search", json!({ "type": "error", "searchId": search_id, "message": error }));
+            disarm_gemini(slot, search_id);
+            let line = json!({ "type": "error", "searchId": search_id, "message": error });
+            log_search_line(&line);
+            emit_line(app, "search", line);
         }
     }
-    with_state(|state| {
-        if state.search_gen == generation {
-            state.search_running = None;
-            state.search_stdin = None;
-        }
-    });
+    with_state(|state| state.job(slot).end(generation));
     emit_state(app);
 }
 
 // -- the Gemini route ---------------------------------------------------------------
 
-/// The Gemini search stops asking Google by itself (Cancel, a failure, the
-/// user moved on). Does nothing for an On this PC search.
-fn disarm_gemini(search_id: &str) {
+/// The Gemini search stops asking Google by itself: its run failed. A replay
+/// of saved answers that failed (the other slot) changes nothing here.
+fn disarm_gemini(slot: Slot, search_id: &str) {
     with_state(|state| {
-        if state.gemini_armed.as_deref() == Some(search_id) {
+        if slot == Slot::Gemini && state.gemini_armed.as_deref() == Some(search_id) {
             state.gemini_armed = None;
             state.gemini_pending = false;
         }
     });
 }
 
-/// The episodes a Gemini search can ask about now, as job items: every one
-/// with a saved scene list, scanned on this PC or not. Also returns the ids
-/// whose file is there but whose scene list, once known, is gone.
-fn gemini_items(
-    app_data: &Path,
-    episodes: &[Episode],
-    clip_mode: &str,
-    known: &HashMap<String, u64>,
-) -> (Vec<Value>, Vec<String>) {
-    let mut items = Vec::new();
-    let mut gone = Vec::new();
+/// The ticked episodes of a Gemini search, sorted by what can be done now.
+#[derive(Default)]
+struct GeminiEpisodes {
+    /// Job items: every episode with a saved scene list, scanned on this PC or not.
+    items: Vec<Value>,
+    /// Their file is there but their scene list, once known, is gone.
+    gone: Vec<String>,
+    /// They cannot be searched, with the reason: their file is missing. (An
+    /// episode not in any list still waits for its scenes.)
+    left_out: Vec<Value>,
+}
+
+fn gemini_items(app_data: &Path, episodes: &[Episode], clip_mode: &str, known: &HashMap<String, u64>) -> GeminiEpisodes {
+    let mut sorted = GeminiEpisodes::default();
     for episode in episodes {
         if let Some((_, payload)) = episode_scene_list_in(app_data, episode, clip_mode) {
             let (scenes, fps) = scenes_for_job(&payload);
-            items.push(json!({ "episodeId": episode.id, "episode": tool_path(&episode.path), "scenes": scenes, "fps": fps }));
-        } else if (episode.ready || known.contains_key(&episode.id)) && Path::new(&episode.path).is_file() {
-            gone.push(episode.id.clone());
+            sorted.items.push(json!({ "episodeId": episode.id, "episode": tool_path(&episode.path), "scenes": scenes, "fps": fps }));
+        } else if episode.ready || known.contains_key(&episode.id) {
+            if Path::new(&episode.path).is_file() {
+                sorted.gone.push(episode.id.clone());
+            } else {
+                let message = "The episode file is missing. Was it moved or renamed?";
+                sorted.left_out.push(json!({ "episodeId": episode.id, "message": message }));
+            }
         }
     }
-    (items, gone)
+    sorted
 }
 
-/// Run a Gemini search over every episode it covers whose scenes are known
-/// (the scan queue finds them; Scene Splitter's saved lists count too).
+/// Drops the items of episodes unticked or removed since they were chosen.
+fn keep_ticked(state: &State, search_id: &str, items: &mut Vec<Value>) {
+    let ticked = |id: &str| {
+        state.library.episodes.iter().any(|e| e.id == id)
+            && state.search(search_id).is_some_and(|s| !s.excluded_episodes.iter().any(|e| e == id))
+    };
+    items.retain(|item| item["episodeId"].as_str().is_some_and(ticked));
+}
+
+/// Run a Gemini search over every ticked episode whose scenes are known (the
+/// scan queue finds them; Scene Splitter's saved lists count too).
 /// `full`: ask Google for every piece without a saved answer (the user
-/// pressed Search). Otherwise only saved answers are shown: opening a saved
-/// search never uploads or pays.
-fn start_gemini_job(app: &AppHandle, search_id: &str, full: bool) {
-    stop_search_job();
+/// pressed Search), in the Gemini slot. Otherwise only saved answers are
+/// shown, in the shown search's slot: opening a saved search never uploads
+/// or pays. `show`: it becomes the search shown on the page; false when a run
+/// goes on by itself, which never changes what the user is looking at.
+fn start_gemini_job(app: &AppHandle, search_id: &str, full: bool, show: bool) {
+    let slot = if full { Slot::Gemini } else { Slot::View };
+    stop_search_job(slot);
+    // A replay of the same search would only repeat what the run shows.
+    if full && with_state(|state| show || state.view.running.as_deref() == Some(search_id)) {
+        stop_search_job(Slot::View);
+    }
     if with_state(|state| state.setup_running) {
+        disarm_gemini(slot, search_id);
         emit_line(app, "search", json!({ "type": "error", "searchId": search_id, "message": SETUP_MESSAGE }));
         emit_state(app);
         return;
     }
     let prepared = with_state(|state| {
-        let search = state.library.searches.iter().find(|s| s.id == search_id).cloned()?;
-        state.active_search = Some(search.id.clone());
-        state.search_gen += 1;
-        state.gemini_pending = false;
-        if full && set_search_error(&mut state.library, search_id, None) {
-            save_library(&state.library);
+        let search = state.search(search_id).cloned()?;
+        if show {
+            state.active_search = Some(search.id.clone());
+        }
+        // From here on an untick reaches this run (see SearchJob::tell).
+        let generation = state.job(slot).begin(search_id);
+        if full {
+            state.gemini_pending = false;
+            state.gemini_covered.clear();
+            if set_search_error(&mut state.library, search_id, None) {
+                save_library(&state.library);
+            }
         }
         let episodes: Vec<Episode> = state
             .library
@@ -2343,19 +2595,15 @@ fn start_gemini_job(app: &AppHandle, search_id: &str, full: bool) {
             .filter(|e| !search.excluded_episodes.contains(&e.id))
             .cloned()
             .collect();
-        Some((search, episodes, state.search_gen, state.scanning.is_some(), state.clip_mode.clone(), state.scenes.clone()))
+        Some((search, episodes, generation, show && state.scanning.is_some(), state.clip_mode.clone(), state.scenes.clone()))
     });
-    let Some((search, episodes, generation, scanning, clip_mode, known)) = prepared else { return };
-    if scanning {
+    let Some((search, episodes, generation, tell_scan, clip_mode, known)) = prepared else { return };
+    if tell_scan {
         // The scan job scores On this PC searches only.
         write_to_scan(&json!({ "type": "set-search", "searchId": Value::Null }).to_string());
     }
-    let (items, gone) = match app_data_dir(app) {
-        Some(dir) => gemini_items(&dir, &episodes, &clip_mode, &known),
-        None => (Vec::new(), Vec::new()),
-    };
-    let covered: HashSet<String> =
-        items.iter().filter_map(|item| item["episodeId"].as_str().map(str::to_string)).collect();
+    let GeminiEpisodes { mut items, gone, left_out } =
+        app_data_dir(app).map(|dir| gemini_items(&dir, &episodes, &clip_mode, &known)).unwrap_or_default();
     if !gone.is_empty() {
         with_state(|state| {
             for id in gone.iter().filter(|id| state.scanning.as_ref() != Some(*id)).cloned().collect::<Vec<_>>() {
@@ -2365,79 +2613,183 @@ fn start_gemini_job(app: &AppHandle, search_id: &str, full: bool) {
         });
         kick_worker(app);
     }
-    // Episodes whose scenes are not found yet: the scan queue finds them,
-    // and a Search press of this session picks them up then.
-    let waiting = episodes.len() - items.len();
-    with_state(|state| {
-        if state.search_gen == generation {
-            state.gemini_covered = covered;
+    let (current, waiting) = with_state(|state| {
+        keep_ticked(state, search_id, &mut items);
+        let current = state.job(slot).generation == generation;
+        if current && full {
+            state.gemini_covered =
+                items.iter().filter_map(|item| item["episodeId"].as_str().map(str::to_string)).collect();
         }
+        if current && items.is_empty() {
+            state.job(slot).end(generation);
+        }
+        (current, full && gemini_waiting(state))
     });
-    if items.is_empty() {
-        emit_line(
-            app,
-            "search",
-            json!({
-                "type": "done",
-                "searchId": search.id,
-                "scored": 0,
-                "noReadyEpisodes": true,
-                "waitingEpisodes": waiting,
-                "replayOnly": !full,
-            }),
-        );
-        emit_state(app);
+    if !current {
         return;
     }
-    let request = gemini_request(&search, items, full, waiting, &dev_settings(), gemini_key::tier());
+    if items.is_empty() {
+        emit_state(app);
+        for left in &left_out {
+            let mut line = left.clone();
+            line["type"] = json!("episode-error");
+            line["searchId"] = json!(search.id);
+            log_search_line(&line);
+            emit_line(app, "search", line);
+        }
+        // Ticked episodes whose scenes are not found yet: the scan queue
+        // finds them, and the search starts then (see gemini_scenes_found).
+        if !waiting {
+            let line = json!({ "type": "done", "searchId": search.id, "scored": 0, "noReadyEpisodes": true, "replayOnly": !full });
+            emit_line(app, "search", line);
+        }
+        return;
+    }
+    let request = gemini_request(&search, items, full, &left_out, &dev_settings(), gemini_key::tier());
     let key = if full { gemini_key::read_key() } else { None };
-    with_state(|state| state.search_running = Some(search.id.clone()));
     emit_state(app);
     let app = app.clone();
     thread::spawn(move || {
-        run_search_process(&app, &search.id, generation, "gemini", &request, key);
-        gemini_follow_up(&app, &search.id, generation);
+        run_search_process(&app, &search.id, slot, generation, "gemini", &request, key);
+        if full {
+            gemini_follow_up(&app, &search.id, generation);
+        }
     });
 }
 
-/// After a Gemini run: episodes whose scenes were found while it ran are
-/// searched now (the finished pieces replay from their saved answers).
+/// What follows a finished Gemini run. True: run again for the episodes whose
+/// scenes were found, or which were ticked again, while it ran. With nothing
+/// left to do and another search shown, the Search press has been answered.
+fn after_gemini_run(state: &mut State, search_id: &str, generation: u64) -> bool {
+    if state.gemini.generation != generation || state.gemini_armed.as_deref() != Some(search_id) {
+        return false;
+    }
+    if std::mem::take(&mut state.gemini_pending) && !state.setup_running {
+        return true;
+    }
+    if state.active_search.as_deref() != Some(search_id) && !gemini_waiting(state) {
+        state.gemini_armed = None;
+    }
+    false
+}
+
 fn gemini_follow_up(app: &AppHandle, search_id: &str, generation: u64) {
-    let rerun = with_state(|state| {
-        let pending = std::mem::take(&mut state.gemini_pending);
-        pending
-            && !state.setup_running
-            && state.search_gen == generation
-            && state.gemini_armed.as_deref() == Some(search_id)
-            && state.active_search.as_deref() == Some(search_id)
-    });
-    if rerun {
-        start_gemini_job(app, search_id, true);
+    if with_state(|state| after_gemini_run(state, search_id, generation)) {
+        // The finished pieces replay from their saved answers.
+        start_gemini_job(app, search_id, true, false);
+    } else {
+        // The queue may go back to local scans now.
+        kick_worker(app);
+        emit_state(app);
     }
 }
 
-/// The scan queue found an episode's scenes. The Gemini search the user
-/// pressed Search for this session takes the episode in: now, or right
-/// after the run in progress.
-fn gemini_scenes_found(app: &AppHandle, episode_id: &str) {
-    let start = with_state(|state| {
-        let id = state.gemini_armed.clone()?;
-        if state.active_search.as_ref() != Some(&id) || state.gemini_covered.contains(episode_id) {
-            return None;
-        }
-        let search = state.library.searches.iter().find(|s| s.id == id)?;
-        if search.excluded_episodes.iter().any(|e| e == episode_id) {
-            return None;
-        }
-        if state.search_running.is_some() {
-            state.gemini_pending = true;
-            return None;
-        }
-        Some(id)
-    });
-    if let Some(id) = start {
-        start_gemini_job(app, &id, true);
+/// An episode's scenes are known now. The Gemini search to start for it:
+/// the one the user pressed Search for, when the episode is ticked in it.
+/// None when it is already covered or taken in right after the run in progress.
+fn take_in_episode(state: &mut State, episode_id: &str) -> Option<String> {
+    let id = state.gemini_armed.clone()?;
+    let ticked = state.search(&id).is_some_and(|s| !s.excluded_episodes.iter().any(|e| e == episode_id));
+    if !ticked || state.gemini_covered.contains(episode_id) {
+        return None;
     }
+    if state.gemini.running.is_some() {
+        state.gemini_pending = true;
+        return None;
+    }
+    Some(id)
+}
+
+fn gemini_scenes_found(app: &AppHandle, episode_id: &str) {
+    if let Some(id) = with_state(|state| take_in_episode(state, episode_id)) {
+        start_gemini_job(app, &id, true, false);
+    }
+}
+
+/// An episode was unticked in this search, or removed: the Gemini run in
+/// progress sends no further piece of it. False when the job could not be
+/// told (its process is ending); the caller then makes sure it is over.
+fn drop_from_gemini_run(state: &mut State, search_id: &str, episode_id: &str) -> bool {
+    if state.gemini.running.as_deref() != Some(search_id) {
+        return true;
+    }
+    state.gemini_covered.remove(episode_id);
+    state.gemini.tell(&json!({ "type": "drop-episode", "episodeId": episode_id }))
+}
+
+/// A Gemini job that can no longer be told what to leave out must not go on.
+fn end_deaf_gemini_job() {
+    log_warn("charsearch.gemini.deaf", "The Gemini job did not take a command; ending it", Value::Null);
+    kill_child_pid(&CHARSEARCH_GEMINI_PID);
+}
+
+/// What the shell does when the user opens a saved search.
+#[derive(Debug, PartialEq)]
+enum Open {
+    /// It is running and the page follows it: only show it.
+    Show,
+    /// It is running and the page does not know how far it is: the job
+    /// repeats where it stands.
+    Resend,
+    /// Show its saved results.
+    Run,
+}
+
+/// Opening a search never stops, restarts or disarms the one that is running.
+/// `followed`: the page already follows this search's run. A Gemini search
+/// that has nothing left to do stops being the one that asks Google.
+fn plan_open(state: &mut State, search_id: &str, followed: bool) -> Open {
+    let live = gemini_live(state);
+    if live.is_none() {
+        state.gemini_armed = None;
+        state.gemini_pending = false;
+    }
+    let asking = live.as_deref() == Some(search_id);
+    let viewing = state.view.running.as_deref() == Some(search_id);
+    if state.search(search_id).is_some() && (asking || viewing) {
+        state.active_search = Some(search_id.to_string());
+        if followed {
+            return Open::Show;
+        }
+        if asking && state.gemini.running.is_some() && state.gemini.tell(&json!({ "type": "resend" })) {
+            return Open::Resend;
+        }
+    }
+    Open::Run
+}
+
+/// What the shell does after an episode was ticked or unticked in a search.
+#[derive(Debug, PartialEq)]
+enum Ticked {
+    Nothing,
+    /// The shown search runs again (On this PC, or a replay of saved answers).
+    Show,
+    /// The Gemini search the user pressed Search for asks for the episode.
+    Ask,
+    /// The running Gemini job did not take the change.
+    EndJob,
+}
+
+fn tick_episode(state: &mut State, search_id: &str, episode_id: &str, included: bool) -> Ticked {
+    let Some(search) = state.library.searches.iter_mut().find(|s| s.id == search_id) else { return Ticked::Nothing };
+    let gemini = search.is_gemini();
+    search.excluded_episodes.retain(|id| id != episode_id);
+    if !included {
+        search.excluded_episodes.push(episode_id.to_string());
+        return if drop_from_gemini_run(state, search_id, episode_id) { Ticked::Nothing } else { Ticked::EndJob };
+    }
+    if !gemini {
+        return if state.active_search.as_deref() == Some(search_id) { Ticked::Show } else { Ticked::Nothing };
+    }
+    // An episode without its scenes joins once they are found.
+    let known = state.library.episodes.iter().any(|e| e.id == episode_id && (e.ready || state.scenes.contains_key(&e.id)));
+    if !known {
+        return Ticked::Nothing;
+    }
+    if state.gemini_armed.as_deref() == Some(search_id) {
+        return if take_in_episode(state, episode_id).is_some() { Ticked::Ask } else { Ticked::Nothing };
+    }
+    if state.active_search.as_deref() == Some(search_id) { Ticked::Show } else { Ticked::Nothing }
 }
 
 // -- commands -------------------------------------------------------------------
@@ -2502,6 +2854,7 @@ pub(crate) fn charsearch_add_episodes(
                 continue;
             }
             let id = format!("ep-{}", short_stable_id(&[&key, "charsearch-episode"]));
+            keep_from_unseen_gemini_search(state, &id);
             state.live.insert(id.clone(), Live::stage("waiting"));
             state.library.episodes.push(Episode { id, path, added_at: now_millis(), ..Episode::default() });
             added += 1;
@@ -2523,7 +2876,10 @@ pub(crate) fn charsearch_remove_episode(app: AppHandle, episode_id: String) -> V
         ensure_loaded(state);
         state.library.episodes.iter().find(|e| e.id == episode_id).cloned()
     });
-    let (was_scanning, remaining) = with_state(|state| {
+    let (was_scanning, remaining, told) = with_state(|state| {
+        let running = state.gemini.running.clone();
+        let told = running.is_none_or(|id| drop_from_gemini_run(state, &id, &episode_id));
+        state.gemini_covered.remove(&episode_id);
         state.library.episodes.retain(|e| e.id != episode_id);
         state.faces_failed.remove(&episode_id);
         state.scenes.remove(&episode_id);
@@ -2537,8 +2893,11 @@ pub(crate) fn charsearch_remove_episode(app: AppHandle, episode_id: String) -> V
         } else {
             true
         };
-        (scanning, state.library.clone())
+        (scanning, state.library.clone(), told)
     });
+    if !told {
+        end_deaf_gemini_job();
+    }
     if was_scanning {
         stop_current_scan();
     }
@@ -2551,6 +2910,16 @@ pub(crate) fn charsearch_remove_episode(app: AppHandle, episode_id: String) -> V
     with_state(|state| state.removed_scan = offer);
     emit_state(&app);
     with_state(|state| snapshot(state))
+}
+
+/// A new episode starts unticked in the Gemini search still at work when the
+/// page shows another search: its tick box is not on screen, so nothing of
+/// the episode goes to Google until the user ticks it there.
+fn keep_from_unseen_gemini_search(state: &mut State, episode_id: &str) {
+    let Some(armed) = state.gemini_armed.clone().filter(|id| state.active_search.as_ref() != Some(id)) else { return };
+    if let Some(search) = state.library.searches.iter_mut().find(|s| s.id == armed) {
+        search.excluded_episodes.push(episode_id.to_string());
+    }
 }
 
 /// Waits (up to `limit`) until no scan or face check is running for an
@@ -2645,7 +3014,9 @@ pub(crate) fn clear_saved_scans(app: &AppHandle) -> Result<(u64, u64), String> {
         !state.library.episodes.is_empty()
     });
     stop_current_scan();
-    stop_search_job();
+    for search_id in stop_every_search() {
+        emit_cancelled(app, &search_id);
+    }
     kill_child_pid(&CHARSEARCH_GALLERY_PID);
     stop_detect_server();
     let started = std::time::Instant::now();
@@ -3046,48 +3417,75 @@ pub(crate) fn charsearch_update_characters(
     Ok(with_state(|state| snapshot(state)))
 }
 
-/// Shows a saved search's results. A Gemini search only replays its saved
-/// answers here (nothing is sent to Google until the user presses Search).
-/// The page's route switch moves to the search's own route, and the queue
-/// follows the switch.
+/// Shows a saved search. One that is running is only shown (see `plan_open`;
+/// `followed`: the page already follows its run). Otherwise its saved results
+/// are, and a Gemini search only replays its saved answers here (nothing is
+/// sent to Google until the user presses Search). A running Gemini search
+/// goes on while another one is shown. The page's route switch moves to the
+/// search's own route, and the queue follows the switch.
 #[tauri::command]
-pub(crate) fn charsearch_open_search(app: AppHandle, search_id: String) -> Value {
-    let route = with_state(|state| {
+pub(crate) fn charsearch_open_search(app: AppHandle, search_id: String, followed: Option<bool>) -> Value {
+    let (route, plan, other_shown) = with_state(|state| {
         ensure_loaded(state);
-        state.gemini_armed = None;
-        state.gemini_pending = false;
-        let search = state.library.searches.iter().find(|s| s.id == search_id)?;
-        Some(if search.is_gemini() { GEMINI_ROUTE } else { "local" })
+        let route = state.search(&search_id).map(|s| if s.is_gemini() { GEMINI_ROUTE } else { "local" });
+        let plan = plan_open(state, &search_id, followed == Some(true));
+        let other_shown = state.view.running.as_ref().is_some_and(|id| id != &search_id);
+        (route, plan, other_shown)
     });
+    log_info("charsearch.search.open", "Saved search opened", json!({ "searchId": &search_id, "plan": format!("{plan:?}") }));
     apply_route(route);
-    start_search_job(&app, &search_id);
+    if plan == Open::Run {
+        start_search_job(&app, &search_id);
+    } else {
+        if other_shown {
+            stop_search_job(Slot::View);
+        }
+        if route == Some(GEMINI_ROUTE) {
+            write_to_scan(&json!({ "type": "set-search", "searchId": Value::Null }).to_string());
+        }
+    }
     kick_worker(&app);
     emit_state(&app);
     with_state(|state| snapshot(state))
 }
 
+/// Cancels one search, shown or not, running or still waiting for scenes
+/// (without an id: every one). Answers already received stay saved.
 #[tauri::command]
-pub(crate) fn charsearch_cancel_search(app: AppHandle) -> Value {
-    // A cancelled Gemini search does not start again when more scenes are found.
-    with_state(|state| {
-        state.gemini_armed = None;
-        state.gemini_pending = false;
+pub(crate) fn charsearch_cancel_search(app: AppHandle, search_id: Option<String>) -> Value {
+    let (asking, viewing) = with_state(|state| {
+        let wanted = |id: &Option<String>| search_id.is_none() || (id.is_some() && *id == search_id);
+        (wanted(&state.gemini_armed) || wanted(&state.gemini.running), wanted(&state.view.running))
     });
-    // The stopped job is silent from now on, so its end is said here.
-    if let Some(search_id) = stop_search_job() {
-        emit_line(&app, "search", json!({ "type": "cancelled", "searchId": search_id }));
+    // The stopped jobs are silent from now on, so their end is said here.
+    let mut stopped: Vec<String> = Vec::new();
+    if asking {
+        // A cancelled Gemini search does not start again when more scenes are found.
+        stopped.extend(stop_gemini_search());
     }
+    if viewing {
+        stopped.extend(stop_search_job(Slot::View).filter(|id| !stopped.contains(id)));
+    }
+    for id in &stopped {
+        log_info("charsearch.search.cancel", "Character search cancelled", json!({ "searchId": id }));
+        emit_cancelled(&app, id);
+    }
+    // The queue may go back to local scans now.
+    kick_worker(&app);
     emit_state(&app);
     with_state(|state| snapshot(state))
 }
 
+/// The page shows no search any more. A Gemini search still at work goes on.
 #[tauri::command]
 pub(crate) fn charsearch_new_search(app: AppHandle) -> Value {
-    stop_search_job();
+    stop_search_job(Slot::View);
     with_state(|state| {
         state.active_search = None;
-        state.gemini_armed = None;
-        state.gemini_pending = false;
+        if gemini_live(state).is_none() {
+            state.gemini_armed = None;
+            state.gemini_pending = false;
+        }
     });
     write_to_scan(&json!({ "type": "set-search", "searchId": Value::Null }).to_string());
     emit_state(&app);
@@ -3096,11 +3494,17 @@ pub(crate) fn charsearch_new_search(app: AppHandle) -> Value {
 
 #[tauri::command]
 pub(crate) fn charsearch_delete_search(app: AppHandle, search_id: String) -> Value {
-    let was_active = with_state(|state| {
+    let (was_active, asking) = with_state(|state| {
         ensure_loaded(state);
+        let is_it = |id: &Option<String>| id.as_deref() == Some(search_id.as_str());
+        (is_it(&state.active_search), is_it(&state.gemini_armed) || is_it(&state.gemini.running))
+    });
+    if asking {
+        stop_gemini_search();
+    }
+    with_state(|state| {
         state.library.searches.retain(|s| s.id != search_id);
         save_library(&state.library);
-        state.active_search.as_deref() == Some(search_id.as_str())
     });
     if was_active {
         return charsearch_new_search(app);
@@ -3109,6 +3513,9 @@ pub(crate) fn charsearch_delete_search(app: AppHandle, search_id: String) -> Val
     with_state(|state| snapshot(state))
 }
 
+/// Ticks or unticks an episode in a saved search. A running Gemini search is
+/// never started over for it: an unticked episode is dropped from the run at
+/// once, a ticked one is searched right after it.
 #[tauri::command]
 pub(crate) fn charsearch_set_episode_included(
     app: AppHandle,
@@ -3116,19 +3523,19 @@ pub(crate) fn charsearch_set_episode_included(
     episode_id: String,
     included: bool,
 ) -> Value {
-    let rerun = with_state(|state| {
+    let next = with_state(|state| {
         ensure_loaded(state);
-        let Some(search) = state.library.searches.iter_mut().find(|s| s.id == search_id) else { return false };
-        search.excluded_episodes.retain(|id| id != &episode_id);
-        if !included {
-            search.excluded_episodes.push(episode_id.clone());
-        }
+        let next = tick_episode(state, &search_id, &episode_id, included);
         save_library(&state.library);
-        included && state.active_search.as_deref() == Some(search_id.as_str())
+        next
     });
-    if rerun {
-        start_search_job(&app, &search_id);
+    match next {
+        Ticked::Nothing => {}
+        Ticked::Show => start_search_job(&app, &search_id),
+        Ticked::Ask => start_gemini_job(&app, &search_id, true, false),
+        Ticked::EndJob => end_deaf_gemini_job(),
     }
+    kick_worker(&app);
     emit_state(&app);
     with_state(|state| snapshot(state))
 }
@@ -3181,6 +3588,9 @@ pub(crate) fn charsearch_dev_set_gemini(
 /// mix. The shown Gemini search runs again when its questions are unchanged
 /// (only what was not answered yet is sent); otherwise a new saved search is
 /// made, which still pays only for questions never asked before.
+/// `excluded_episodes`: the episodes not ticked on the page. Only ticked ones
+/// are ever sent. Pressing Search for the search that already runs changes
+/// nothing; another Gemini search still at work is cancelled first.
 #[tauri::command]
 pub(crate) fn charsearch_start_gemini_search(
     app: AppHandle,
@@ -3189,6 +3599,7 @@ pub(crate) fn charsearch_start_gemini_search(
     queries: Vec<String>,
     clear_shots: bool,
     name: String,
+    excluded_episodes: Vec<String>,
 ) -> Result<Value, String> {
     // Gemini answers per question; Include / Exclude does not apply.
     let characters: Vec<SearchCharacter> = clean_characters(characters)
@@ -3201,16 +3612,29 @@ pub(crate) fn charsearch_start_gemini_search(
         return Err(NO_GEMINI_KEY.to_string());
     }
     let counts = json!({ "characters": characters.len(), "typed": queries.len() });
-    let id = with_state(|state| {
+    let started = with_state(|state| {
         ensure_loaded(state);
+        let ticked = check_ticked(&state.library, &excluded_episodes)?;
         let id = gemini_search_for_run(&mut state.library, search_id.as_deref(), characters, queries, clear_shots, &name);
+        if state.gemini_armed.as_ref() == Some(&id) && state.gemini.running.is_some() {
+            return Ok(None);
+        }
+        set_excluded(&mut state.library, &id, &excluded_episodes);
         save_library(&state.library);
-        state.gemini_armed = Some(id.clone());
-        id
-    });
-    log_info("charsearch.gemini.start", "Gemini search started", json!({ "searchId": &id, "questions": counts }));
+        Ok::<_, String>(Some((id, ticked)))
+    })?;
+    let Some((id, ticked)) = started else { return Ok(with_state(|state| snapshot(state))) };
+    if let Some(replaced) = stop_gemini_search().filter(|other| other != &id) {
+        emit_cancelled(&app, &replaced);
+    }
+    with_state(|state| state.gemini_armed = Some(id.clone()));
+    log_info(
+        "charsearch.gemini.start",
+        "Gemini search started",
+        json!({ "searchId": &id, "questions": counts, "episodes": ticked }),
+    );
     apply_route(Some(GEMINI_ROUTE));
-    start_gemini_job(&app, &id, true);
+    start_gemini_job(&app, &id, true, true);
     kick_worker(&app);
     emit_state(&app);
     Ok(with_state(|state| snapshot(state)))
@@ -3356,7 +3780,8 @@ mod tests {
         let search = library.searches.iter().find(|s| s.id == id).unwrap().clone();
         let episode = json!({ "episodeId": "e1", "episode": "C:\\ep.mkv", "scenes": [{ "index": 0, "start": 0.0, "end": 2.0 }], "fps": 23.976 });
         let dev = DevSettings { gemini_piece_seconds: Some(298.0), gemini_crf: Some(30), ..DevSettings::default() };
-        let request = gemini_request(&search, vec![episode.clone()], true, 2, &dev, "free");
+        let left_out = [json!({ "episodeId": "e2", "message": "The episode file is missing." })];
+        let request = gemini_request(&search, vec![episode.clone()], true, &left_out, &dev, "free");
         // The keys backend gemini_video.run_gemini_search reads.
         assert_eq!(request["searchId"], json!(id));
         assert_eq!(request["episodes"], json!([episode]));
@@ -3372,9 +3797,9 @@ mod tests {
         assert_eq!(request["tier"], json!("free"));
         assert_eq!(request["pieceSeconds"], json!(298.0));
         assert_eq!(request["crf"], json!(30));
-        assert_eq!(request["waitingEpisodes"], json!(2));
+        assert_eq!(request["leftOut"], json!(left_out));
         // Opening a saved search only replays; without dev values the job uses its defaults.
-        let opened = gemini_request(&search, Vec::new(), false, 0, &DevSettings::default(), "paid");
+        let opened = gemini_request(&search, Vec::new(), false, &[], &DevSettings::default(), "paid");
         assert_eq!(opened["replayOnly"], json!(true));
         assert!(opened["pieceSeconds"].is_null() && opened["crf"].is_null());
         assert_eq!(opened["tier"], json!("paid"));
@@ -3598,6 +4023,7 @@ mod tests {
         let mut events = Vec::new();
         let finished = relay_search_lines(lines.iter().map(|v| v.to_string()), &is_current, &mut |event| {
             events.push(match event {
+                SearchEvent::Log(_) => "log".to_string(),
                 SearchEvent::Line(value) => format!("line {}", value["type"].as_str().unwrap_or("")),
                 SearchEvent::Refused => "refused".to_string(),
                 SearchEvent::Failed(message) => format!("failed {message}"),
@@ -3610,10 +4036,10 @@ mod tests {
     fn a_replaced_search_run_goes_silent_so_its_end_never_reaches_the_new_run() {
         let clip = json!({ "type": "clip", "searchId": "s1" });
         let done = json!({ "type": "done", "searchId": "s1" });
-        // A normal run: every line goes to the page and it ends by itself.
+        // A normal run: every line goes to the page (log lines to the app log) and it ends by itself.
         let (finished, events) = relay(&[json!({ "type": "log" }), clip.clone(), clip.clone(), done.clone()], usize::MAX);
         assert!(finished);
-        assert_eq!(events, ["line clip", "line clip", "line done"]);
+        assert_eq!(events, ["log", "line clip", "line clip", "line done"]);
         // The user pressed Search again after one scene; the old run was stuck,
         // then printed "cancelled": nothing after the restart is passed on.
         let (finished, events) = relay(&[clip.clone(), clip.clone(), json!({ "type": "cancelled", "searchId": "s1" })], 1);
@@ -4083,11 +4509,12 @@ mod tests {
         state.library.episodes = vec![new_episode("one", &input), new_episode("two", &waiting.to_string_lossy())];
         scenes_known(&mut state, "one", "gpu", 2, true);
 
-        let (items, gone) = gemini_items(&app_data, &state.library.episodes, "gpu", &state.scenes);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["episodeId"], "one");
-        assert_eq!(items[0]["scenes"][1], json!({ "index": 1, "start": 4.2, "end": 9.0 }));
-        assert!(gone.is_empty(), "an episode still waiting for its scenes is not lost");
+        let sorted = gemini_items(&app_data, &state.library.episodes, "gpu", &state.scenes);
+        assert_eq!(sorted.items.len(), 1);
+        assert_eq!(sorted.items[0]["episodeId"], "one");
+        assert_eq!(sorted.items[0]["scenes"][1], json!({ "index": 1, "start": 4.2, "end": 9.0 }));
+        assert!(sorted.gone.is_empty(), "an episode still waiting for its scenes is not lost");
+        assert!(sorted.left_out.is_empty());
 
         // On this PC: the scan starts from the same list, also after the
         // engine setting changed in between.
@@ -4099,12 +4526,284 @@ mod tests {
 
         // The saved list was deleted: the episode goes back to the queue.
         fs::remove_dir_all(&app_data).unwrap();
-        let (items, gone) = gemini_items(&app_data, &state.library.episodes, "gpu", &state.scenes);
-        assert!(items.is_empty());
-        assert_eq!(gone, ["one"]);
+        let sorted = gemini_items(&app_data, &state.library.episodes, "gpu", &state.scenes);
+        assert!(sorted.items.is_empty() && sorted.left_out.is_empty());
+        assert_eq!(sorted.gone, ["one"]);
+
+        // The episode file itself is gone: left out with the reason, not
+        // "waiting for its scenes" for ever.
+        fs::remove_file(&found).unwrap();
+        let sorted = gemini_items(&app_data, &state.library.episodes, "gpu", &state.scenes);
+        assert!(sorted.items.is_empty() && sorted.gone.is_empty());
+        assert_eq!(
+            sorted.left_out,
+            [json!({ "episodeId": "one", "message": "The episode file is missing. Was it moved or renamed?" })]
+        );
+
         forget_scenes(&mut state, "one");
         assert_eq!(work_name(&state).as_deref(), Some("scan one"));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// What a job was told on its stdin.
+    #[derive(Clone, Default)]
+    struct Pipe(Arc<Mutex<Vec<u8>>>);
+
+    impl Pipe {
+        fn told(&self) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap().lines().map(str::to_string).collect()
+        }
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The pipe of a process that has ended.
+    struct BrokenPipe;
+
+    impl Write for BrokenPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The Gemini search "g" runs over the episodes "one" and "two" (scenes
+    /// known) and is shown. "other" is a second saved Gemini search, "l" an On
+    /// this PC one.
+    fn asking() -> (State, Pipe) {
+        let mut state = State { gemini_route: true, ..State::default() };
+        for id in ["one", "two"] {
+            state.library.episodes.push(new_episode(id, &format!(r"C:\{id}.mkv")));
+            state.scenes.insert(id.into(), 40);
+        }
+        for (id, route) in [("g", GEMINI_ROUTE), ("other", GEMINI_ROUTE), ("l", "")] {
+            state.library.searches.push(SavedSearch { id: id.into(), route: route.into(), ..SavedSearch::default() });
+        }
+        state.active_search = Some("g".into());
+        state.gemini_armed = Some("g".into());
+        state.gemini_covered = ["one".to_string(), "two".to_string()].into();
+        let pipe = Pipe::default();
+        state.gemini.begin("g");
+        state.gemini.attach(Some(Box::new(pipe.clone())));
+        (state, pipe)
+    }
+
+    fn live_id(state: &State) -> Option<String> {
+        snapshot(state)["geminiRun"]["searchId"].as_str().map(str::to_string)
+    }
+
+    #[test]
+    fn opening_the_running_gemini_search_only_shows_it() {
+        let (mut state, pipe) = asking();
+        let generation = state.gemini.generation;
+        // The page follows it already: nothing at all happens to the run.
+        assert_eq!(plan_open(&mut state, "g", true), Open::Show);
+        assert!(pipe.told().is_empty());
+        // A page that does not know how far it is gets the standing repeated.
+        assert_eq!(plan_open(&mut state, "g", false), Open::Resend);
+        assert_eq!(pipe.told(), [r#"{"type":"resend"}"#]);
+        assert_eq!(state.gemini.generation, generation, "not stopped or restarted");
+        assert_eq!(state.gemini.running.as_deref(), Some("g"));
+        assert_eq!(state.gemini_armed.as_deref(), Some("g"), "not disarmed");
+    }
+
+    #[test]
+    fn opening_another_search_leaves_the_running_one_alone() {
+        for other in ["other", "l"] {
+            let (mut state, pipe) = asking();
+            assert_eq!(plan_open(&mut state, other, false), Open::Run);
+            assert_eq!(state.gemini.running.as_deref(), Some("g"));
+            assert_eq!(state.gemini_armed.as_deref(), Some("g"));
+            assert!(pipe.told().is_empty());
+            // The other one takes the shown search's slot, and the page still
+            // hears which search is at work.
+            state.active_search = Some(other.into());
+            state.view.begin(other);
+            let seen = snapshot(&state);
+            assert_eq!(seen["searchRunning"], json!(other));
+            assert_eq!(seen["geminiRun"], json!({ "searchId": "g", "running": true }));
+            // And back: only shown.
+            assert_eq!(plan_open(&mut state, "g", true), Open::Show);
+            assert_eq!(state.active_search.as_deref(), Some("g"));
+        }
+    }
+
+    #[test]
+    fn opening_a_finished_gemini_search_never_asks_google_again() {
+        let (mut state, _) = asking();
+        state.gemini.end(state.gemini.generation);
+        assert_eq!(live_id(&state), None);
+        assert_eq!(plan_open(&mut state, "g", true), Open::Run);
+        assert_eq!(state.gemini_armed, None, "opening it only replays saved answers");
+    }
+
+    #[test]
+    fn an_unticked_or_removed_episode_is_dropped_from_the_run_without_a_restart() {
+        let (mut state, pipe) = asking();
+        let generation = state.gemini.generation;
+        assert_eq!(tick_episode(&mut state, "g", "two", false), Ticked::Nothing);
+        assert_eq!(pipe.told(), [r#"{"episodeId":"two","type":"drop-episode"}"#]);
+        assert_eq!(state.search("g").unwrap().excluded_episodes, ["two"]);
+        assert!(!state.gemini_covered.contains("two"));
+        assert_eq!((state.gemini.generation, state.gemini.running.is_some()), (generation, true));
+        // Removing an episode tells the run the same.
+        assert!(drop_from_gemini_run(&mut state, "g", "one"));
+        assert_eq!(pipe.told().len(), 2);
+        // Unticking in a search that is not the running one changes nothing in the run.
+        assert_eq!(tick_episode(&mut state, "other", "one", false), Ticked::Nothing);
+        assert_eq!(pipe.told().len(), 2);
+    }
+
+    #[test]
+    fn an_untick_before_the_job_is_up_is_not_lost() {
+        let (mut state, _) = asking();
+        // The run has chosen its episodes, but its process is not up yet.
+        state.gemini.begin("g");
+        assert_eq!(tick_episode(&mut state, "g", "two", false), Ticked::Nothing);
+        let pipe = Pipe::default();
+        state.gemini.attach(Some(Box::new(pipe.clone())));
+        assert_eq!(pipe.told(), [r#"{"episodeId":"two","type":"drop-episode"}"#]);
+        // Its request is filtered once more right before the process starts.
+        let mut items = vec![json!({ "episodeId": "one" }), json!({ "episodeId": "two" }), json!({ "episodeId": "gone" })];
+        keep_ticked(&state, "g", &mut items);
+        assert_eq!(items, [json!({ "episodeId": "one" })]);
+    }
+
+    #[test]
+    fn a_job_that_cannot_be_told_to_leave_an_episode_out_is_ended() {
+        let (mut state, _) = asking();
+        state.gemini.attach(Some(Box::new(BrokenPipe)));
+        assert_eq!(tick_episode(&mut state, "g", "two", false), Ticked::EndJob);
+    }
+
+    #[test]
+    fn ticking_an_episode_again_waits_for_the_run_in_progress() {
+        let (mut state, _) = asking();
+        let generation = state.gemini.generation;
+        tick_episode(&mut state, "g", "two", false);
+        // No restart: it is searched right after this run.
+        assert_eq!(tick_episode(&mut state, "g", "two", true), Ticked::Nothing);
+        assert_eq!(state.gemini.generation, generation);
+        assert!(state.gemini_pending);
+        state.gemini.end(generation);
+        assert!(after_gemini_run(&mut state, "g", generation));
+        assert!(!after_gemini_run(&mut state, "g", generation), "only once");
+        // Nothing runs: it is asked for right away.
+        state.gemini_covered.remove("two");
+        assert_eq!(tick_episode(&mut state, "g", "two", true), Ticked::Ask);
+        // A search the user did not press Search for only shows saved answers.
+        state.gemini_armed = None;
+        assert_eq!(tick_episode(&mut state, "g", "two", true), Ticked::Show);
+        // On this PC works as before.
+        state.active_search = Some("l".into());
+        assert_eq!(tick_episode(&mut state, "l", "two", true), Ticked::Show);
+        assert_eq!(tick_episode(&mut state, "l", "two", false), Ticked::Nothing);
+    }
+
+    #[test]
+    fn a_finished_face_check_never_touches_a_gemini_search() {
+        let (mut state, _) = asking();
+        assert_eq!(search_to_replay_after_faces(&state, "one"), None);
+        state.active_search = Some("l".into());
+        assert_eq!(search_to_replay_after_faces(&state, "one").as_deref(), Some("l"));
+        tick_episode(&mut state, "l", "one", false);
+        assert_eq!(search_to_replay_after_faces(&state, "one"), None);
+    }
+
+    #[test]
+    fn a_gemini_search_is_at_work_while_it_waits_for_scenes() {
+        let (mut state, _) = asking();
+        state.gemini.end(state.gemini.generation);
+        state.library.episodes.push(new_episode("three", r"C:\three.mkv"));
+        // Not one scene is known yet for it: at work, but no job runs.
+        assert_eq!(snapshot(&state)["geminiRun"], json!({ "searchId": "g", "running": false }));
+        assert_eq!(plan_open(&mut state, "g", true), Open::Show);
+        assert_eq!(state.gemini_armed.as_deref(), Some("g"));
+        // Its scenes cannot be found (the file is missing): it does not wait any more.
+        state.live.insert("three".into(), Live { error: Some("missing".into()), ..Live::stage("error") });
+        assert_eq!(live_id(&state), None);
+        state.live.clear();
+        // Unticked: the same.
+        tick_episode(&mut state, "g", "three", false);
+        assert_eq!(live_id(&state), None);
+        tick_episode(&mut state, "g", "three", true);
+        assert_eq!(live_id(&state).as_deref(), Some("g"));
+        // Its scenes are found: the search takes it in, whatever is shown.
+        state.active_search = Some("l".into());
+        state.scenes.insert("three".into(), 12);
+        assert_eq!(take_in_episode(&mut state, "three").as_deref(), Some("g"));
+        assert_eq!(take_in_episode(&mut state, "one"), None, "already covered");
+    }
+
+    #[test]
+    fn scenes_a_gemini_search_waits_for_come_before_local_scans() {
+        let (mut state, _) = asking();
+        state.library.episodes.push(new_episode("three", r"C:\three.mkv"));
+        // The user looks at an On this PC search meanwhile: "one" and "two"
+        // have scenes but no local scan, which would take far longer.
+        state.active_search = Some("l".into());
+        switch_route(&mut state, false);
+        assert_eq!(work_name(&state).as_deref(), Some("scan three"));
+        scenes_known(&mut state, "three", "gpu", 12, true);
+        assert_eq!(work_name(&state).as_deref(), Some("scan one"));
+    }
+
+    #[test]
+    fn a_finished_gemini_search_that_is_not_shown_stops_asking() {
+        let (mut state, _) = asking();
+        state.active_search = Some("l".into());
+        let generation = state.gemini.generation;
+        state.gemini.end(generation);
+        assert!(!after_gemini_run(&mut state, "g", generation));
+        assert_eq!(state.gemini_armed, None);
+        // An episode added while it is at work and not shown starts unticked there.
+        let (mut state, _) = asking();
+        keep_from_unseen_gemini_search(&mut state, "new");
+        assert!(state.search("g").unwrap().excluded_episodes.is_empty(), "its tick box is on screen");
+        state.active_search = Some("l".into());
+        keep_from_unseen_gemini_search(&mut state, "new");
+        assert_eq!(state.search("g").unwrap().excluded_episodes, ["new"]);
+    }
+
+    #[test]
+    fn a_gemini_search_covers_exactly_the_ticked_episodes() {
+        let (mut state, _) = asking();
+        let off = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(check_ticked(&state.library, &off(&["two", "not listed"])), Ok(1));
+        assert_eq!(check_ticked(&state.library, &off(&["one", "two"])).unwrap_err(), "Tick at least one episode to search.");
+        assert_eq!(check_ticked(&Library::default(), &[]).unwrap_err(), "Add an episode first.");
+        state.library.searches[0].excluded_episodes = off(&["one"]);
+        set_excluded(&mut state.library, "g", &off(&["two", "not listed"]));
+        assert_eq!(state.search("g").unwrap().excluded_episodes, ["two"]);
+    }
+
+    #[test]
+    fn the_app_log_keeps_stages_and_failure_reasons_only() {
+        let logged = |line: Value| logged_search_line(&line).map(|(_, message, warn)| (message, warn));
+        assert_eq!(
+            logged(json!({ "type": "stage", "stage": "waiting", "piece": 4 })),
+            Some(("Gemini search: waiting, part 4".to_string(), false))
+        );
+        assert_eq!(
+            logged(json!({ "type": "stage", "stage": "failed", "piece": 4, "reason": "Google answered 500" })),
+            Some(("Gemini search: failed, part 4".to_string(), true))
+        );
+        assert_eq!(logged(json!({ "type": "piece-error", "piece": 2, "message": "x" })).map(|l| l.1), Some(true));
+        assert_eq!(logged(json!({ "type": "stage", "stage": "waiting", "piece": 4, "resent": true })), None);
+        assert_eq!(logged(json!({ "type": "clip" })), None);
+        assert_eq!(logged(json!({ "type": "progress" })), None);
     }
 
     #[test]
