@@ -11,6 +11,7 @@ import {
   Library,
   Music2,
   RotateCcw,
+  ScanFace,
   ScrollText,
   Scissors,
   Settings,
@@ -66,6 +67,12 @@ const HOME_STAGES: HomeStage[] = [
         title: "Scene Splitter",
         description: "Detect every scene change in an episode and export the keepers.",
         icon: <Clapperboard {...ICON_PROPS} />,
+      },
+      {
+        id: "character-search",
+        title: "Character Search",
+        description: "Find every clip of a character across your episodes from a picture.",
+        icon: <ScanFace {...ICON_PROPS} />,
       },
       {
         id: "dead-frames",

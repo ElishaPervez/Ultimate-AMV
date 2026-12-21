@@ -71,6 +71,7 @@ describe('HomePanel', () => {
       'Downloader',
       'Tsukyio Vault',
       'Scene Splitter',
+      'Character Search',
       'Dead Frame Remover',
       'BG Remover',
       'Frame Interpolation',
@@ -99,6 +100,12 @@ describe('HomePanel', () => {
     const { onNavigate } = await renderHome()
     fireEvent.click(screen.getByText('Frame Interpolation'))
     expect(onNavigate).toHaveBeenCalledWith('interpolation')
+  })
+
+  it('opens Character Search from its card', async () => {
+    const { onNavigate } = await renderHome()
+    fireEvent.click(screen.getByRole('button', { name: /Character Search/ }))
+    expect(onNavigate).toHaveBeenCalledWith('character-search')
   })
 
   it('reaches Settings and Logs from the rail footer', async () => {
