@@ -480,11 +480,11 @@ describe("Gemini route", () => {
   it("says what a search without any scenes yet is doing", () => {
     const finding = episode("ep-b", { status: "detecting", percent: 45.6 });
     expect(geminiScenesLine(viewOf({ waiting: [episode("ep-a"), finding] }), false)).toBe(
-      "Finding scenes in E02, 45%. The search goes on once they are found.",
+      "Finding scenes in E02, 45%. Matching starts once they are found.",
     );
     expect(geminiScenesLine(viewOf({ waiting: [episode("ep-a")] }), false)).toBe("Waiting to find the scenes of E01");
     expect(geminiScenesLine(viewOf({ waiting: [episode("ep-a"), episode("ep-b")] }), true)).toBe(
-      "Paused: 2 episodes still need their scenes. Press Resume above the list to go on.",
+      "Paused: 2 episodes still need their scenes. Press Resume to go on.",
     );
   });
 

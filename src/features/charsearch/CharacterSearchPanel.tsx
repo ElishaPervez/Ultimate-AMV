@@ -839,7 +839,10 @@ export function CharacterSearchPanel({
   }
   // These very questions are being asked right now, for every ticked episode.
   const askingNow = geminiRoute && geminiDraftMatches && shownIsLive;
-  const geminiBusy = askingNow && unsearched.length === 0;
+  // Pause holds up the scenes some of them still need: Search lifts it.
+  const heldByPause = askingNow && Boolean(snapshot?.paused)
+    && episodes.some((e) => geminiRun!.episodes.includes(e.id) && e.status !== "error" && !episodeUsable(e, "gemini"));
+  const geminiBusy = askingNow && unsearched.length === 0 && !heldByPause;
   if (geminiRoute && canSearch && liveSearch && !askingNow) {
     cardsNote = `One Gemini search runs at a time: this one cancels "${liveSearch.name}". Its answers so far stay saved.`;
   }
@@ -847,6 +850,8 @@ export function CharacterSearchPanel({
   async function runSearch() {
     if (!canSearch || geminiBusy) return;
     if (askingNow && shownSearch) {
+      // The shell lifts the pause for a search it starts; this one goes on.
+      if (heldByPause) await actions.setPaused(false);
       // The search at work goes on, and takes these in right after.
       for (const episode of unsearched) await actions.setIncluded(shownSearch.id, episode.id, true);
       return;
@@ -948,6 +953,10 @@ export function CharacterSearchPanel({
   // (the Episodes tab already counts the ready ones).
   const waiting = unscanned.filter((e) => e.status !== "error");
   const canPause = waiting.length > 0 || unchecked.length > 0;
+  // "Recognising characters in E09" and ", 56%"
+  const busyLinker = busyEpisode?.status === "preparing" || (busyEpisode?.status === "faces" && busyEpisode.message) ? "for" : "in";
+  const busyWhat = busyEpisode ? `${stepLabel(busyEpisode)} ${busyLinker} ${episodeTag(busyEpisode.path)}` : "";
+  const busyPercent = busyEpisode?.percent == null ? "" : `, ${Math.floor(busyEpisode.percent)}%`;
   let scanLine: string | null = null;
   if (episodes.length === 0) scanLine = null;
   else if (snapshot?.setupRunning) scanLine = "Waiting while the app installs or repairs its parts";
@@ -957,11 +966,9 @@ export function CharacterSearchPanel({
     const scanned = episodes.filter((e) => e.ready);
     const position = faces ? scanned.filter((e) => e.facesDone).length + 1 : queuePosition;
     const count = faces ? scanned.length : episodes.length;
-    const percent = busyEpisode.percent == null ? "" : `, ${Math.floor(busyEpisode.percent)}%`;
     const elapsed = elapsedSeconds(busyEpisode, now);
-    const linker = busyEpisode.status === "preparing" || (faces && busyEpisode.message) ? "for" : "in";
     const resumed = busyEpisode.resumed ? "Resuming: " : "";
-    scanLine = `${resumed}${stepLabel(busyEpisode)} ${linker} ${episodeTag(busyEpisode.path)} (episode ${position} of ${count})${percent}${elapsed != null ? `, ${formatElapsed(elapsed)}` : ""}${scanDevice ? `, ${scanDevice}` : ""}`;
+    scanLine = `${resumed}${busyWhat} (episode ${position} of ${count})${busyPercent}${elapsed != null ? `, ${formatElapsed(elapsed)}` : ""}${scanDevice ? `, ${scanDevice}` : ""}`;
   } else if (geminiRoute && waiting.length > 0) {
     scanLine = `${snapshot?.paused ? "Paused, " : ""}${waiting.length} episode${waiting.length === 1 ? "" : "s"} waiting for ${waiting.length === 1 ? "its" : "their"} scenes`;
   } else if (snapshot?.paused && unscanned.length > 0) scanLine = `Scanning paused, ${unscanned.length} not scanned yet`;
@@ -992,11 +999,21 @@ export function CharacterSearchPanel({
       now,
     };
   }
-  /** A Gemini search's status, never blank while it is at work. Its job runs
-   * (asking Google, or showing saved answers), it waits for scenes, or it ended. */
+  /** Its job runs: asking Google, or showing saved answers. */
+  function geminiJobRuns(search: CharSavedSearch): boolean {
+    return (geminiRun?.searchId === search.id && geminiRun.running) || snapshot?.searchRunning === search.id;
+  }
+  /** It does nothing until the queue is resumed: only scenes are missing, and Pause holds them up. */
+  function geminiHeld(search: CharSavedSearch): boolean {
+    const view = geminiViewOf(search);
+    return Boolean(snapshot?.paused) && view.live && !geminiJobRuns(search)
+      && view.waiting.length > 0 && !view.waiting.some((e) => e.status === "detecting");
+  }
+  /** A Gemini search's status, never blank while it is at work. Its job runs,
+   * it waits for scenes, or it ended. */
   function geminiStatus(search: CharSavedSearch, itsRun: SearchRun | null, scored: number): string | null {
     const view = geminiViewOf(search);
-    const jobRuns = (view.live && geminiRun!.running) || snapshot?.searchRunning === search.id;
+    const jobRuns = geminiJobRuns(search);
     if (view.live && !jobRuns) return geminiScenesLine(view, Boolean(snapshot?.paused));
     if (!itsRun) return jobRuns ? "Asking Gemini" : null;
     // The next episode got its scenes and its job is starting: not finished yet.
@@ -1008,6 +1025,18 @@ export function CharacterSearchPanel({
   const searchRunning = shownIsGemini
     ? shownIsLive || Boolean(run?.running && snapshot?.searchRunning === shownSearch?.id)
     : Boolean(run?.running);
+  // On this PC: episodes of the shown search that Pause keeps from being scanned.
+  const held = shownSearch && !shownIsGemini && !geminiRoute && snapshot?.paused && !snapshot.setupRunning && !busyEpisode
+    && !shownSearch.error && !run?.error
+    ? waiting.filter((e) => !excluded.has(e.id))
+    : [];
+  const heldLine = held.length > 0
+    ? `Paused: ${held.length === 1 ? `${episodeTag(held[0].path)} is` : `${held.length} episodes are`} not scanned yet. Press Resume to go on.`
+    : null;
+  // The page shows a held search as paused everywhere: nothing spins or says it runs.
+  const shownHeld = Boolean(shownSearch && (shownIsGemini ? geminiHeld(shownSearch) : heldLine && !run?.running));
+  const liveHeld = Boolean(liveSearch && geminiHeld(liveSearch));
+  const heldIds = [shownHeld ? shownSearch!.id : null, liveHeld ? liveSearch!.id : null].filter((id) => id !== null);
   let searchLine: string | null = null;
   if (shownSearch && shownIsGemini) {
     searchLine = geminiStatus(shownSearch, run, scoredCount);
@@ -1019,19 +1048,40 @@ export function CharacterSearchPanel({
     } else if (run.error) {
       searchLine = null;
     } else if (run.noReadyEpisodes) {
-      searchLine = geminiRoute
+      searchLine = heldLine ?? (geminiRoute
         ? "No episode is scanned yet. Choose On this PC to scan them."
-        : "No episode is scanned yet. Matches appear here as episodes finish scanning.";
+        : "No episode is scanned yet. Matches appear here as episodes finish scanning.");
     } else if (run.elapsedSeconds != null) {
       // The search's own time; scenes scored live by a running scan are
       // counted with the rest but did not take part in that time.
       searchLine = `${scoredCount} scenes checked. The search took ${formatDuration(run.elapsedSeconds)}${runDevice ? ` ${runDevice}` : ""}.`;
     }
   }
-  const liveNote = shownSearch && !shownIsGemini && !geminiRoute && busyEpisode && !excluded.has(busyEpisode.id)
-    ? `${episodeTag(busyEpisode.path)} is still scanning; its matches appear as it goes.`
-    : null;
-  const geminiNotes = shownSearch && shownIsGemini && run ? geminiRunNotes(run, geminiViewOf(shownSearch)) : [];
+  const scansForShown = Boolean(shownSearch && !shownIsGemini && !geminiRoute && busyEpisode && !excluded.has(busyEpisode.id));
+  // Until scenes are really being checked, the empty middle says what the
+  // search is at, and the title and the notes leave it to the middle.
+  let middleLine: string | null = null;
+  if (shown.length === 0 && shownSearch && !shownHeld) {
+    if (searchRunning) {
+      const checking = Boolean(run?.running) && checked > 0 && (!shownIsGemini || geminiJobRuns(shownSearch));
+      if (!checking) middleLine = searchLine;
+    } else if (scansForShown && scoredCount === 0 && busyEpisode?.status !== "faces" && !run?.error && !shownSearch.error) {
+      const scoring = busyEpisode?.status === "scanning" && busyEpisode.step !== "stills";
+      middleLine = `${busyWhat}${busyPercent}. ${scoring ? "Its matches appear as it goes." : "Matching starts after that."}`;
+    }
+  }
+  const titleLine = middleLine ? null : searchLine;
+  const liveNote = scansForShown
+    ? middleLine ? null : `${episodeTag(busyEpisode!.path)} is still scanning; its matches appear as it goes.`
+    : searchLine === heldLine ? null : heldLine;
+  // With no job running, the status line already names what it waits for.
+  const geminiNotes = shownSearch && shownIsGemini && run
+    ? geminiRunNotes(
+      run,
+      { ...geminiViewOf(shownSearch), ...(shownIsLive && !geminiJobRuns(shownSearch) ? { waiting: [] } : {}) },
+      Boolean(snapshot?.paused),
+    )
+    : [];
   // Those the last run did take on have their own message (cancelled, failed, still need answers).
   const newcomers = unsearched.filter((episode) => !run?.episodes[episode.id]);
   if (newcomers.length > 0) {
@@ -1090,7 +1140,7 @@ export function CharacterSearchPanel({
               </React.Fragment>
             ))}
             <p>
-              {shownSearch
+              {shownSearch && scoredCount > 0
                 ? `${shown.length} of ${scoredCount} ${shownIsGemini ? "checked" : "scanned"} scenes match`
                 : "Higher shows fewer scenes, with fewer mistakes."}
             </p>
@@ -1173,19 +1223,19 @@ export function CharacterSearchPanel({
                   {canPause && (
                     <button
                       type="button"
-                      className="conversion-pick-btn charsearch-pause"
+                      className={`conversion-pick-btn ${snapshot?.paused ? "charsearch-status-show" : "charsearch-pause"}`}
                       aria-label={snapshot?.paused ? "Resume" : "Pause"}
                       title={snapshot?.paused ? "Resume scanning" : "Pause scanning"}
                       onClick={() => void actions.setPaused(!snapshot?.paused)}
                     >
-                      {snapshot?.paused ? <Play size={14} /> : <Pause size={14} />}
+                      {snapshot?.paused ? <><Play size={14} /> Resume</> : <Pause size={14} />}
                     </button>
                   )}
                 </div>
               )}
               {liveSearch && awayLine && (
-                <div className="charsearch-scan-status charsearch-away-status" role="group" aria-label={`Running search ${liveSearch.name}`}>
-                  <Loader2 size={13} className="audio-spin" aria-hidden="true" />
+                <div className="charsearch-scan-status charsearch-away-status" role="group" aria-label={`${liveHeld ? "Paused" : "Running"} search ${liveSearch.name}`}>
+                  {liveHeld ? <Pause size={13} aria-hidden="true" /> : <Loader2 size={13} className="audio-spin" aria-hidden="true" />}
                   <span title={awayLine}><strong>{liveSearch.name}</strong> {awayLine}</span>
                   <button
                     type="button"
@@ -1210,8 +1260,9 @@ export function CharacterSearchPanel({
               <SavedSearchList
                 searches={searches}
                 runningSearchId={geminiRun?.searchId ?? null}
+                heldSearchIds={heldIds}
                 shownSearchId={shownSearchId}
-                shownMatches={shownSearch ? shown.length : null}
+                shownMatches={shownSearch && scoredCount > 0 ? shown.length : null}
                 onOpen={(id) => void openSearch(id)}
                 onDelete={(id) => void actions.deleteSearch(id)}
               />
@@ -1294,7 +1345,7 @@ export function CharacterSearchPanel({
           <div className="charsearch-results-bar">
             <div className="charsearch-results-title">
               <strong>{shownSearch ? shownSearch.name : "No search open"}</strong>
-              <span title={searchLine ?? undefined}>{searchLine ?? (shownSearch ? "" : snapshot && episodes.length === 0
+              <span title={titleLine ?? undefined}>{titleLine ?? (shownSearch ? "" : snapshot && episodes.length === 0
                 ? "Add episodes under Episodes, then a picture under Characters."
                 : geminiRoute
                   ? "Add characters or words under Questions, then press Search."
@@ -1367,6 +1418,15 @@ export function CharacterSearchPanel({
               <div className="charsearch-grid-empty">
                 {!shownSearch ? (
                   <span>Found scenes appear here, {PER_ROW_WORDS[perRow]} to a row.</span>
+                ) : shownHeld && (shownIsGemini || scoredCount === 0) ? (
+                  <span>
+                    <Pause size={16} aria-hidden="true" /> <span>The search is paused</span>
+                    <button type="button" className="conversion-pick-btn" onClick={() => void actions.setPaused(false)}>
+                      <Play size={14} /> Resume
+                    </button>
+                  </span>
+                ) : middleLine ? (
+                  <span><Loader2 size={16} className="audio-spin" aria-hidden="true" /> {middleLine}</span>
                 ) : searchRunning ? (
                   <span><Loader2 size={16} className="audio-spin" aria-hidden="true" /> Looking for matches</span>
                 ) : scoredCount > 0 && cast && !cast.some((member) => member.role === "include") ? (

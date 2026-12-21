@@ -288,6 +288,68 @@ describe("CharacterSearchPanel", () => {
     });
   });
 
+  it("says in the middle what an On this PC search waits for until scenes are really checked", async () => {
+    await renderWithSearch();
+    const [, scanning] = snapshot().episodes;
+    const middle = () => document.querySelector(".charsearch-grid-empty") as HTMLElement;
+    const title = () => document.querySelector(".charsearch-results-title");
+    const at = (change: Partial<CharSearchSnapshot["episodes"][number]>) =>
+      act(() => dispatchTauriEvent("charsearch-state", snapshot({
+        episodes: [{ ...scanning, ...change }], activeSearchId: "s1", searches: [SEARCH],
+      })));
+    expect(middle()).toHaveTextContent("Starting the search");
+    sendLines([{ type: "done", searchId: "s1", scored: 0, noReadyEpisodes: true }]);
+    at({ status: "detecting", percent: 19.6 });
+    expect(middle()).toHaveTextContent("Finding scenes in E10, 19%. Matching starts after that.");
+    expect(title()).toHaveTextContent(/^Kaguya 2$/);
+    expect(document.querySelector(".charsearch-live-note")).toBeNull();
+    expect(screen.queryByText(/0 of 0|0 scenes shown/)).toBeNull();
+    at({ status: "scanning", step: "characters", percent: 56 });
+    expect(middle()).toHaveTextContent("Recognising characters in E10, 56%. Its matches appear as it goes.");
+    // Scenes are being checked, and none matches yet.
+    sendLines([clip("1", 10, 0.1, { episodeId: "ep-b" })]);
+    await waitFor(() => expect(middle()).toHaveTextContent(/^No scene passes this strictness/));
+    expect(screen.getByText("E10 is still scanning; its matches appear as it goes.")).toBeInTheDocument();
+  });
+
+  it("says when a pause holds up the scans an On this PC search waits for", async () => {
+    await renderWithSearch();
+    const [first, , last] = snapshot().episodes;
+    const shown = (paused: boolean, episodes: CharSearchSnapshot["episodes"], excludedEpisodes: string[] = []) =>
+      act(() => dispatchTauriEvent("charsearch-state", snapshot({
+        paused, episodes, scanningEpisodeId: null, activeSearchId: "s1", searches: [{ ...SEARCH, excludedEpisodes }],
+      })));
+    const title = () => document.querySelector(".charsearch-results-title");
+    const held = "Paused: E11 is not scanned yet. Press Resume to go on.";
+    const setPaused = vi.fn((_args: unknown) => snapshot({
+      episodes: [last], scanningEpisodeId: null, activeSearchId: "s1", searches: [SEARCH],
+    }));
+    mockInvoke("charsearch_set_paused", setPaused);
+    const middle = () => within(screen.getByRole("main", { name: "Found scenes" }));
+    const row = () => screen.getByRole("button", { name: /^Kaguya 2/ });
+    // No episode is scanned: the status line says it.
+    sendLines([{ type: "done", searchId: "s1", scored: 0, noReadyEpisodes: true }]);
+    shown(false, [last]);
+    expect(title()).toHaveTextContent("No episode is scanned yet. Matches appear here as episodes finish scanning.");
+    shown(true, [last]);
+    expect(title()).toHaveTextContent(held);
+    expect(row()).toHaveTextContent("Paused.");
+    expect(document.querySelector(".charsearch-panel .audio-spin")).toBeNull();
+    expect(within(sideColumn()).getByRole("button", { name: "Resume" })).toHaveTextContent("Resume");
+    expect(middle().getByText("The search is paused")).toBeInTheDocument();
+    fireEvent.click(middle().getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(setPaused).toHaveBeenCalledWith({ paused: false }));
+    await waitFor(() => expect(row()).not.toHaveTextContent("Paused."));
+    // Some are: their result stays, with the pause said under it.
+    sendLines([{ type: "started", searchId: "s1" }, clip("1", 10, 0.9), { type: "done", searchId: "s1", elapsedSeconds: 2.7 }]);
+    shown(true, [first, last]);
+    expect(title()).toHaveTextContent("1 scenes checked.");
+    expect(screen.getByText(held)).toBeInTheDocument();
+    // An episode the search leaves out does not hold it up.
+    shown(true, [first, last], ["ep-c"]);
+    expect(screen.queryByText(held)).toBeNull();
+  });
+
   it("fills the grid as scenes arrive and the slider only filters", async () => {
     await renderWithSearch();
     sendLines([
@@ -877,6 +939,8 @@ describe("CharacterSearchPanel, Gemini route", () => {
     geminiRun: { searchId: "g1", running: true, episodes: ["ep-a", "ep-b", "ep-c"] }, ...overrides,
   });
   const resultsTitle = () => document.querySelector(".charsearch-results-title") as HTMLElement;
+  /** The empty middle: it has the status until scenes are being checked. */
+  const emptyMiddle = () => document.querySelector(".charsearch-grid-empty") as HTMLElement;
 
   /** The page as it opens with saved searches, on the Gemini route. */
   async function openPage(state: CharSearchSnapshot) {
@@ -1033,13 +1097,144 @@ describe("CharacterSearchPanel, Gemini route", () => {
     const waitingState = (extra: Partial<CharSearchSnapshot>) =>
       act(() => dispatchTauriEvent("charsearch-state", running({ geminiRun: { searchId: "g1", running: false, episodes: ["ep-b", "ep-c"] }, ...extra })));
     waitingState({ episodes: [finding, waiting] });
-    expect(resultsTitle()).toHaveTextContent("Finding scenes in E10, 45%. The search goes on once they are found.");
+    expect(emptyMiddle()).toHaveTextContent("Finding scenes in E10, 45%. Matching starts once they are found.");
     waitingState({ episodes: [waiting], paused: true });
-    expect(resultsTitle()).toHaveTextContent("Paused: E11 still needs its scenes. Press Resume above the list to go on.");
+    expect(resultsTitle()).toHaveTextContent("Paused: E11 still needs its scenes. Press Resume to go on.");
     // Cancel is there all along.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(cancel).toHaveBeenCalledWith({ searchId: "g1" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull());
+  });
+
+  it("Search resumes a search that a pause holds up, without starting it over", async () => {
+    const { start } = await startMixedSearch();
+    const waiting = { ...snapshot().episodes[2], scenesFound: null };
+    const held = (paused: boolean) => running({
+      paused, scanningEpisodeId: null, episodes: [waiting], geminiRun: { searchId: "g1", running: false, episodes: ["ep-c"] },
+    });
+    const setPaused = vi.fn((_args: unknown) => held(false));
+    mockInvoke("charsearch_set_paused", setPaused);
+    act(() => dispatchTauriEvent("charsearch-state", held(false)));
+    expect(screen.getByRole("button", { name: "Search 1 episode again" })).toBeDisabled();
+    act(() => dispatchTauriEvent("charsearch-state", held(true)));
+    fireEvent.click(screen.getByRole("button", { name: "Search 1 episode again" }));
+    await waitFor(() => expect(setPaused).toHaveBeenCalledWith({ paused: false }));
+    await waitFor(() => expect(emptyMiddle()).toHaveTextContent("Waiting to find the scenes of E11"));
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it("says in the middle what a Gemini search is at until scenes are really checked", async () => {
+    await startMixedSearch();
+    const [first, , last] = snapshot().episodes;
+    const middle = emptyMiddle;
+    const panel = () => screen.getByRole("region", { name: "Character search" });
+    const noResultYet = () => {
+      expect(panel()).not.toHaveTextContent(/0 of 0|0 scenes shown|Looking for matches/);
+      expect(screen.getByText("Higher shows fewer scenes, with fewer mistakes.")).toBeInTheDocument();
+      // Said once in the results column: the middle has it, the title does not.
+      expect(resultsTitle()).toHaveTextContent(/^Kaguya 2, close-up of eyes$/);
+      expect(document.querySelector(".charsearch-gemini-note")).toBeNull();
+    };
+    const finding = { ...last, status: "detecting" as const, percent: 19.6, scenesFound: null };
+    act(() => dispatchTauriEvent("charsearch-state", running({
+      episodes: [finding], geminiRun: { searchId: "g1", running: false, episodes: ["ep-c"] },
+    })));
+    expect(middle()).toHaveTextContent("Finding scenes in E11, 19%. Matching starts once they are found.");
+    noResultYet();
+
+    act(() => dispatchTauriEvent("charsearch-state", running({
+      scanningEpisodeId: null, episodes: [first], geminiRun: { searchId: "g1", running: true, episodes: ["ep-a"] },
+    })));
+    const stage = (name: string) => sendLines([{ type: "stage", searchId: "g1", stage: name, episodeId: "ep-a", piece: 1 }]);
+    sendLines([{ type: "started", searchId: "g1", episodes: [{ episodeId: "ep-a", scenes: 40, pieces: 4 }] }]);
+    stage("building");
+    expect(middle()).toHaveTextContent(/^Preparing the video of E09, part 1 of 4/);
+    noResultYet();
+    stage("waiting");
+    expect(middle()).toHaveTextContent(/^Waiting for Google's answers on E09, part 1 of 4/);
+    noResultYet();
+
+    // The first answers are in, none of them a match.
+    sendLines([
+      { type: "progress", searchId: "g1", episodeId: "ep-a", done: 10, total: 40 },
+      answer("1", 10, [0.1, 0.1]),
+    ]);
+    await waitFor(() => expect(middle()).toHaveTextContent("Looking for matches"));
+    expect(resultsTitle()).toHaveTextContent("10 of 40 scenes checked.");
+    await waitFor(() => expect(screen.getByText("0 of 1 checked scenes match")).toBeInTheDocument());
+  });
+
+  it("a paused Gemini search looks paused everywhere, with Resume in the middle and over the list", async () => {
+    await startMixedSearch();
+    const waiting = { ...snapshot().episodes[2], scenesFound: null };
+    const other = { ...SEARCH, id: "s2", name: "Shirogane" };
+    const held = (extra: Partial<CharSearchSnapshot> = {}) => running({
+      paused: true, scanningEpisodeId: null, episodes: [waiting], searches: [MIXED, other],
+      geminiRun: { searchId: "g1", running: false, episodes: ["ep-c"] }, ...extra,
+    });
+    const setPaused = vi.fn((_args: unknown) => held({ paused: false }));
+    mockInvoke("charsearch_set_paused", setPaused);
+    mockInvoke("charsearch_open_search", () => held({ activeSearchId: "s2" }));
+    const panel = () => screen.getByRole("region", { name: "Character search" });
+    const nothingRuns = () => {
+      expect(panel()).not.toHaveTextContent(/Running|Looking for matches|will be searched when ready/);
+      expect(panel().querySelector(".audio-spin")).toBeNull();
+    };
+    const row = () => screen.getByRole("button", { name: /^Kaguya 2, close-up of eyes/ });
+    const middle = () => within(screen.getByRole("main", { name: "Found scenes" }));
+
+    act(() => dispatchTauriEvent("charsearch-state", held()));
+    nothingRuns();
+    expect(row()).toHaveTextContent("Paused.");
+    expect(resultsTitle()).toHaveTextContent("Paused: E11 still needs its scenes. Press Resume to go on.");
+    expect(middle().getByText("The search is paused")).toBeInTheDocument();
+    expect(middle().getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    // The button over the list shows its name too.
+    expect(within(sideColumn()).getByRole("button", { name: "Resume" })).toHaveTextContent("Resume");
+
+    fireEvent.click(middle().getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(setPaused).toHaveBeenCalledWith({ paused: false }));
+    await waitFor(() => expect(emptyMiddle()).toHaveTextContent("Waiting to find the scenes of E11"));
+    expect(row()).toHaveTextContent("Running.");
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+
+    // Another search on screen: the strip of the paused one does not spin either.
+    act(() => dispatchTauriEvent("charsearch-state", held()));
+    fireEvent.click(screen.getByRole("button", { name: /^Shirogane/ }));
+    expect(await screen.findByRole("group", { name: /^Running search|^Paused search/ })).toHaveTextContent("Paused: E11");
+    sendLines([{ type: "done", searchId: "s2", elapsedSeconds: 1 }]);
+    nothingRuns();
+  });
+
+  it("says that a pause holds up the episodes still without scenes while others are searched", async () => {
+    await startMixedSearch();
+    const [first, , last] = snapshot().episodes;
+    const during = (paused: boolean) => running({
+      paused, scanningEpisodeId: null, episodes: [first, { ...last, scenesFound: null }],
+      geminiRun: { searchId: "g1", running: true, episodes: ["ep-a", "ep-c"] },
+    });
+    act(() => dispatchTauriEvent("charsearch-state", during(false)));
+    sendLines([{ type: "started", searchId: "g1", episodes: [{ episodeId: "ep-a", scenes: 40, pieces: 4 }] }]);
+    expect(screen.getByText("1 episode is still waiting for its scenes and will be searched when ready.")).toBeInTheDocument();
+    act(() => dispatchTauriEvent("charsearch-state", during(true)));
+    expect(screen.getByText("Paused: 1 episode still needs its scenes. Press Resume to go on.")).toBeInTheDocument();
+    // The other one is being searched right now, so the search itself runs.
+    expect(screen.getByRole("button", { name: /^Kaguya 2, close-up of eyes/ })).toHaveTextContent("Running.");
+  });
+
+  it("opening a saved search or switching routes never lifts the pause", async () => {
+    const state = running({ paused: true, geminiRun: null, activeSearchId: null, scanningEpisodeId: null });
+    const setPaused = vi.fn();
+    const open = vi.fn((_args: unknown) => ({ ...state, activeSearchId: "g1" }));
+    mockInvoke("charsearch_set_paused", setPaused);
+    mockInvoke("charsearch_open_search", open);
+    mockInvoke("charsearch_set_route", () => state);
+    await openPage(state);
+    fireEvent.click(await screen.findByRole("button", { name: /^Kaguya 2, close-up of eyes/ }));
+    await waitFor(() => expect(open).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("radio", { name: "On this PC" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Gemini (your key)" }));
+    expect(setPaused).not.toHaveBeenCalled();
   });
 
   it("clicking a running search only shows it, with the progress it has", async () => {
@@ -1054,7 +1249,7 @@ describe("CharacterSearchPanel, Gemini route", () => {
     expect(resultsTitle()).toHaveTextContent(/Waiting for Google's answers on E09, part 2 of 4.*10 of 40 scenes checked/);
     // Between two of its jobs it is not called finished.
     sendLines([{ type: "done", searchId: "g1", elapsedSeconds: 3 }]);
-    expect(resultsTitle()).toHaveTextContent("Starting the search");
+    expect(emptyMiddle()).toHaveTextContent("Starting the search");
     sendLines([
       { type: "started", searchId: "g1", episodes: [{ episodeId: "ep-a", scenes: 40, pieces: 4 }] },
       { type: "progress", searchId: "g1", episodeId: "ep-a", done: 10, total: 40 },
@@ -1085,7 +1280,7 @@ describe("CharacterSearchPanel, Gemini route", () => {
     expect(screen.getByRole("button", { name: /^Kaguya 2, close-up of eyes/ })).toHaveTextContent("Running.");
     fireEvent.click(within(strip).getByRole("button", { name: "Show" }));
     await waitFor(() => expect(open).toHaveBeenLastCalledWith({ searchId: "g1", followed: true }));
-    expect(resultsTitle()).toHaveTextContent(/Sending E09, part 3 of 4 to Google/);
+    expect(emptyMiddle()).toHaveTextContent(/Sending E09, part 3 of 4 to Google/);
     expect(screen.queryByRole("group", { name: /^Running search/ })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /^Shirogane/ }));

@@ -1644,13 +1644,32 @@ fn gemini_live(state: &State) -> Option<String> {
     at_work.then(|| id.clone())
 }
 
+/// Pauses or resumes the scan queue, remembered across restarts. True when
+/// the saved list changed: the caller saves it.
+fn set_paused(state: &mut State, paused: bool) -> bool {
+    state.paused = paused;
+    std::mem::replace(&mut state.library.paused, paused) != paused
+}
+
+/// Pressing Search is a clear "go": it resumes the whole queue, so the search
+/// never waits behind an earlier Pause (or one kept from before a restart).
+/// This only finds scenes and scans; what may go to Google is `gemini_asks`.
+/// Nothing else but the Resume button lifts a pause. While the app installs
+/// its parts the search is refused, so the pause stays. True when lifted: the
+/// caller saves the list.
+fn lift_pause(state: &mut State) -> bool {
+    !state.setup_running && set_paused(state, false)
+}
+
 /// The user pressed Search for this Gemini search: it covers `episodes`, the
-/// ones ticked at that moment, and nothing else.
-fn arm_gemini(state: &mut State, search_id: &str, episodes: HashSet<String>) {
+/// ones ticked at that moment, and nothing else. True when it lifted a pause:
+/// the caller saves the list.
+fn arm_gemini(state: &mut State, search_id: &str, episodes: HashSet<String>) -> bool {
     disarm(state);
     state.gemini_armed = Some(search_id.to_string());
     state.gemini_asked = episodes;
     state.gemini_pending = true;
+    lift_pause(state)
 }
 
 /// No search may ask Google any more, until the user presses Search again.
@@ -3412,10 +3431,7 @@ async fn gallery_for_episode(app: AppHandle, episode_id: String) -> Result<Value
 pub(crate) fn charsearch_set_paused(app: AppHandle, paused: bool) -> Value {
     with_state(|state| {
         ensure_loaded(state);
-        state.paused = paused;
-        // Remembered: the queue stays paused after a restart.
-        if state.library.paused != paused {
-            state.library.paused = paused;
+        if set_paused(state, paused) {
             save_library(&state.library);
         }
     });
@@ -3549,10 +3565,18 @@ fn search_for_run(library: &mut Library, search_id: Option<&str>, characters: Ve
     id
 }
 
+/// The user pressed Search on the On this PC route: the search to run, with
+/// the queue resumed so its episodes get scanned. The caller saves the list.
+fn press_local_search(state: &mut State, search_id: Option<&str>, characters: Vec<SearchCharacter>, name: &str) -> String {
+    lift_pause(state);
+    search_for_run(&mut state.library, search_id, characters, name)
+}
+
 /// Start a search. With `search_id` of a saved search whose pictures are
 /// unchanged (card by card) it re-runs that search, keeping the new names and
 /// roles. A saved search whose last run failed takes the new cards whatever
 /// they are (the user fixed them). Otherwise a new saved search is made.
+/// A paused scan queue is resumed (see `lift_pause`).
 #[tauri::command]
 pub(crate) fn charsearch_start_search(
     app: AppHandle,
@@ -3564,7 +3588,7 @@ pub(crate) fn charsearch_start_search(
     check_characters(&characters)?;
     let id = with_state(|state| {
         ensure_loaded(state);
-        let id = search_for_run(&mut state.library, search_id.as_deref(), characters, &name);
+        let id = press_local_search(state, search_id.as_deref(), characters, &name);
         save_library(&state.library);
         id
     });
@@ -3776,8 +3800,9 @@ pub(crate) fn charsearch_dev_set_gemini(
 /// `ticked_episodes`: the episodes ticked on the page at that moment, scenes
 /// found or not. This press covers them and no other: one the page did not
 /// list yet counts as not ticked, and one added later waits for the next
-/// press. Pressing Search for the search that already runs changes nothing;
+/// press. Pressing Search for the search that already runs only lifts a pause;
 /// another Gemini search still at work is cancelled first.
+/// A paused scan queue is resumed (see `lift_pause`).
 #[tauri::command]
 pub(crate) fn charsearch_start_gemini_search(
     app: AppHandle,
@@ -3804,13 +3829,20 @@ pub(crate) fn charsearch_start_gemini_search(
         let ticked = check_ticked(&state.library, &ticked_episodes)?;
         let id = gemini_search_for_run(&mut state.library, search_id.as_deref(), characters, queries, clear_shots, &name);
         if state.gemini_armed.as_ref() == Some(&id) && state.gemini.running.is_some() {
+            if lift_pause(state) {
+                save_library(&state.library);
+            }
             return Ok(None);
         }
         set_ticked(&mut state.library, &id, &ticked);
         save_library(&state.library);
         Ok::<_, String>(Some((id, ticked)))
     })?;
-    let Some((id, ticked)) = started else { return Ok(with_state(|state| snapshot(state))) };
+    let Some((id, ticked)) = started else {
+        kick_worker(&app);
+        emit_state(&app);
+        return Ok(with_state(|state| snapshot(state)));
+    };
     if let Some(replaced) = stop_gemini_search().filter(|other| other != &id) {
         emit_cancelled(&app, &replaced);
     }
@@ -3819,7 +3851,11 @@ pub(crate) fn charsearch_start_gemini_search(
         "Gemini search started",
         json!({ "searchId": &id, "questions": counts, "episodes": ticked.len() }),
     );
-    with_state(|state| arm_gemini(state, &id, ticked));
+    with_state(|state| {
+        if arm_gemini(state, &id, ticked) {
+            save_library(&state.library);
+        }
+    });
     apply_route(Some(GEMINI_ROUTE));
     start_gemini_job(&app, &id, true, true);
     kick_worker(&app);
@@ -5240,6 +5276,79 @@ mod tests {
         switch_route(&mut state, false);
         assert_eq!(work_name(&state).as_deref(), Some("scan three"));
         scenes_known(&mut state, "three", "gpu", 12, true);
+        assert_eq!(work_name(&state).as_deref(), Some("scan one"));
+    }
+
+    /// Nothing scanned, no scenes known, and the queue paused since an
+    /// earlier session. "g" is a saved Gemini search, "l" an On this PC one.
+    fn paused_since_last_time(gemini_route: bool) -> State {
+        let mut state = State { gemini_route, paused: true, ..State::default() };
+        state.library.paused = true;
+        for (id, route) in [("g", GEMINI_ROUTE), ("l", "")] {
+            state.library.searches.push(SavedSearch { id: id.into(), route: route.into(), ..SavedSearch::default() });
+        }
+        for id in ["one", "two"] {
+            add(&mut state, id);
+        }
+        assert_eq!(work_name(&state), None);
+        state
+    }
+
+    #[test]
+    fn search_on_the_gemini_route_lifts_the_pause_and_still_sends_only_ticked_episodes() {
+        let mut state = paused_since_last_time(true);
+        press(&mut state, "g", &["two"]);
+        assert!(!state.paused && !state.library.paused, "also after a restart");
+        assert_eq!(run(&mut state, "g"), NOTHING, "no scenes yet");
+        assert_eq!(live_id(&state).as_deref(), Some("g"));
+        // The ticked episode comes first, then the rest of the queue.
+        assert_eq!(work_name(&state).as_deref(), Some("scan two"));
+        assert_eq!(scenes_arrive(&mut state, "two"), ["two"]);
+        assert_eq!(work_name(&state).as_deref(), Some("scan one"));
+        assert_eq!(scenes_arrive(&mut state, "one"), NOTHING, "not ticked, so never sent");
+        assert_eq!(run_ends(&mut state), NOTHING);
+        assert_eq!(live_id(&state), None);
+    }
+
+    #[test]
+    fn search_on_this_pc_lifts_the_pause() {
+        let mut state = paused_since_last_time(false);
+        let id = press_local_search(&mut state, None, vec![character("a", "include", &["a.png"])], "A");
+        assert!(state.search(&id).is_some());
+        assert!(!state.paused && !state.library.paused);
+        assert_eq!(work_name(&state).as_deref(), Some("scan one"));
+    }
+
+    #[test]
+    fn opening_a_search_switching_routes_or_restarting_keeps_the_pause() {
+        let mut state = paused_since_last_time(true);
+        for shown in ["l", "g"] {
+            assert_eq!(plan_open(&mut state, shown, false), Open::Run);
+            switch_route(&mut state, shown == "g");
+            assert_eq!(run(&mut state, shown), NOTHING);
+            assert!(state.paused && state.library.paused);
+            assert_eq!(work_name(&state), None);
+        }
+        let saved = serde_json::to_string(&state.library).unwrap();
+        assert!(serde_json::from_str::<Library>(&saved).unwrap().paused);
+        // A Search refused while the app installs its parts keeps it too.
+        state.setup_running = true;
+        press_local_search(&mut state, None, vec![character("a", "include", &["a.png"])], "A");
+        assert!(state.paused && state.library.paused);
+    }
+
+    #[test]
+    fn pause_during_a_gemini_search_holds_its_scenes_until_resume_or_search() {
+        let mut state = paused_since_last_time(true);
+        press(&mut state, "g", &["one"]);
+        run(&mut state, "g");
+        assert!(set_paused(&mut state, true), "the list is saved with the pause");
+        assert_eq!(work_name(&state), None);
+        assert_eq!(live_id(&state).as_deref(), Some("g"), "it waits, it is not over");
+        set_paused(&mut state, false);
+        assert_eq!(work_name(&state).as_deref(), Some("scan one"));
+        set_paused(&mut state, true);
+        press(&mut state, "g", &["one"]);
         assert_eq!(work_name(&state).as_deref(), Some("scan one"));
     }
 

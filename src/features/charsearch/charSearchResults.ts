@@ -666,12 +666,12 @@ export function geminiScenesLine(view: GeminiView, paused: boolean): string {
   const busy = waiting.find((episode) => episode.status === "detecting");
   if (busy) {
     const percent = busy.percent == null ? "" : `, ${Math.floor(busy.percent)}%`;
-    return `Finding scenes in ${view.episodeName(busy.id)}${percent}. The search goes on once they are found.`;
+    return `Finding scenes in ${view.episodeName(busy.id)}${percent}. Matching starts once they are found.`;
   }
   const names = waiting.length === 1 ? view.episodeName(waiting[0].id) : `${waiting.length} episodes`;
   const whose = waiting.length === 1 ? "its" : "their";
   return paused
-    ? `Paused: ${names} still need${waiting.length === 1 ? "s" : ""} ${whose} scenes. Press Resume above the list to go on.`
+    ? `Paused: ${names} still need${waiting.length === 1 ? "s" : ""} ${whose} scenes. Press Resume to go on.`
     : `Waiting to find the scenes of ${names}`;
 }
 
@@ -713,8 +713,8 @@ export function geminiSearchLine(run: SearchRun, scoredCount: number, view?: Gem
 }
 
 /** Problems of a Gemini run that did not stop it: parts or episodes left out,
- * and episodes still waiting for their scenes. */
-export function geminiRunNotes(run: SearchRun, view: GeminiView): string[] {
+ * and episodes still waiting for their scenes (`paused`: because of Pause). */
+export function geminiRunNotes(run: SearchRun, view: GeminiView, paused = false): string[] {
   const notes: string[] = [];
   if (run.failedPieces > 0) {
     const parts = run.failedPieces === 1 ? "1 part of an episode" : `${run.failedPieces} parts of episodes`;
@@ -727,7 +727,9 @@ export function geminiRunNotes(run: SearchRun, view: GeminiView): string[] {
   // With nothing else to report, the status line already says it.
   if (waiting > 0 && !run.noReadyEpisodes && (run.running || !view.live)) {
     const one = waiting === 1;
-    notes.push(view.live
+    if (view.live && paused) {
+      notes.push(`Paused: ${waiting} episode${one ? "" : "s"} still need${one ? "s its" : " their"} scenes. Press Resume to go on.`);
+    } else notes.push(view.live
       ? `${waiting} episode${one ? " is" : "s are"} still waiting for ${one ? "its" : "their"} scenes and will be searched when ready.`
       : `${waiting} episode${one ? " does" : "s do"} not have ${one ? "its" : "their"} scenes yet.`);
   }

@@ -1,5 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { AlertTriangle, Loader2, Search, TextSearch, Trash2 } from "lucide-react";
+import { AlertTriangle, Loader2, Pause, Search, TextSearch, Trash2 } from "lucide-react";
 import { isGeminiSearch, type CharSavedSearch } from "../../types/charsearch";
 
 /** Saved searches, newest first. Opening one replays its saved scores; one
@@ -9,6 +9,7 @@ export function SavedSearchList({
   searches,
   shownSearchId,
   runningSearchId = null,
+  heldSearchIds = [],
   shownMatches,
   onOpen,
   onDelete,
@@ -17,6 +18,8 @@ export function SavedSearchList({
   shownSearchId: string | null;
   /** The Gemini search still at work, shown or not. */
   runningSearchId?: string | null;
+  /** Searches that do nothing until the queue is resumed. */
+  heldSearchIds?: string[];
   shownMatches: number | null;
   onOpen: (searchId: string) => void;
   onDelete: (searchId: string) => void;
@@ -65,7 +68,12 @@ export function SavedSearchList({
                   </span>
                 ) : (
                   <span>
-                    {search.id === runningSearchId && (
+                    {heldSearchIds.includes(search.id) ? (
+                      <span className="charsearch-search-running">
+                        <Pause size={12} aria-hidden="true" />
+                        Paused.{" "}
+                      </span>
+                    ) : search.id === runningSearchId && (
                       <span className="charsearch-search-running">
                         <Loader2 size={12} className="audio-spin" aria-hidden="true" />
                         Running.{" "}

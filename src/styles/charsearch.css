@@ -30,7 +30,7 @@
 /* ---- The scan queue's status, over the side list ---------------- */
 
 /* Only there while the queue has news. The line wraps in the narrow
-   column; Pause / Resume is a square button beside it. */
+   column. Pause is a square button beside it, Resume shows its name. */
 .charsearch-scan-status {
   min-width: 0;
   display: flex;
