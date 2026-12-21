@@ -1316,6 +1316,170 @@ def test_pictures_are_made_once_for_every_search(tmp_path, episode, reference, m
     assert code == 0 and len(card.singles) == 30 and all(clip["still"] for clip in of_type(lines, "clip"))
 
 
+# -- a pause for clips that would get no picture ---------------------------------
+
+def clips_at(*frames, first=72, fps=24000 / 1001):
+    """A piece whose clips meet at these frames, counted from its start."""
+    return [{**window, "fps": fps} for window in scene_windows(
+        [{"index": i, "start": (first + a) / fps, "end": (first + b) / fps} for i, (a, b) in enumerate(zip(frames, frames[1:]))],
+        fps)]
+
+
+# Pictures are taken at frames 12, 36, 60, 84, 108 and 132 (half past each
+# second). None falls in clip 1 (the piece's first), in 3, 4 and 5 (three in a
+# row) or in 7 (its last).
+PAUSED_FRAMES = (0, 9, 62, 68, 74, 82, 140, 150)
+PAUSED_CLIPS = [1, 3, 4, 5, 7]
+
+
+def held_numbers(piece):
+    return [gemini_video.scene_number(scene) for scene in gemini_video.held_clips(piece)]
+
+
+def test_only_clips_that_get_no_picture_of_their_own_are_held():
+    assert held_numbers(clips_at(*PAUSED_FRAMES)) == PAUSED_CLIPS
+    assert held_numbers(clips_at(0, 100, 240)) == held_numbers(clips_at(0, 14)) == []
+    # Its only picture would be the raw first frame, which still shows the clip before it.
+    assert held_numbers(clips_at(0, 83, 90, 200)) == [2]
+    # An episode whose frame rate is not known works too.
+    assert held_numbers([{**scene, "fps": None} for scene in clips_at(*PAUSED_FRAMES)]) == PAUSED_CLIPS
+
+
+def test_a_piece_without_pauses_keeps_its_names_and_its_command():
+    """The names are the ones the version before the pauses gave (2026-12-22)."""
+    piece = clips_at(0, 100, 240)
+    settings = gemini_video.video_settings_for(34)
+    assert gemini_video.piece_key("f" * 64, piece, settings, gemini_video.held_clips(piece)) == "25b18cca84cc225567f064af0a733acd"
+    assert gemini_video.PieceStore.key(piece, 34) == "12bea9e38a9eab875bbaed4e40616822"
+    command = gemini_video.piece_command("ffmpeg", "ep.mkv", piece, "clips.ass", "p.mp4")
+    assert "setpts" not in " ".join(command)
+    assert command[command.index("-i"):][command[command.index("-i"):].index("-t") + 1] == "10.0100"
+
+
+def test_pauses_change_the_sent_video_only_and_give_it_new_names():
+    piece = clips_at(*PAUSED_FRAMES)
+    start = piece[0]["sourceStart"]
+    for gpu in (False, True):
+        command = gemini_video.piece_command("ffmpeg", "ep.mkv", piece, "clips.ass", "p.mp4", gpu=gpu, stills=piece)
+        graph = command[command.index("-filter_complex") + 1]
+        pauses = "+".join(f"gte(T,{(piece[n - 1]['start'] + piece[n - 1]['end']) / 2 - start:.4f})" for n in PAUSED_CLIPS)
+        assert f"subtitles=clips.ass,setpts='PTS+({pauses})/TB',fps=1[piece]" in graph      # after the caption
+        # Read, sent, pictures: only the sent video is longer, by a second per pause.
+        lengths = [float(command[at + 1]) for at, part in enumerate(command) if part == "-t"]
+        assert lengths == pytest.approx([8.25625, 11.25625, 6.25625], abs=0.001)
+    settings = gemini_video.video_settings_for(34)
+    names = {gemini_video.piece_key("f" * 64, piece, settings, held) for held in ((), piece[:1], piece[2:5])}
+    assert len(names) == 3
+
+
+def scenes_with_short_ones():
+    """Like scene_list(30), with scenes 2, 3 and 4 between two pictures."""
+    cuts = [0, 4.6, 4.9, 5.15, 5.4, *range(8, 108, 4)]
+    return [{"index": i, "start": a, "end": b} for i, (a, b) in enumerate(zip(cuts, cuts[1:]))]
+
+
+def paused_request(tmp_path, episode, reference=None, **extra):
+    request = request_for(tmp_path, episode, reference, **extra)
+    request["episodes"][0]["scenes"] = scenes_with_short_ones()
+    return request
+
+
+def scores(lines):
+    return {line["sceneIndex"] + 1: (line["sourceStart"], line["sourceEnd"], line["score"]) for line in of_type(lines, "clip")}
+
+
+def test_a_held_clips_answer_goes_to_that_clip(tmp_path, episode, reference, fake_tools):
+    code, lines = run(paused_request(tmp_path, episode, reference), FakePost())
+    assert code == 0 and sum("setpts" in " ".join(command) for command in fake_tools) == 1
+    expected = {scene["index"] + 1: (scene["start"], scene["end"], 0.93 if scene["index"] % 2 else 0.04)
+                for scene in scenes_with_short_ones()}
+    assert scores(lines) == expected
+
+
+def test_answers_from_before_the_pauses_are_never_asked_again(tmp_path, episode, reference, fake_tools, monkeypatch):
+    questions = [{"kind": "text", "text": "rain"}]
+    request = paused_request(tmp_path, episode, questions=questions)
+    with monkeypatch.context() as before:
+        before.setattr(gemini_video, "held_clips", lambda piece: [])
+        first = FakePost()
+        _code, old_lines = run(request, first)
+    pieces = len(first.calls)
+    assert pieces == len(fake_tools) and not any("setpts" in " ".join(command) for command in fake_tools)
+
+    again = FakePost()
+    code, lines = run(request, again)
+    assert code == 0 and again.calls == [] and scores(lines) == scores(old_lines)
+    assert of_type(lines, "done")[0]["replayedPieces"] == pieces
+
+    # Another question: only that one is asked, and only the piece with pauses is built again.
+    more = {**request, "questions": [*questions, {"kind": "text", "text": "a sunset"}]}
+    post = FakePost()
+    code, lines = run(more, post)
+    assert code == 0 and len(post.calls) == pieces and len(fake_tools) == pieces + 1
+    assert all(qid.startswith("t0_") for call in post.calls for qid in call["questions"])
+    assert all("a sunset" in question["instructions"] for call in post.calls for question in call["body"]["questions"].values())
+    last = FakePost()
+    code, lines = run(more, last)
+    assert code == 0 and last.calls == [] and of_type(lines, "done")[0]["unanswered"] == 0
+
+
+def test_a_card_that_leaves_out_the_pauses_is_not_trusted(tmp_path, monkeypatch):
+    card = FakeCard(plan=[6])     # the frames the piece had before its five pauses
+    monkeypatch.setattr(gemini_video, "run_tool", card)
+    builder = gemini_video.PieceBuilder("ffmpeg.exe", gemini_video.JobToken())
+    builder.build("ep.mkv", clips_at(*PAUSED_FRAMES), tmp_path)
+    assert builder.on_gpu == 0 and len(card.software) == 1
+
+
+def test_a_real_piece_pauses_on_the_held_clips(tmp_path, monkeypatch):
+    np = pytest.importorskip("numpy")
+    ffmpeg = _ffmpeg_with_subtitles()
+    stub = types.ModuleType("clip_cli")
+    stub._tie_to_this_process = lambda process: None
+    monkeypatch.setitem(sys.modules, "clip_cli", stub)
+
+    def build(name, source, piece, stills=()):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "clips.ass").write_text(gemini_video.captions(piece), encoding="utf-8")
+        command = gemini_video.piece_command(ffmpeg, source, piece, "clips.ass", "piece.mp4", stills=stills)
+        assert gemini_video.run_tool(command, gemini_video.JobToken(), cwd=str(folder)) is None
+        raw = subprocess.run([ffmpeg, "-v", "error", "-i", str(folder / "piece.mp4"), "-map", "0:v", "-vf", "extractplanes=y",
+                              "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, timeout=60).stdout
+        return np.frombuffer(raw, np.uint8).reshape(-1, 560, 854).astype(int)
+
+    def make(name, seconds, light):
+        path = tmp_path / name
+        subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        f"nullsrc=size=320x180:rate=24000/1001:duration={seconds},format=yuv420p,geq=lum='{light}':cb=128:cr=128",
+                        "-c:v", "ffv1", str(path)], check=True, timeout=120)
+        return path
+
+    # Every clip has its own grey. A raw start is the clip before's last frame, as scene detection gives it.
+    piece = clips_at(*PAUSED_FRAMES)
+    source = make("source.mkv", 14, "16+24*(" + "+".join(f"gt(N,{72 + frame})" for frame in PAUSED_FRAMES) + ")")
+    # What each caption looks like: the same clips, a whole second each.
+    whole = [{**scene, "sourceStart": float(n), "sourceEnd": n + 1.0, "start": n + 0.1, "end": n + 0.9} for n, scene in enumerate(piece)]
+    bands = build("captions", make("grey.mkv", 10, "128"), whole)[:, :80]
+    assert len(bands) == len(piece)
+
+    def shown(frames):
+        greys = [round((int(np.median(frame[200:400, 300:500])) - 16) / 24) for frame in frames]
+        captions = [None if frame[:80].max() < 100 else int(np.abs(bands - frame[:80]).mean(axis=(1, 2)).argmin()) + 1
+                    for frame in frames]
+        return greys, captions
+
+    held = build("held", source, piece)
+    greys, captions = shown(held)
+    assert greys == captions == [1, 2, 2, 2, 3, 4, 5, 6, 6, 6, 7]
+    # The scene pictures made in the same pass change nothing.
+    assert np.array_equal(build("with-pictures", source, piece, piece), held)
+    assert len(list((tmp_path / "with-pictures").glob("still-*.jpg"))) == len(piece)
+    # Every picture sent before is still there, in the same order.
+    monkeypatch.setattr(gemini_video, "held_clips", lambda _piece: [])
+    assert shown(build("before", source, piece)) == ([2, 2, 2, 6, 6, 6], [2, 2, 2, 6, 6, 6])
+
+
 # -- one real piece --------------------------------------------------------------
 
 def _ffmpeg_with_subtitles():

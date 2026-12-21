@@ -16,6 +16,11 @@ Per episode:
    file and in software otherwise, libx264 always (PieceBuilder). Finished
    pieces are kept and used again by later searches (PieceStore). The scenes'
    pictures for the grid are made in the same pass.
+   At one picture per second a clip under about a second can fall between two
+   pictures, and Gemini then guesses. The sent video pauses for one second in
+   the middle of each such clip (held_clips); all other pictures stay the same.
+   Shown live on 2026-12-22 (experiments\\decision2-short-clips): four of four
+   clips nobody had seen before were seen, at about 67 tokens each.
 3. A search is a list of up to 6 questions in any mix: characters (reference
    pictures, up to 4) and typed words. One request per piece carries every
    question the piece still needs: the reference pictures, the piece and one
@@ -50,6 +55,7 @@ page needs once more.
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -284,16 +290,56 @@ GPU_READ = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
 STILL_NAME = "still-%05d.jpg"
 
 
-def piece_filter(ass_name, fit=FIT):
-    """Letterboxed to 854x480 (4:3 episodes are not stretched), the band on
-    top, the caption, THEN one frame per second."""
-    return (f"{fit},setsar=1,"
-            f"pad={WIDTH}:{HEIGHT + BAND}:({WIDTH}-iw)/2:{BAND}+({HEIGHT}-ih)/2:black,format=yuv420p,"
-            f"subtitles={ass_name},fps={PIECE_FPS}")
-
-
 def still_time(scene):
     return (scene["start"] + scene["end"]) / 2
+
+
+def piece_length(piece):
+    """How much of the episode the piece covers, in seconds."""
+    return piece[-1]["sourceEnd"] - piece[0]["sourceStart"]
+
+
+HOLD_START_FRAMES = 2.5          # a raw start is the previous scene's last frame, plus rounding
+
+
+def held_clips(piece):
+    """The clips no picture is sure to show. Second k of the piece shows the
+    last frame before k + 0.5, which is the clip's own when that moment lies
+    between just after its raw start and its raw end (times from the piece's
+    start; the first clip has no scene before it to be mistaken for)."""
+    fps = piece[0].get("fps")
+    fps = float(fps) if isinstance(fps, (int, float)) and math.isfinite(fps) and fps > 0 else 24.0
+    start = piece[0]["sourceStart"]
+    held = []
+    for position, window in enumerate(piece):
+        earliest = window["sourceStart"] - start + (HOLD_START_FRAMES / fps if position else 0.0)
+        second = max(0, math.ceil(earliest - 0.5))
+        if second + 0.5 > window["sourceEnd"] - start:
+            held.append(window)
+    return held
+
+
+def sent_length(piece):
+    """The length of the piece's video: what it covers plus a second per pause."""
+    return piece_length(piece) + len(held_clips(piece))
+
+
+def hold_filter(piece):
+    """From the middle of each held clip on, everything comes a second later:
+    the one frame per second filter fills the gap with the frame before it.
+    Nothing at all for a piece without such clips."""
+    start = piece[0]["sourceStart"]
+    pauses = "+".join(f"gte(T,{still_time(scene) - start:.4f})" for scene in held_clips(piece))
+    return f"setpts='PTS+({pauses})/TB'," if pauses else ""
+
+
+def piece_filter(ass_name, piece, fit=FIT):
+    """Letterboxed to 854x480 (4:3 episodes are not stretched), the band on
+    top, the caption, THEN the pauses and one frame per second: a held picture
+    keeps the caption of its clip."""
+    return (f"{fit},setsar=1,"
+            f"pad={WIDTH}:{HEIGHT + BAND}:({WIDTH}-iw)/2:{BAND}+({HEIGHT}-ih)/2:black,format=yuv420p,"
+            f"subtitles={ass_name},{hold_filter(piece)}fps={PIECE_FPS}")
 
 
 def stills_filter(times):
@@ -318,7 +364,7 @@ def piece_command(ffmpeg, episode, piece, ass_name, out_name, crf=DEFAULT_CRF, g
     in order). The piece reads every frame anyway, so they cost almost nothing
     here, against one more ffmpeg with its own seek for each."""
     start = piece[0]["sourceStart"]
-    length = piece[-1]["sourceEnd"] - start
+    length = piece_length(piece)
     if gpu:
         read, fit = ["-threads", "1", "-filter_threads", "1", *GPU_READ], GPU_FIT
     else:
@@ -329,16 +375,17 @@ def piece_command(ffmpeg, episode, piece, ass_name, out_name, crf=DEFAULT_CRF, g
     command = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y", *read,
                "-ss", f"{start:.4f}", "-t", f"{length + 2:.4f}", "-i", str(episode)]
     if not stills:
-        picture = ["-map", "0:v:0", "-vf", piece_filter(ass_name, fit)]
+        picture = ["-map", "0:v:0", "-vf", piece_filter(ass_name, piece, fit)]
     else:
         pick = stills_filter([still_time(scene) - start for scene in stills])
         # On the card both outputs share the small frames; in software the
         # pictures come from the full frame.
-        graph = (f"[0:v:0]{fit},split=2[a][b];[a]{piece_filter(ass_name, 'null')}[piece];[b]{pick}[stills]" if gpu else
-                 f"[0:v:0]split=2[a][b];[a]{piece_filter(ass_name)}[piece];[b]{pick}[stills]")
+        graph = (f"[0:v:0]{fit},split=2[a][b];[a]{piece_filter(ass_name, piece, 'null')}[piece];[b]{pick}[stills]" if gpu else
+                 f"[0:v:0]split=2[a][b];[a]{piece_filter(ass_name, piece)}[piece];[b]{pick}[stills]")
         command += ["-filter_complex", graph]
         picture = ["-map", "[piece]"]
-    command += ["-t", f"{length:.4f}", *picture, "-an", "-sn", "-dn",
+    # Only the piece itself has the pauses: reading and the pictures keep the episode's time.
+    command += ["-t", f"{sent_length(piece):.4f}", *picture, "-an", "-sn", "-dn",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", str(int(crf)), "-threads", str(min(4, decode_threads())),
                 "-movflags", "+faststart", out_name]
     if stills:
@@ -496,7 +543,7 @@ class PieceBuilder:
         folder = Path(folder)
         (folder / "clips.ass").write_text(captions(piece), encoding="utf-8")
         start = piece[0]["sourceStart"]
-        length = piece[-1]["sourceEnd"] - start
+        length = sent_length(piece)
         out = None
         if self.gpu_reads(episode, start, folder):
             problem = self._gpu_problem(episode, piece, folder, stills, length)
@@ -546,9 +593,10 @@ class PieceStore:
 
     @staticmethod
     def key(piece, crf):
+        # The filter holds the pauses, so only a piece that has some gets another key.
         payload = json.dumps({
             "version": PIECE_VERSION, "scenes": [[w["index"], w["sourceStart"], w["sourceEnd"]] for w in piece],
-            "video": video_settings_for(crf), "filter": piece_filter("clips.ass"), "captions": captions(piece),
+            "video": video_settings_for(crf), "filter": piece_filter("clips.ass", piece), "captions": captions(piece),
         }, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
@@ -730,14 +778,19 @@ def video_settings_for(crf):
             "detail": "low", "codec": "libx264"}
 
 
-def piece_key(fingerprint, piece, video_settings):
-    """The piece as Google sees it: the episode's content, the scenes and the
-    video settings. Its answers are saved per question under it."""
-    payload = json.dumps({
+def piece_key(fingerprint, piece, video_settings, held=()):
+    """The piece as Google sees it: the episode's content, the scenes, the
+    video settings and the clips it pauses on (`held`; a piece without any
+    keeps the name it had before there were pauses). Its answers are saved per
+    question under it."""
+    what = {
         "model": gemini_api.MODEL, "prompt": PROMPT_VERSION, "episode": fingerprint,
         "scenes": [[w["index"], w["sourceStart"], w["sourceEnd"]] for w in piece],
         "video": video_settings,
-    }, sort_keys=True, separators=(",", ":"))
+    }
+    if held:
+        what["held"] = [scene_number(w) for w in held]
+    payload = json.dumps(what, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 
@@ -973,10 +1026,16 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
         todo, replays, partial = [], [], []
         for episode in episodes:
             for index, piece in enumerate(episode.pieces):
-                saved_key = piece_key(episode.fingerprint, piece, video_settings)
+                held = held_clips(piece)
+                saved_key = piece_key(episode.fingerprint, piece, video_settings, held)
                 saved = {}
                 for question in unique_questions(questions):
                     answers = store.load(episode.fingerprint, saved_key, question["key"])
+                    if answers is None and held:
+                        # Asked and paid for before there were pauses: it still counts, and is never
+                        # asked again without the user wanting it.
+                        answers = store.load(episode.fingerprint, piece_key(episode.fingerprint, piece, video_settings),
+                                             question["key"])
                     if answers is not None:
                         saved[question["key"]] = answers
                 missing = [q for q in unique_questions(questions) if not is_complete(piece, saved.get(q["key"]))]
@@ -1107,13 +1166,12 @@ def run_gemini_search(request, emit, token=None, post=None, sleep=time.sleep, cl
                                                        detail=f"{str(problem)[-450:]} ({episode.path})") from None
                     if stop["error"] is not None:
                         raise Stopped()
-                    length = piece[-1]["sourceEnd"] - piece[0]["sourceStart"]
                     # One request for every question this piece still needs: the
                     # piece is uploaded and billed once, whatever their number.
                     plan = ask_plan(missing)
                     asked = build_questions(piece, plan)
                     stills = sum(len(q["pictures"]) for q, _prefix, _label in plan if q["kind"] == "character")
-                    planned = gemini_api.planned_tokens(length, stills, len(asked), PIECE_FPS)
+                    planned = gemini_api.planned_tokens(sent_length(piece), stills, len(asked), PIECE_FPS)
                     ask_started = clock()
                     data = client.ask(build_parts(video, plan, clear), asked, planned, withdrawn=withdrawn,
                                       on_stage=lambda name, **details: stage(name, episode, index, **details))
