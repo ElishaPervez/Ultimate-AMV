@@ -126,6 +126,13 @@ graphify-out/
 # Experimental code and artifacts. Nothing under this folder is shipped.
 /experiments/
 
+# Loose local items in the project root. Anchored so a folder of the same
+# name deeper in the project stays tracked.
+/python-dev-full/
+/images/
+/logs-tauri-dev.txt
+/token_reduction_research_report.md
+
 # Local-only setup and cleanup scripts.
 /cacheclean.bat
 /dev-uninstall.bat
