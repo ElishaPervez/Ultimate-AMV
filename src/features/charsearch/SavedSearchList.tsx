@@ -61,7 +61,7 @@ export function SavedSearchList({
                 {search.error ? (
                   <span className="charsearch-search-failed" title={search.error}>
                     <AlertTriangle size={12} aria-hidden="true" />
-                    Did not run: {search.error}
+                    {gemini ? "Stopped" : "Did not run"}: {search.error}
                   </span>
                 ) : (
                   <span>

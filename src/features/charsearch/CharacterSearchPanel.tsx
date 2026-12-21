@@ -976,6 +976,8 @@ export function CharacterSearchPanel({
     const jobRuns = (view.live && geminiRun!.running) || snapshot?.searchRunning === search.id;
     if (view.live && !jobRuns) return geminiScenesLine(view, Boolean(snapshot?.paused));
     if (!itsRun) return jobRuns ? "Asking Gemini" : null;
+    // The next episode got its scenes and its job is starting: not finished yet.
+    if (view.live && !itsRun.running) return "Starting the search";
     return geminiSearchLine({ ...itsRun, running: jobRuns && itsRun.running }, scored, view);
   }
   // A Gemini search counts as running while the shell says so: its job runs,
@@ -1153,7 +1155,7 @@ export function CharacterSearchPanel({
                 </div>
               )}
               {liveSearch && awayLine && (
-                <div className="charsearch-scan-status" role="group" aria-label={`Running search ${liveSearch.name}`}>
+                <div className="charsearch-scan-status charsearch-away-status" role="group" aria-label={`Running search ${liveSearch.name}`}>
                   <Loader2 size={13} className="audio-spin" aria-hidden="true" />
                   <span title={awayLine}><strong>{liveSearch.name}</strong> {awayLine}</span>
                   <button

@@ -65,8 +65,17 @@
   padding: 0;
 }
 
-/* The running Gemini search while something else is on screen: the same row,
-   its name first, then Show and Cancel. */
+/* The running Gemini search while something else is on screen: its name and
+   status over the full width, then Show and Cancel under them. */
+.charsearch-away-status {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.charsearch-away-status > span {
+  flex-basis: calc(100% - 21px);
+}
+
 .charsearch-scan-status strong {
   color: #dce6ec;
   font-weight: 700;
@@ -523,8 +532,9 @@
   vertical-align: -2px;
 }
 
+/* Not the theme colour: with a red theme it would read as a failure. */
 .charsearch-search-copy .charsearch-search-running {
-  color: rgb(var(--theme-accent-rgb));
+  color: #dce6ec;
 }
 
 .charsearch-export .conversion-run-btn {

@@ -2325,13 +2325,14 @@ fn relay_search_lines(
 /// Gemini piece goes through, every part or episode that failed with its
 /// reason, and how the run ended. The page's own lines (scenes, progress) are
 /// too many, and lines a job repeats for the page were logged the first time.
-fn logged_search_line(line: &Value) -> Option<(&'static str, String, bool)> {
+fn logged_search_line(line: &Value, episode: Option<&str>) -> Option<(&'static str, String, bool)> {
     if line.get("resent").and_then(Value::as_bool) == Some(true) {
         return None;
     }
+    let of_episode = episode.map(|name| format!(", {name}")).unwrap_or_default();
     let part = || match line.get("piece").and_then(Value::as_u64) {
-        Some(piece) => format!(", part {piece}"),
-        None => String::new(),
+        Some(piece) => format!("{of_episode}, part {piece}"),
+        None => of_episode.clone(),
     };
     match line.get("type").and_then(Value::as_str)? {
         "stage" => {
@@ -2340,7 +2341,7 @@ fn logged_search_line(line: &Value) -> Option<(&'static str, String, bool)> {
             Some(("charsearch.gemini.stage", format!("Gemini search: {stage}{}", part()), failed))
         }
         "piece-error" => Some(("charsearch.gemini.piece.error", format!("A part of an episode could not be checked{}", part()), true)),
-        "episode-error" => Some(("charsearch.search.episode.error", "An episode was left out of the search".to_string(), true)),
+        "episode-error" => Some(("charsearch.search.episode.error", format!("An episode was left out of the search{}", part()), true)),
         "error" | "search-error" => Some(("charsearch.search.error", "Character search failed".to_string(), true)),
         "done" => Some(("charsearch.search.done", "Character search finished".to_string(), false)),
         _ => None,
@@ -2348,7 +2349,10 @@ fn logged_search_line(line: &Value) -> Option<(&'static str, String, bool)> {
 }
 
 fn log_search_line(line: &Value) {
-    match logged_search_line(line) {
+    let name = line.get("episodeId").and_then(Value::as_str).and_then(|id| {
+        with_state(|state| state.library.episodes.iter().find(|e| e.id == id).map(|e| file_name(&e.path)))
+    });
+    match logged_search_line(line, name.as_deref()) {
         Some((code, message, true)) => log_warn(code, &message, line.clone()),
         Some((code, message, false)) => log_info(code, &message, line.clone()),
         None => {}
@@ -4901,15 +4905,17 @@ mod tests {
 
     #[test]
     fn the_app_log_keeps_stages_and_failure_reasons_only() {
-        let logged = |line: Value| logged_search_line(&line).map(|(_, message, warn)| (message, warn));
+        let logged = |line: Value| logged_search_line(&line, Some("Show - 03.mkv")).map(|(_, message, warn)| (message, warn));
         assert_eq!(
             logged(json!({ "type": "stage", "stage": "waiting", "piece": 4 })),
-            Some(("Gemini search: waiting, part 4".to_string(), false))
+            Some(("Gemini search: waiting, Show - 03.mkv, part 4".to_string(), false))
         );
         assert_eq!(
             logged(json!({ "type": "stage", "stage": "failed", "piece": 4, "reason": "Google answered 500" })),
-            Some(("Gemini search: failed, part 4".to_string(), true))
+            Some(("Gemini search: failed, Show - 03.mkv, part 4".to_string(), true))
         );
+        // A line about the whole search names no episode.
+        assert_eq!(logged_search_line(&json!({ "type": "stage", "stage": "ready" }), None).unwrap().1, "Gemini search: ready");
         assert_eq!(logged(json!({ "type": "piece-error", "piece": 2, "message": "x" })).map(|l| l.1), Some(true));
         assert_eq!(logged(json!({ "type": "stage", "stage": "waiting", "piece": 4, "resent": true })), None);
         assert_eq!(logged(json!({ "type": "clip" })), None);

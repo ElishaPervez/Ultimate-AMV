@@ -1051,6 +1051,14 @@ describe("CharacterSearchPanel, Gemini route", () => {
       { type: "stage", searchId: "g1", stage: "waiting", episodeId: "ep-a", piece: 2 },
     ]);
     expect(resultsTitle()).toHaveTextContent(/Waiting for Google's answers on E09, part 2 of 4.*10 of 40 scenes checked/);
+    // Between two of its jobs it is not called finished.
+    sendLines([{ type: "done", searchId: "g1", elapsedSeconds: 3 }]);
+    expect(resultsTitle()).toHaveTextContent("Starting the search");
+    sendLines([
+      { type: "started", searchId: "g1", episodes: [{ episodeId: "ep-a", scenes: 40, pieces: 4 }] },
+      { type: "progress", searchId: "g1", episodeId: "ep-a", done: 10, total: 40 },
+      { type: "stage", searchId: "g1", stage: "waiting", episodeId: "ep-a", piece: 2 },
+    ]);
     fireEvent.click(screen.getByRole("button", { name: /^Kaguya 2, close-up of eyes/ }));
     await waitFor(() => expect(open).toHaveBeenCalledWith({ searchId: "g1", followed: true }));
     expect(resultsTitle()).toHaveTextContent(/Waiting for Google's answers on E09, part 2 of 4.*10 of 40 scenes checked/);
@@ -1126,7 +1134,7 @@ describe("CharacterSearchPanel, Gemini route", () => {
     expect(screen.getByRole("checkbox", { name: "Include Show - 09.mkv in this search" })).toBeChecked();
   });
 
-  it("says that starting another Gemini search cancels the running one", async () => {
+  it("says that another Gemini search would cancel the running one", async () => {
     await startMixedSearch();
     fireEvent.change(screen.getByRole("textbox", { name: "Typed question 1" }), { target: { value: "a sunset" } });
     expect(screen.getByText(/One Gemini search runs at a time: this one cancels "Kaguya 2, close-up of eyes"/)).toBeInTheDocument();
